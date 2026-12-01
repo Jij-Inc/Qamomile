@@ -171,6 +171,7 @@ def _compile_and_prepare(kernel, values):
 class _Trace:
     raw_shot: int = 0
     quantum_events: list[str] = field(default_factory=list)
+    operations: list[tuple] = field(default_factory=list)
     outputs: list[tuple[str, bool]] = field(default_factory=list)
     qubits: dict[int | None, bool] = field(default_factory=dict)
     results: dict[int | None, bool] = field(default_factory=dict)
@@ -196,6 +197,18 @@ class _QirExecution:
             None,
             [ctypes.c_double, ctypes.c_double, pointer],
             self._phased_x,
+        )
+        self._register(
+            "__quantum__qis__rz__body",
+            None,
+            [ctypes.c_double, pointer],
+            self._rz,
+        )
+        self._register(
+            "__quantum__qis__rzz__body",
+            None,
+            [ctypes.c_double, pointer, pointer],
+            self._rzz,
         )
         self._register(
             "__quantum__qis__mz__body",
@@ -251,18 +264,29 @@ class _QirExecution:
 
     def _phased_x(self, theta, phase, qubit):
         self.trace.quantum_events.append("x")
+        self.trace.operations.append(("phasedx", theta, phase, qubit))
         if self._deterministic_x:
             if not (math.isclose(theta, math.pi) and math.isclose(phase, 0.0)):
                 self.trace.unsupported.append(f"phasedx({theta}, {phase})")
             self.trace.qubits[qubit] = not self.trace.qubits.get(qubit, False)
 
+    def _rz(self, theta, qubit):
+        self.trace.quantum_events.append("rz")
+        self.trace.operations.append(("rz", theta, qubit))
+
+    def _rzz(self, theta, first, second):
+        self.trace.quantum_events.append("rzz")
+        self.trace.operations.append(("rzz", theta, first, second))
+
     def _measure(self, qubit, result):
         self.trace.quantum_events.append("measure")
+        self.trace.operations.append(("mz", qubit, result))
         if self._deterministic_x:
             self.trace.results[result] = self.trace.qubits.get(qubit, False)
 
     def _reset(self, qubit):
         self.trace.quantum_events.append("reset")
+        self.trace.operations.append(("reset", qubit))
         self.trace.qubits[qubit] = False
 
     def _read_result(self, result):
@@ -296,7 +320,7 @@ class _QirExecution:
         (_lookup_after_quantum_operations, [int(v) for v in _DIRECT], 1, 0, 1),
     ],
 )
-def test_real_qkernel_qir_selects_normalized_shots_and_guards_all_user_operations(
+def test_real_qkernel_qir_selects_normalized_shots_and_records_failed_ranges(
     origin, kernel, values, scale, offset, initial_gates
 ):
     compiled, prepared = _compile_and_prepare(kernel, values)
@@ -307,6 +331,7 @@ def test_real_qkernel_qir_selects_normalized_shots_and_guards_all_user_operation
     assert manifest[SHOT_SUCCESS_TAG] == ("bool", 1)
     assert prepared.package.to_bytes() == before
     execution = _QirExecution(bitcode)
+    logical_zero = execution.run(origin)[1].quantum_events
     raw_shots = [*range(origin, origin + _SHOTS), origin + _SHOTS, _MAX_UINT64]
     if origin:
         raw_shots.append(origin - 1)
@@ -335,7 +360,8 @@ def test_real_qkernel_qir_selects_normalized_shots_and_guards_all_user_operation
                 SHOT_SUCCESS_TAG: False,
             }, trace
             assert trace.outputs[-1] == (SHOT_SUCCESS_TAG, False), trace
-            assert trace.quantum_events == [], trace
+            # The body runs unconditionally and reads the clamped logical shot 0.
+            assert trace.quantum_events == logical_zero, trace
 
 
 @pytest.mark.parametrize("origin", [0, 1])
@@ -488,6 +514,8 @@ def test_uploaded_no_array_qir_and_selene_flip_only_logical_shot_zero(monkeypatc
         False,
     ]
     assert dict(job.result().results) == {False: 3, True: 1}
+    logical_zero = execution.run(1)[1].quantum_events
+    assert logical_zero == ["x", "measure"]
     for raw in (0, 5, _MAX_UINT64):
         code, trace = execution.run(raw)
         assert code == 1
@@ -495,7 +523,7 @@ def test_uploaded_no_array_qir_and_selene_flip_only_logical_shot_zero(monkeypatc
             ("qamomile.output.0.0", False),
             (SHOT_SUCCESS_TAG, False),
         ]
-        assert trace.quantum_events == []
+        assert trace.quantum_events == logical_zero
     assert program._compiled.artifact.to_bytes() == original
     selene = HugrExecutor("selene", options=SeleneExecutionOptions(seed=7))
     prepared = prepare_execution(program._compiled)
@@ -529,6 +557,7 @@ def test_uploaded_multi_elif_qir_and_selene_preserve_shot_branches(monkeypatch):
     assert [dict(trace.outputs)["qamomile.output.0.0"] for trace in traces] == expected
     assert all(dict(trace.outputs)[SHOT_SUCCESS_TAG] is True for trace in traces)
     assert dict(job.result().results) == {False: 2, True: 2}
+    logical_zero = execution.run(1)[1].quantum_events
     for raw in (0, _SHOTS + 1):
         code, trace = execution.run(raw)
         assert code == 1
@@ -536,7 +565,7 @@ def test_uploaded_multi_elif_qir_and_selene_preserve_shot_branches(monkeypatch):
             ("qamomile.output.0.0", False),
             (SHOT_SUCCESS_TAG, False),
         ]
-        assert trace.quantum_events == []
+        assert trace.quantum_events == logical_zero
     assert program._compiled.artifact.to_bytes() == original
     selene = HugrExecutor("selene", options=SeleneExecutionOptions(seed=7))
     prepared = prepare_execution(program._compiled)

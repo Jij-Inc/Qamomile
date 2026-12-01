@@ -1,4 +1,13 @@
-"""Normalize H2 shot indices and prove table bounds before QIR conversion."""
+"""Normalize H2 shot indices and prove table bounds before QIR conversion.
+
+The H2 entry point computes whether the raw device shot lies in the requested
+range and records that result as a private success output, but it does not
+branch around the user program. Every shot executes the same body, so
+two-qubit gates stay in blocks that all shots reach. A shot outside the range
+reads the in-range logical shot 0, which keeps table proofs valid for every
+executed shot; its public outputs are replaced by false and the result decoder
+rejects the job through the false success output.
+"""
 
 from __future__ import annotations
 
@@ -309,13 +318,21 @@ def _take_bool_outputs(graph: Hugr, main: Node) -> list[tuple[ops.DataflowOp, Ou
     return outputs
 
 
-def _normalize_shot_reads(graph: Hugr, origin: int) -> None:
-    """Subtract the device origin from every existing shot read in place.
+def _normalize_shot_reads(graph: Hugr, origin: int, shots: int) -> None:
+    """Map every existing shot read to a logical shot in ``[0, shots)`` in place.
+
+    A raw read ``r`` becomes ``r - origin`` when that difference is below
+    ``shots`` and ``0`` otherwise. The selection only moves classical integers,
+    so it adds no conditional quantum operation. Clamping keeps the table proof
+    true for shots outside the requested range, which the entry point reports
+    through the private success output.
 
     Args:
         graph (Hugr): Independent graph whose shot reads are not yet normalized.
         origin (int): Internal policy for the first raw device shot number.
+        shots (int): Positive number of valid consecutive shots.
     """
+    from hugr import tys
     from hugr.build.dfg import Dfg
 
     for node, data in list(graph.nodes()):
@@ -326,13 +343,26 @@ def _normalize_shot_reads(graph: Hugr, origin: int) -> None:
         for consumer in reversed(consumers):
             graph.delete_link(node.out(0), consumer)
         builder = Dfg._new_existing(graph, data.parent)
-        normalized = _binary(builder, "isub", node.out(0), _integer(builder, origin))
+        offset = _binary(builder, "isub", node.out(0), _integer(builder, origin))
+        in_range = _binary(builder, "ilt_u", offset, _integer(builder, shots), tys.Bool)
+        clamp = builder.add_if(in_range, offset)
+        clamp.set_outputs(clamp.inputs()[0])
+        outside = clamp.add_else()
+        outside.set_outputs(_integer(outside, 0))
+        normalized = clamp.conditional_node[0]
         for consumer in consumers:
             graph.add_link(normalized, consumer)
 
 
 def _guard(graph: Hugr, origin: int, shots: int) -> None:
-    """Normalize existing shot reads and guard entry before user operations.
+    """Normalize shot reads and wrap main with an unconditional range check.
+
+    The new entry point calls the original body on every shot. H2 hardware
+    has shown wrong results for two-qubit gates inside a conditional block,
+    so the range check only selects the recorded classical values: in-range
+    shots record the body's outputs and a true success output, and other
+    shots record false for every output and return exit code 1. Output
+    labels, their order, and the success output are unchanged.
 
     Args:
         graph (Hugr): Independent HUGR graph with a closed, instrumented main.
@@ -348,7 +378,7 @@ def _guard(graph: Hugr, origin: int, shots: int) -> None:
     from hugr.build import Module
     from qamomile.hugr.lowerer import _hugr_uint_type
 
-    _normalize_shot_reads(graph, origin)
+    _normalize_shot_reads(graph, origin, shots)
     functions = [
         (node, data.op)
         for node, data in graph.nodes()
@@ -394,32 +424,34 @@ def _guard(graph: Hugr, origin: int, shots: int) -> None:
     )
     below = predicate.add_else()
     below.set_outputs(below.load(val.FALSE)[0])
-    body = entry.add_if(predicate.conditional_node[0])
-    call = body.call(original)
-    body.add_state_order(body.input_node, call)
-    body.add_state_order(call, body.output_node)
-    body.set_outputs(
-        _integer(body, 0),
-        body.load(val.TRUE)[0],
-        *(call[index] for index in range(len(outputs))),
+    # Keep the body outside every conditional. Only classical values below
+    # depend on the range check, so no quantum operation becomes conditional.
+    call = entry.call(original)
+    selected = entry.add_if(
+        predicate.conditional_node[0], *(call[index] for index in range(len(outputs)))
     )
-    failed = body.add_else()
+    selected.set_outputs(
+        _integer(selected, 0), selected.load(val.TRUE)[0], *selected.inputs()
+    )
+    failed = selected.add_else()
     failed.set_outputs(
         _integer(failed, 1),
         failed.load(val.FALSE)[0],
         *(failed.load(val.FALSE)[0] for _ in outputs),
     )
-    previous = body.conditional_node
+    # A body without Boolean outputs still runs before any record.
+    entry.add_state_order(call, selected.conditional_node)
+    previous = selected.conditional_node
     for index, (operation, _) in enumerate(outputs):
-        recorded = entry.add_op(operation, body.conditional_node[index + 2])
+        recorded = entry.add_op(operation, selected.conditional_node[index + 2])
         entry.add_state_order(previous, recorded)
         previous = recorded
     marker = entry.add_op(
-        tket_exts.result.result_bool(SHOT_SUCCESS_TAG), body.conditional_node[1]
+        tket_exts.result.result_bool(SHOT_SUCCESS_TAG), selected.conditional_node[1]
     )
     entry.add_state_order(previous, marker)
     entry.add_state_order(marker, entry.output_node)
-    entry.set_outputs(body.conditional_node[0])
+    entry.set_outputs(selected.conditional_node[0])
     graph.entrypoint = entry.parent_node
     graph[graph.module_root].metadata[_GUARD_KEY] = {"origin": origin, "shots": shots}
 

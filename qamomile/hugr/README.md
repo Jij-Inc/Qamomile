@@ -53,9 +53,16 @@ families are rejected before upload.
 
 Select an H2 syntax checker with the same `sample`, `run`, or executor `submit`
 interface used for hardware and emulators. Shot-dependent programs retain the
-same shot-number normalization, runtime range guard, and private success output
+same shot-number normalization, runtime range check, and private success output
 in their submitted QIR. Local conversion and range validation still happen
 before upload.
+
+The range check does not branch around the program. Every shot runs the same
+gates, so two-qubit gates stay outside conditional blocks; only gates the
+program itself selects by shot, such as single-qubit flips, remain
+conditional. A shot outside the requested range runs as logical shot 0 and
+records false for every output, including the private success output, so its
+job result is rejected as before.
 
 H2 syntax-check jobs provide compiler status and cost instead of measurement
 results. Refresh their provider state with `job.status()` or `job.raw_status()`;
@@ -83,7 +90,7 @@ For one payload, `qir` is `bytes`. For a multi-term expectation it is an ordered
 `tuple[bytes, ...]` containing every payload in that logical operation.
 
 Preparation binds runtime arguments, normalizes H2 shot numbers, and applies
-range guards and the existing table-proof fallback when needed. All payloads,
+range checks and the existing table-proof fallback when needed. All payloads,
 full generated names, targets, and typed restoration context are ready before
 authentication, project lookup, upload, or execution starts. A complete
 operation replaces one immutable latest record. Local preparation or validation
