@@ -414,6 +414,78 @@ def test_no_two_qubit_gate_is_inside_a_conditional_block(name, monkeypatch):
     assert reference["conditional"] >= _TWO_QUBIT_GATES
 
 
+# Two input words in contiguous shots collapse the input selection to one
+# predicate. With hugr-qir's default optimization ("aggressive") LLVM then
+# duplicated the whole evolution into both arms of that branch; the H2-2E
+# compiler rejected such a program on 2026-12-01.
+_CONTIGUOUS_INPUTS = [0b101, 0b101, 0b010, 0b010]
+
+
+def _contiguous_qir(kernel, opt_level=None, monkeypatch=None):
+    from qamomile.hugr import _qir
+
+    bindings = {"inputs": _CONTIGUOUS_INPUTS, "masks": _MASKS}
+    program = HugrTranspiler().transpile(
+        kernel,
+        parameters=list(bindings),
+        parameter_shapes={key: (len(value),) for key, value in bindings.items()},
+    )
+    prepared = prepare_execution(program._compiled, bindings)
+    package, guarded = prepare_h2_shot_range(prepared.package, _SHOTS, _H2_SHOT_ORIGIN)
+    assert guarded
+    if opt_level is None:
+        return to_h2_qir(package)[0]
+    with monkeypatch.context() as patch:
+        patch.setattr(_qir, "H2_QIR_OPT_LEVEL", opt_level)
+        return to_h2_qir(package)[0]
+
+
+@pytest.mark.parametrize("kernel", [_table_input_mask_zz, _table_input_mask_echo])
+def test_contiguous_inputs_keep_two_qubit_gates_unconditional(kernel, monkeypatch):
+    qircheck = pytest.importorskip("quantinuum_qircheck.api").qircheck
+    fixed = _contiguous_qir(kernel)
+    layout = _two_qubit_layout(fixed)
+    assert layout["conditional"] == 0
+    assert layout["unconditional"] >= _TWO_QUBIT_GATES - 1
+    qircheck(fixed)
+    # The analysis detects the duplication under the converter's default.
+    duplicated = _two_qubit_layout(_contiguous_qir(kernel, "aggressive", monkeypatch))
+    assert duplicated["unconditional"] == 0
+    assert duplicated["conditional"] >= 2 * (_TWO_QUBIT_GATES - 1)
+
+
+@pytest.mark.parametrize("kernel", [_table_input_mask_zz, _table_input_mask_echo])
+def test_contiguous_inputs_run_the_same_gates_as_the_aggressive_build(
+    kernel, monkeypatch
+):
+    fixed = _QirExecution(_contiguous_qir(kernel))
+    aggressive = _QirExecution(_contiguous_qir(kernel, "aggressive", monkeypatch))
+    for raw in range(_H2_SHOT_ORIGIN, _H2_SHOT_ORIGIN + _SHOTS):
+        actual_code, actual = fixed.run(raw)
+        expected_code, expected = aggressive.run(raw)
+        assert actual_code == expected_code == 0
+        assert actual.operations == expected.operations, raw
+        assert actual.outputs == expected.outputs, raw
+
+
+def test_h2_conversion_passes_the_less_optimization_level(monkeypatch):
+    import hugr_qir.hugr_to_qir as converter
+
+    from qamomile.hugr import _qir
+
+    seen = {}
+    original = converter.hugr_to_qir
+
+    def spy(*args, **kwargs):
+        seen.update(kwargs)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(converter, "hugr_to_qir", spy)
+    to_h2_qir(_h2_package("table-input-mask-zz")[1])
+    assert _qir.H2_QIR_OPT_LEVEL == "less"
+    assert seen["opt_level"] == "less"
+
+
 @pytest.mark.parametrize("name", list(_PROGRAMS))
 def test_in_range_shots_match_the_v0_15_2_gate_sequence_and_records(name, monkeypatch):
     origin = _H2_SHOT_ORIGIN

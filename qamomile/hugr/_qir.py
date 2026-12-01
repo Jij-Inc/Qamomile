@@ -11,6 +11,16 @@ from qamomile.circuit.transpiler import ExecutionError
 if TYPE_CHECKING:
     from hugr.package import Package
 
+# LLVM optimization level passed to hugr-qir. The converter's default
+# ("aggressive", and also "default") can duplicate a block that every shot
+# reaches into the arms of a preceding shot-dependent branch, for example when
+# the shot-selected inputs collapse to one predicate. That moves two-qubit gates
+# back into conditional blocks, which H2 hardware has mis-executed and which the
+# H2 emulator compiler rejects ("Blocks in Blocks with their own conditions").
+# "less" keeps the shared body in an unconditional block; "none" does not
+# produce valid QIR.
+H2_QIR_OPT_LEVEL = "less"
+
 
 class _H2AbortError(ExecutionError):
     """Identify an abort call rejected by the H2 converter's validator."""
@@ -82,6 +92,7 @@ def to_h2_qir(package: Package) -> tuple[bytes, dict[str, tuple[str, int]]]:
             output_format=output.OutputFormat.BITCODE,
             validate_qir=True,
             validate_hugr=True,
+            opt_level=H2_QIR_OPT_LEVEL,
         )
     except Exception as exc:
         if "@abort()" in str(exc):
