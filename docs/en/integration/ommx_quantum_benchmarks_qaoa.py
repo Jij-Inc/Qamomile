@@ -20,16 +20,9 @@
 #
 # # Using OMMX Quantum Benchmarks: Implementing and Benchmarking Quantum Algorithms with Qamomile
 #
-# This notebook shows how to run a Qamomile quantum algorithm on a problem
-# from a public benchmark dataset and compare its solution quality with a
-# classical solver in the same workflow.
+# This notebook shows how to run a Qamomile quantum algorithm on a problem from a public benchmark dataset and compare its solution quality with a classical solver in the same workflow.
 #
-# **Goal.** Build a QAOA solver in Qamomile, run it on a
-# **Low Autocorrelation Binary Sequences (LABS)** instance loaded from the
-# [OMMX Quantum Benchmarks](https://jij-inc.github.io/OmmxQuantumBenchmarks/en/)
-# dataset, and compare the result with the classical SCIP solver
-# accessed through the [`ommx-pyscipopt-adapter`](https://ommx-en-book.readthedocs.io/en/latest/user_guide/supported_ommx_adapters.html).
-# Both paths report the objective from the same OMMX benchmark problem.
+# **Goal.** Build a QAOA solver in Qamomile, run it on a **Low Autocorrelation Binary Sequences (LABS)** instance loaded from the [OMMX Quantum Benchmarks](https://jij-inc.github.io/OmmxQuantumBenchmarks/en/) dataset, and compare the result with the classical SCIP solver accessed through the [`ommx-pyscipopt-adapter`](https://ommx-en-book.readthedocs.io/en/latest/user_guide/supported_ommx_adapters.html). Both paths report the objective from the same OMMX benchmark problem.
 
 # %%
 # Install the additional packages used in this notebook.
@@ -152,19 +145,13 @@ assert instance.num_variables == 25
 # %% [markdown]
 # ## Algorithm: QAOA
 #
-# We build the QAOA circuit from scratch with `@qm.qkernel`, following the recipe in
-# [QAOA for MaxCut: Building the Circuit from Scratch](../algorithm/qaoa_maxcut).
-# Refer to that notebook for the gate-by-gate derivation; here we
-# focus on the implementation.
+# We build the QAOA circuit from scratch with `@qm.qkernel`, following the recipe in [QAOA for MaxCut: Building the Circuit from Scratch](../algorithm/qaoa_maxcut). Refer to that notebook for the gate-by-gate derivation; here we focus on the implementation.
 
 
 # %% [markdown]
 # ### Spin model from the OMMX instance
 #
-# Ten declared variables are absent from the benchmark objective and constraints.
-# Fix them to zero in an OMMX copy so the circuit needs only 15 qubits.
-# `QAOAConverter` keeps those values for final decoding. We normalize its spin
-# model by the largest absolute nonconstant coefficient (10,028 for `labs005`).
+# Ten declared variables are absent from the benchmark objective and constraints. Fix them to zero in an OMMX copy so the circuit needs only 15 qubits. `QAOAConverter` keeps those values for final decoding. We normalize its spin model by the largest absolute nonconstant coefficient (10,028 for `labs005`).
 
 
 # %%
@@ -495,8 +482,7 @@ print(
 #
 # 1. Loaded a LABS instance straight from the OMMX Quantum Benchmarks
 #    dataset as an `ommx.v1.Instance`.
-# 2. Prepared a 15-qubit spin model, ran a hand-written QAOA circuit on
-#    local Qiskit Aer, and decoded its measurements into an OMMX sample set.
+# 2. Prepared a 15-qubit spin model, ran a hand-written QAOA circuit on local Qiskit Aer, and decoded its measurements into an OMMX sample set.
 # 3. Compared the QAOA output (best shot, hit rate, sampling
 #    distribution) against SCIP via
 #    `ommx_pyscipopt_adapter.OMMXPySCIPOptAdapter.solve` on the same

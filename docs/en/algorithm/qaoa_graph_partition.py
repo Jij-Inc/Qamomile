@@ -20,13 +20,7 @@
 #
 # # QAOA for Graph Partitioning
 #
-# In this notebook, we solve a **graph partitioning** problem with the Quantum
-# Approximate Optimization Algorithm (QAOA): split the vertices of a graph into
-# two groups of equal size so that as few edges as possible run between the two
-# groups. The equal-size requirement is a constraint, and the standard QAOA
-# circuit has no direct way to impose one. We therefore add it to the cost as a
-# penalty term, and check every sampled solution against the original problem
-# afterwards.
+# In this notebook, we solve a **graph partitioning** problem with the Quantum Approximate Optimization Algorithm (QAOA): split the vertices of a graph into two groups of equal size so that as few edges as possible run between the two groups. The equal-size requirement is a constraint, and the standard QAOA circuit has no direct way to impose one. We therefore add it to the cost as a penalty term, and check every sampled solution against the original problem afterwards.
 #
 # Graph partitioning is not the same problem as MaxCut. It *minimizes* the
 # number of edges between the two groups, where MaxCut maximizes it, and it
@@ -37,8 +31,7 @@
 # 1. Write the problem with JijModeling, and fill in the graph data to get a
 #    concrete problem instance.
 # 2. Apply the OMMX penalty method explicitly and set its weight.
-# 3. Build the QAOA circuit from the penalized problem with Qamomile's
-#    `QAOAConverter`, and compile it.
+# 3. Build the QAOA circuit from the penalized problem with Qamomile's `QAOAConverter`, and compile it.
 # 4. Run the circuit repeatedly while a classical optimizer tunes its angles.
 # 5. Measure the circuit once more at the angles the optimizer returned, and
 #    evaluate every sample on the original problem.
@@ -181,15 +174,7 @@ plt.title(f"Graph: {graph.number_of_nodes()} vertices, {graph.number_of_edges()}
 plt.show()
 
 # %% [markdown]
-# To try another graph, change `NUM_NODES` and `EDGE_LIST`. Keep the number of
-# vertices even, and keep at least one edge. Counts in the assertions in this
-# notebook, such as the 16 edges here and the 28 terms of the Hamiltonian
-# below, hold for this graph only, so update them too. Also check that the
-# penalty weight is still large enough, as explained in
-# [Penalty Formulation](#qaoa-graph-partition-penalty-formulation). If it is
-# too small, the brute-force check under
-# [Create the Penalty Model](#qaoa-graph-partition-penalty-model) stops the
-# notebook.
+# To try another graph, change `NUM_NODES` and `EDGE_LIST`. Keep the number of vertices even, and keep at least one edge. Counts in the assertions in this notebook, such as the 16 edges here and the 28 terms of the Hamiltonian below, hold for this graph only, so update them too. Also check that the penalty weight is still large enough, as explained in [Penalty Formulation](#qaoa-graph-partition-penalty-formulation). If it is too small, the brute-force check under [Create the Penalty Model](#qaoa-graph-partition-penalty-model) stops the notebook.
 #
 # The [Result](#qaoa-graph-partition-result) section checks the run with three
 # assertions. The share of feasible samples must be larger than among uniformly
@@ -289,18 +274,7 @@ assert all(
 # (qaoa-graph-partition-algorithm)=
 # ## Algorithm
 #
-# The Quantum Approximate Optimization Algorithm was introduced by
-# {cite:t}`10.48550/arXiv.1411.4028`.
-# Its input is a cost function: a rule that gives a number, the cost, to every
-# assignment of the binary variables. From this function QAOA builds a circuit
-# with $2p$ adjustable angles, where $p$ is a number of repeated layers that we
-# choose. Running the circuit and measuring the qubits returns one assignment.
-# A classical optimizer tunes the angles so that the measurements are likely to
-# return assignments of low cost. This section first turns the constrained
-# problem into an unconstrained one with a single cost function, the form that
-# QAOA needs, and writes that function as an Ising energy. It then explains the
-# circuit and its state, how the angles are tuned, and how the samples are
-# checked against the original problem.
+# The Quantum Approximate Optimization Algorithm was introduced by {cite:t}`10.48550/arXiv.1411.4028`. Its input is a cost function: a rule that gives a number, the cost, to every assignment of the binary variables. From this function QAOA builds a circuit with $2p$ adjustable angles, where $p$ is a number of repeated layers that we choose. Running the circuit and measuring the qubits returns one assignment. A classical optimizer tunes the angles so that the measurements are likely to return assignments of low cost. This section first turns the constrained problem into an unconstrained one with a single cost function, the form that QAOA needs, and writes that function as an Ising energy. It then explains the circuit and its state, how the angles are tuned, and how the samples are checked against the original problem.
 #
 # (qaoa-graph-partition-penalty-formulation)=
 # ### Penalty Formulation
@@ -325,18 +299,7 @@ assert all(
 # $E_\lambda$ can be infeasible. For example, at $\lambda = 0$ the minimum puts
 # every vertex in one group, where no edge crosses.
 #
-# A simple estimate looks at one move. Take an equal-size partition and move
-# one vertex to the other group. The penalty rises from 0 to $\lambda$. The cut
-# size falls by at most the number of crossing edges at that vertex, which is
-# at most $\min(\Delta, |V|/2)$, where $\Delta$ is the largest number of edges
-# at any vertex. So the move does not lower the energy if
-# $\lambda \ge \min(\Delta, |V|/2)$. This is the comparison made by
-# {cite:t}`10.3389/fphy.2014.00005` (Section
-# 2.2). This graph has $\Delta = 5$ and $|V| = 8$, so the estimate asks for
-# $\lambda \ge 4$. It considers a single move only, so it is an estimate and
-# not a proof. We use $\lambda = 4$, and
-# [Create the Penalty Model](#qaoa-graph-partition-penalty-model) checks by
-# brute force that this value works.
+# A simple estimate looks at one move. Take an equal-size partition and move one vertex to the other group. The penalty rises from 0 to $\lambda$. The cut size falls by at most the number of crossing edges at that vertex, which is at most $\min(\Delta, |V|/2)$, where $\Delta$ is the largest number of edges at any vertex. So the move does not lower the energy if $\lambda \ge \min(\Delta, |V|/2)$. This is the comparison made by {cite:t}`10.3389/fphy.2014.00005` (Section 2.2). This graph has $\Delta = 5$ and $|V| = 8$, so the estimate asks for $\lambda \ge 4$. It considers a single move only, so it is an estimate and not a proof. We use $\lambda = 4$, and [Create the Penalty Model](#qaoa-graph-partition-penalty-model) checks by brute force that this value works.
 #
 # ### Ising Form
 #
@@ -561,30 +524,16 @@ assert all(
 # algorithm for this reason: the quantum circuit evaluates the cost at given
 # angles, and a classical computer searches for the angles.
 #
-# This notebook uses SciPy's Constrained Optimization BY Linear Approximation
-# (COBYLA) method, which needs no gradients. It keeps the values at $2p + 1$
-# sets of angles, fits a linear function of the angles through them, and uses
-# that function to choose the next set. Each step costs a single evaluation.
-# The [Result](#qaoa-graph-partition-result) section shows how it starts and
-# stops.
+# This notebook uses SciPy's Constrained Optimization BY Linear Approximation (COBYLA) method, which needs no gradients. It keeps the values at $2p + 1$ sets of angles, fits a linear function of the angles through them, and uses that function to choose the next set. Each step costs a single evaluation. The [Result](#qaoa-graph-partition-result) section shows how it starts and stops.
 #
 # The circuit is sampled in two phases. During optimization, the samples at
 # each set of angles serve only to estimate $F_p$, and their individual
 # bitstrings are not used. After optimization, a final batch at the returned
 # angles gives the candidates for the answer.
 #
-# More layers can only help in principle. Let $M_p$ be the smallest value of
-# $F_p$ over all angles. Then $M_p \le M_{p-1}$, and $M_p$ approaches the
-# minimum of $E_\lambda$ as $p \to \infty$
-# ({cite:t}`10.48550/arXiv.1411.4028`,
-# Eqs. (9) and (10), written there for maximization). At a small, fixed $p$
-# there is no such guarantee, and the result also depends on the optimizer, the
-# starting angles, the number of shots and $\lambda$.
+# More layers can only help in principle. Let $M_p$ be the smallest value of $F_p$ over all angles. Then $M_p \le M_{p-1}$, and $M_p$ approaches the minimum of $E_\lambda$ as $p \to \infty$ ({cite:t}`10.48550/arXiv.1411.4028`, Eqs. (9) and (10), written there for maximization). At a small, fixed $p$ there is no such guarantee, and the result also depends on the optimizer, the starting angles, the number of shots and $\lambda$.
 #
-# **Starting angles.** Optimization from random starting angles tends to end in
-# poor local minima, as reported for MaxCut
-# {cite:p}`10.22331/q-2021-07-01-491`.
-# We therefore start from angles taken from quantum annealing.
+# **Starting angles.** Optimization from random starting angles tends to end in poor local minima, as reported for MaxCut {cite:p}`10.22331/q-2021-07-01-491`. We therefore start from angles taken from quantum annealing.
 #
 # Quantum annealing prepares the lowest-energy state of one Hamiltonian and
 # then changes the Hamiltonian slowly into the one of the problem. We take
@@ -593,21 +542,7 @@ assert all(
 # H(s) = -(1 - s) \sum_u X_u + s\, H_C
 # $$
 #
-# and let $s$ go from 0 to 1. At $s = 0$ the lowest-energy state is the uniform
-# state, which is where the circuit starts. At $s = 1$ the lowest energy
-# belongs to the optimal partition, and its two assignments share it. A system
-# that starts in the lowest-energy state stays close to the lowest-energy state
-# while the Hamiltonian changes, if the change is slow enough and an energy gap
-# keeps that state apart from the others
-# {cite:p}`10.1103/RevModPhys.90.015002`.
-# The two assignments that share the lowest energy do not break this condition.
-# Swapping the two groups changes neither $H(s)$ nor the uniform state, so the
-# state keeps this symmetry along the way, and only the gap to other states
-# with the same symmetry matters. If that gap stays open, a slow enough change
-# ends in the equal superposition of the two assignments, and a measurement
-# then returns the optimal partition. The [QAOA for MaxCut](qaoa_maxcut)
-# notebook uses the same idea to choose its starting angles. We do not check the
-# condition here, and use the idea only as a guide for choosing the angles.
+# and let $s$ go from 0 to 1. At $s = 0$ the lowest-energy state is the uniform state, which is where the circuit starts. At $s = 1$ the lowest energy belongs to the optimal partition, and its two assignments share it. A system that starts in the lowest-energy state stays close to the lowest-energy state while the Hamiltonian changes, if the change is slow enough and an energy gap keeps that state apart from the others {cite:p}`10.1103/RevModPhys.90.015002`. The two assignments that share the lowest energy do not break this condition. Swapping the two groups changes neither $H(s)$ nor the uniform state, so the state keeps this symmetry along the way, and only the gap to other states with the same symmetry matters. If that gap stays open, a slow enough change ends in the equal superposition of the two assignments, and a measurement then returns the optimal partition. The [QAOA for MaxCut](qaoa_maxcut) notebook uses the same idea to choose its starting angles. We do not check the condition here, and use the idea only as a guide for choosing the angles.
 #
 # To turn this into layers, let the change take a total time $T$, so that
 # $s = t/T$ at time $t$, and cut it into $p$ steps of equal duration
@@ -644,16 +579,7 @@ assert all(
 # change is slow enough, so the ramp is a starting point, which the optimizer
 # then improves.
 #
-# The step $\Delta t$ has to fit the energies of the problem. Sack and Serbyn
-# found $\Delta t = 0.75$ for MaxCut on 3-regular graphs, where every coupling
-# is 1 and each spin has three of them. Here every spin is coupled to all seven
-# others, with strength 1.5 or 2. With $\Delta t = 0.75$ the ramp alone gives
-# an expected energy of 19.4, above the 16 of uniformly random bitstrings, and
-# with $\Delta t = 0.4$ it gives 8.6. We use $\Delta t = 0.4$, chosen by trying
-# several values on this graph, so it is a setting of this notebook and not a
-# general rule. With $p = 5$, the starting angles are
-# $\boldsymbol{\gamma} = (0.04, 0.12, 0.2, 0.28, 0.36)$ and
-# $\boldsymbol{\beta} = (-0.36, -0.28, -0.2, -0.12, -0.04)$.
+# The step $\Delta t$ has to fit the energies of the problem. Sack and Serbyn found $\Delta t = 0.75$ for MaxCut on 3-regular graphs, where every coupling is 1 and each spin has three of them. Here every spin is coupled to all seven others, with strength 1.5 or 2. With $\Delta t = 0.75$ the ramp alone gives an expected energy of 19.4, above the 16 of uniformly random bitstrings, and with $\Delta t = 0.4$ it gives 8.6. We use $\Delta t = 0.4$, chosen by trying several values on this graph, so it is a setting of this notebook and not a general rule. With $p = 5$, the starting angles are $\boldsymbol{\gamma} = (0.04, 0.12, 0.2, 0.28, 0.36)$ and $\boldsymbol{\beta} = (-0.36, -0.28, -0.2, -0.12, -0.04)$.
 #
 # ### Feasibility after Sampling
 #
@@ -679,10 +605,7 @@ assert all(
 # (qaoa-graph-partition-penalty-model)=
 # ### Create the Penalty Model
 #
-# QAOA accepts an unconstrained objective. Apply the OMMX penalty method
-# with the chosen weight and pass that prepared instance to the converter.
-# `converter.model` contains the penalized cost and its Hamiltonian. Keep
-# `instance` so that the original cut and feasibility can be evaluated later.
+# QAOA accepts an unconstrained objective. Apply the OMMX penalty method with the chosen weight and pass that prepared instance to the converter. `converter.model` contains the penalized cost and its Hamiltonian. Keep `instance` so that the original cut and feasibility can be evaluated later.
 
 # %%
 PENALTY_WEIGHT = 4.0
@@ -744,13 +667,7 @@ assert all(sum(bits) == NUM_NODES // 2 for bits in minimizers)
 # %% [markdown]
 # ### Build and Compile the Circuit
 #
-# `QAOAConverter` builds the QAOA circuit of the
-# [Algorithm](#qaoa-graph-partition-algorithm) section from `model`,
-# here with $p = 5$ layers. In this notebook, `qm.Reference()`, Qamomile's
-# built-in simulator, takes the place of a quantum computer. We compile the
-# circuit once. The angles `gammas` and `betas` stay open as parameters and get
-# their values at run time, so every evaluation can reuse the same compiled
-# circuit.
+# `QAOAConverter` builds the QAOA circuit of the [Algorithm](#qaoa-graph-partition-algorithm) section from `model`, here with $p = 5$ layers. In this notebook, `qm.Reference()`, Qamomile's built-in simulator, takes the place of a quantum computer. We compile the circuit once. The angles `gammas` and `betas` stay open as parameters and get their values at run time, so every evaluation can reuse the same compiled circuit.
 
 # %%
 LAYERS = 1 if docs_test_mode else 5
@@ -915,18 +832,7 @@ plt.show()
 # %% [markdown]
 # ### Sample and Evaluate
 #
-# This is the second sampling phase. A final run at the returned angles gives
-# the candidate partitions. It has a seed of its own, so it is a new batch, and
-# its mean energy is a new estimate of $F_p$. This estimate can lie above the
-# smallest estimate of the optimization, which is the lowest of many noisy
-# values, and it does in this run. The cell also prints the standard error of
-# this mean, the standard deviation of the sample energies divided by
-# $\sqrt{256}$. This is the uncertainty of one estimate mentioned under
-# Optimize the Angles. We decode the record and evaluate its states on the
-# original instance to obtain feasibility and cut size for every shot.
-# The cell compares the share of feasible samples with the share among
-# uniformly random bitstrings. These are what the circuit returns when every
-# angle is zero, so the comparison shows what the layers add.
+# This is the second sampling phase. A final run at the returned angles gives the candidate partitions. It has a seed of its own, so it is a new batch, and its mean energy is a new estimate of $F_p$. This estimate can lie above the smallest estimate of the optimization, which is the lowest of many noisy values, and it does in this run. The cell also prints the standard error of this mean, the standard deviation of the sample energies divided by $\sqrt{256}$. This is the uncertainty of one estimate mentioned under Optimize the Angles. We decode the record and evaluate its states on the original instance to obtain feasibility and cut size for every shot. The cell compares the share of feasible samples with the share among uniformly random bitstrings. These are what the circuit returns when every angle is zero, so the comparison shows what the layers add.
 
 # %%
 record = qm.run(
@@ -1024,9 +930,7 @@ if not docs_test_mode:
 # %% [markdown]
 # ### Distribution of Cut Sizes
 #
-# The sample set contains one sample ID per shot. We count the IDs for each cut size among the feasible
-# samples, and compare them with what uniformly random bitstrings would give in
-# the same number of shots.
+# The sample set contains one sample ID per shot. We count the IDs for each cut size among the feasible samples, and compare them with what uniformly random bitstrings would give in the same number of shots.
 
 # %%
 # Count the feasible samples for each cut size.
@@ -1121,12 +1025,8 @@ plt.show()
 #
 # 1. Wrote a graph partitioning problem with JijModeling, and found its exact
 #    solution, with cut size 6, by trying every assignment.
-# 2. Turned the equal-size constraint into a quadratic penalty with
-#    the OMMX penalty method, and checked by brute force that the weight $\lambda = 4$ is
-#    large enough.
-# 3. Built and compiled the QAOA circuit with `QAOAConverter`. The penalty
-#    couples every pair of vertices, so each of the 5 layers has 28 $R_{ZZ}$
-#    rotations, although the graph has only 16 edges.
+# 2. Turned the equal-size constraint into a quadratic penalty with the OMMX penalty method, and checked by brute force that the weight $\lambda = 4$ is large enough.
+# 3. Built and compiled the QAOA circuit with `QAOAConverter`. The penalty couples every pair of vertices, so each of the 5 layers has 28 $R_{ZZ}$ rotations, although the graph has only 16 edges.
 # 4. Tuned the 10 angles with COBYLA, starting from a linear ramp. Every
 #    evaluation ran the compiled circuit at a new set of angles and returned
 #    the mean energy of its samples.

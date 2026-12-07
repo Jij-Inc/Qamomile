@@ -21,9 +21,7 @@
 #
 # # QSVT Filtering to solve Graph Partitioning
 #
-# This notebook explains how to use the Quantum Singular Value Transform (QSVT)
-# to find the ground energy of a given Hamiltonian and solve the Graph
-# Partitioning problem.
+# This notebook explains how to use the Quantum Singular Value Transform (QSVT) to find the ground energy of a given Hamiltonian and solve the Graph Partitioning problem.
 #
 # The ground-energy algorithm of Lin and Tong {cite:p}`10.48550/arXiv.2002.12508`
 # finds the lowest eigenvalue of a cost Hamiltonian by *filtering*. For a given
@@ -33,10 +31,7 @@
 # fraction of shots surviving post-selection tells a classical binary search
 # which way to move $\mu$.
 #
-# This notebook runs that whole loop on a graph-partitioning instance and
-# demonstrates how to use the Qamomile library through the
-# `QSVTEigenstateFilterConverter`: build the block encoding, probe one
-# threshold, then let the binary search locate the ground energy on its own.
+# This notebook runs that whole loop on a graph-partitioning instance and demonstrates how to use the Qamomile library through the `QSVTEigenstateFilterConverter`: build the block encoding, probe one threshold, then let the binary search locate the ground energy on its own.
 
 # %%
 # Install the latest Qamomile through pip!
@@ -61,9 +56,7 @@ SEED = 42
 # %% [markdown]
 # ## Problem Settings
 #
-# Graph partitioning splits the vertices into two equal halves while cutting as
-# few edges as possible. We minimise the number of cut edges subject to an
-# equal-size constraint, which we add to the objective as a penalty with weight 1.
+# Graph partitioning splits the vertices into two equal halves while cutting as few edges as possible. We minimise the number of cut edges subject to an equal-size constraint, which we add to the objective as a penalty with weight 1.
 #
 # See [QAOA for Graph Partitioning](qaoa_graph_partition) for more details about
 # the Graph Partitioning problem itself.
@@ -189,13 +182,7 @@ instance = problem.eval(instance_data)
 # %% [markdown]
 # ## Implementation with Qamomile
 #
-# Qamomile provides the eigenstate-filtering algorithm described above as
-# `QSVTEigenstateFilterConverter` in `qamomile.optimization.qsvt_eigenstate_filter`.
-# We explicitly penalize the equality in OMMX, then pass the resulting instance
-# to the converter. The weight of 1 fixes the spectrum used in this example.
-# The converter builds the probe circuit for each threshold and decodes
-# successful measurements into an OMMX SampleSet. We use the original instance
-# to read the cut size without the penalty.
+# Qamomile provides the eigenstate-filtering algorithm described above as `QSVTEigenstateFilterConverter` in `qamomile.optimization.qsvt_eigenstate_filter`. We explicitly penalize the equality in OMMX, then pass the resulting instance to the converter. The weight of 1 fixes the spectrum used in this example. The converter builds the probe circuit for each threshold and decodes successful measurements into an OMMX SampleSet. We use the original instance to read the cut size without the penalty.
 #
 # Several internal parameters decide the solution quality, and we explain each of
 # them below, as well as how to choose them.
@@ -242,21 +229,16 @@ assert low <= energies.min() and energies.max() <= high
 # %% [markdown]
 # ### One threshold
 #
-# The converter bakes $\mu$ into the circuit, so each threshold needs its own
-# compilation. The filter keeps the eigenspace below $\mu$ by default, which is
-# what a search for the minimum eigenvalue (ground energy) wants.
+# The converter bakes $\mu$ into the circuit, so each threshold needs its own compilation. The filter keeps the eigenspace below $\mu$ by default, which is what a search for the minimum eigenvalue (ground energy) wants.
 #
-# Use the minimization energy of `conv.model`, including the constant. For
-# an OMMX problem maximizing $10+x$, selecting scores above $10.5$ corresponds
-# to filtering energies of $-10-x$ below `mu=-10.5`.
+# Use the minimization energy of `conv.model`, including the constant. For an OMMX problem maximizing $10+x$, selecting scores above $10.5$ corresponds to filtering energies of $-10-x$ below `mu=-10.5`.
 #
 # `degree` and `delta` are paired: `delta` sets the width of the polynomial's
 # transition and `degree` is the degree of the Chebyshev expansion, which must be
 # large enough to represent it.
 #
 # :::{note}
-# If not chosen, `degree` and `delta` are set to a default value by the
-# converter.
+# If not chosen, `degree` and `delta` are set to a default value by the converter.
 # :::
 #
 # The resolution is given by
@@ -324,10 +306,7 @@ if not docs_test_mode:
 # asks Rust to independently verify the real polynomial and its phase response
 # before accepting the candidate.
 #
-# The converter builds the quantum circuit of the projector. The circuit is run
-# and we compute the success probability from the sample counts with the
-# `estimate_success(record.result).probability` value. (The exact computation above is only a reference
-# used to check the precision.)
+# The converter builds the quantum circuit of the projector. The circuit is run and we compute the success probability from the sample counts with the `estimate_success(record.result).probability` value. (The exact computation above is only a reference used to check the precision.)
 
 # %% [markdown]
 # ### Building blocks
@@ -557,9 +536,7 @@ if best is not None:
 #
 # In this notebook, we:
 #
-# - Solved a graph-partitioning instance end to end with
-#   `QSVTEigenstateFilterConverter`, recovering the unique optimal split of the
-#   triangular prism.
+# - Solved a graph-partitioning instance end to end with `QSVTEigenstateFilterConverter`, recovering the unique optimal split of the triangular prism.
 # - Saw why the algorithm is probabilistic: $P_\mu = (I - R)/2$ is not unitary,
 #   so a Hadamard test realises it and every shot must be post-selected on the
 #   probe, real-component extraction, and signal registers together.

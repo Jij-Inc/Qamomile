@@ -20,10 +20,7 @@
 #
 # # Quantum Approximate Optimization Algorithm (QAOA) for MaxCut
 #
-# In this notebook, we solve a small **MaxCut** problem with QAOA: split the
-# vertices of a graph into two groups so that as many edges as possible run
-# between the two groups. We build the QAOA circuit ourselves from Hadamard and
-# rotation gates, so that every part of the algorithm appears in the code.
+# In this notebook, we solve a small **MaxCut** problem with QAOA: split the vertices of a graph into two groups so that as many edges as possible run between the two groups. We build the QAOA circuit ourselves from Hadamard and rotation gates, so that every part of the algorithm appears in the code.
 #
 # The notebook follows these steps:
 #
@@ -37,12 +34,7 @@
 #    measured.
 # 5. Build the same state in one call with Qamomile's built-in `qaoa_state`.
 #
-# **Prerequisites**: qubits, quantum gates and measurement. If you are new to
-# these, start with
-# [Your First Quantum Kernel](../tutorial/01_your_first_quantum_kernel.ipynb).
-# No prior knowledge of QAOA is needed. For a problem with a constraint, solved
-# with Qamomile's higher-level `QAOAConverter`, see
-# [QAOA for Graph Partitioning](qaoa_graph_partition).
+# **Prerequisites**: qubits, quantum gates and measurement. If you are new to these, start with [Your First Quantum Kernel](../tutorial/01_your_first_quantum_kernel.ipynb). No prior knowledge of QAOA is needed. For a problem with a constraint, solved with Qamomile's higher-level `QAOAConverter`, see [QAOA for Graph Partitioning](qaoa_graph_partition).
 
 # %% [markdown]
 # ## Installation
@@ -98,12 +90,7 @@ from qamomile.stdlib import qaoa_state
 # and the goal is to find a spin assignment $\boldsymbol{s}$ that maximizes
 # $C(\boldsymbol{s})$. The largest value is the MaxCut value of the graph.
 #
-# MaxCut can also be written with binary variables $x_i \in \{0, 1\}$, through
-# $s_i = 1 - 2x_i$, as a Quadratic Unconstrained Binary Optimization (QUBO)
-# problem. An edge then contributes $x_i + x_j - 2x_i x_j$ instead of
-# $(1 - s_i s_j)/2$. We use spin variables throughout this notebook: each edge
-# then gives a single product $s_i s_j$, which is the form of the Ising model
-# used below.
+# MaxCut can also be written with binary variables $x_i \in \{0, 1\}$, through $s_i = 1 - 2x_i$, as a Quadratic Unconstrained Binary Optimization (QUBO) problem. An edge then contributes $x_i + x_j - 2x_i x_j$ instead of $(1 - s_i s_j)/2$. We use spin variables throughout this notebook: each edge then gives a single product $s_i s_j$, which is the form of the Ising model used below.
 
 # %% [markdown]
 # ### Problem Instance
@@ -138,18 +125,7 @@ plt.title(f"Graph: {num_nodes} vertices, {G.number_of_edges()} edges")
 plt.show()
 
 # %% [markdown]
-# To try another graph, change the edge list. Label the vertices
-# $0, 1, \dots, n-1$ without gaps, because the code uses these labels as
-# positions in the spin assignments. Counts in the assertions in this notebook,
-# such as the 6 edges here and the cut size 5 in the exact solution, hold for
-# this graph only, so update them too. The exact solution tries all $2^n$ spin
-# assignments, so it slows down quickly as $n$ grows. The
-# [Result](#qaoa-maxcut-result) section checks the run against the exact
-# solution with assertions: the largest measured cut must be a largest cut of
-# the graph, and so must the cut measured most often. QAOA guarantees neither.
-# If one of them fails for your graph, the notebook stops there with an
-# `AssertionError`. This reports a weaker QAOA result on that graph, not a
-# mistake in the code.
+# To try another graph, change the edge list. Label the vertices $0, 1, \dots, n-1$ without gaps, because the code uses these labels as positions in the spin assignments. Counts in the assertions in this notebook, such as the 6 edges here and the cut size 5 in the exact solution, hold for this graph only, so update them too. The exact solution tries all $2^n$ spin assignments, so it slows down quickly as $n$ grows. The [Result](#qaoa-maxcut-result) section checks the run against the exact solution with assertions: the largest measured cut must be a largest cut of the graph, and so must the cut measured most often. QAOA guarantees neither. If one of them fails for your graph, the notebook stops there with an `AssertionError`. This reports a weaker QAOA result on that graph, not a mistake in the code.
 
 # %% [markdown]
 # ### Ising Formulation
@@ -273,13 +249,7 @@ assert all(
 # (qaoa-maxcut-algorithm)=
 # ## Algorithm
 #
-# The Quantum Approximate Optimization Algorithm was introduced by
-# {cite:t}`10.48550/arXiv.1411.4028`.
-# It prepares a quantum state with a circuit of $p$ layers, built from $H_C$
-# and $2p$ angles, two per layer. The state is measured, and a classical
-# optimizer tunes the angles so that the measurements are likely to give a
-# large cut. This section explains the state, how it becomes gates, how the
-# angles are tuned, and how the answer is read out.
+# The Quantum Approximate Optimization Algorithm was introduced by {cite:t}`10.48550/arXiv.1411.4028`. It prepares a quantum state with a circuit of $p$ layers, built from $H_C$ and $2p$ angles, two per layer. The state is measured, and a classical optimizer tunes the angles so that the measurements are likely to give a large cut. This section explains the state, how it becomes gates, how the angles are tuned, and how the answer is read out.
 #
 # ### The QAOA State
 #
@@ -437,25 +407,13 @@ assert all(
 # the number of layers, starting angles, optimizer and shot count. The
 # [Result](#qaoa-maxcut-result) section shows the optimization loop.
 #
-# **Starting angles.** Random starting angles can lead to poor local minima
-# in MaxCut {cite:p}`10.22331/q-2021-07-01-491`.
-# We use angles motivated by quantum annealing, which slowly changes the
-# Hamiltonian
+# **Starting angles.** Random starting angles can lead to poor local minima in MaxCut {cite:p}`10.22331/q-2021-07-01-491`. We use angles motivated by quantum annealing, which slowly changes the Hamiltonian
 #
 # $$
 # H(s) = -(1 - s) \sum_i X_i + s\, H_C
 # $$
 #
-# from $s = 0$ to $s = 1$. A ground state is a state of lowest energy.
-# Initially it is the uniform superposition. The final ground states encode
-# maximum cuts. The adiabatic theorem motivates following the ground state
-# when the change is
-# slow enough and the relevant energy gap remains open
-# {cite:p}`10.1103/RevModPhys.90.015002`.
-# Here the Hamiltonian and initial state are unchanged by flipping all spins,
-# so the relevant gap is to other states with the same symmetry. We do not
-# verify this gap condition; annealing only guides our choice of starting
-# angles.
+# from $s = 0$ to $s = 1$. A ground state is a state of lowest energy. Initially it is the uniform superposition. The final ground states encode maximum cuts. The adiabatic theorem motivates following the ground state when the change is slow enough and the relevant energy gap remains open {cite:p}`10.1103/RevModPhys.90.015002`. Here the Hamiltonian and initial state are unchanged by flipping all spins, so the relevant gap is to other states with the same symmetry. We do not verify this gap condition; annealing only guides our choice of starting angles.
 #
 # For a total time $T$, divide the evolution into $p$ steps of duration
 # $\Delta t = T/p$. Approximate $s = t/T$ within each step by its midpoint:
@@ -509,13 +467,7 @@ assert all(
 # flipped copy together. Counting how often each cut occurs gives its
 # measured frequency.
 #
-# For each measured cut, we count the crossing edges and take the largest
-# cut as the answer. This follows the sampling-and-evaluation procedure in
-# {cite:t}`10.48550/arXiv.1411.4028`,
-# Sec. I. The largest measured cut is at least as large as the sample
-# average, but it need not be the graph's maximum cut. The
-# [Result](#qaoa-maxcut-result) section compares it with the exact solution
-# and checks whether the maximum cut is also the most frequently measured.
+# For each measured cut, we count the crossing edges and take the largest cut as the answer. This follows the sampling-and-evaluation procedure in {cite:t}`10.48550/arXiv.1411.4028`, Sec. I. The largest measured cut is at least as large as the sample average, but it need not be the graph's maximum cut. The [Result](#qaoa-maxcut-result) section compares it with the exact solution and checks whether the maximum cut is also the most frequently measured.
 
 # %% [markdown]
 # ## Implementation with Qamomile
@@ -717,14 +669,7 @@ assert qm.resources.ResourceStudy.from_bytes(study.to_bytes()) == study
 #
 # ### Optimize the Angles
 #
-# `cost_fn` is the function that COBYLA evaluates. Each call runs the compiled
-# circuit with `sample_shots` shots at the given angles. `converter.decode`
-# then converts every measured bitstring into a spin assignment by
-# $s_i = 1 - 2z_i$ and computes its energy, and `cost_fn` returns the mean of
-# these energies over the shots, which is the estimate of $F_p$. It also
-# appends the value to `cost_history`, so that the list holds one entry per
-# evaluation. `scipy.optimize.minimize` receives `cost_fn` and the starting
-# angles, and calls `cost_fn` each time COBYLA needs a value.
+# `cost_fn` is the function that COBYLA evaluates. Each call runs the compiled circuit with `sample_shots` shots at the given angles. `converter.decode` then converts every measured bitstring into a spin assignment by $s_i = 1 - 2z_i$ and computes its energy, and `cost_fn` returns the mean of these energies over the shots, which is the estimate of $F_p$. It also appends the value to `cost_history`, so that the list holds one entry per evaluation. `scipy.optimize.minimize` receives `cost_fn` and the starting angles, and calls `cost_fn` each time COBYLA needs a value.
 #
 # The starting angles are the linear ramp of the
 # [Algorithm](#qaoa-maxcut-algorithm) section with $\Delta t = 0.75$. The array
@@ -938,11 +883,7 @@ plt.show()
 #
 # ### Using `qaoa_state`
 #
-# Steps 1 to 4 built the QAOA state by hand. `qamomile.stdlib.qaoa_state`
-# builds it in one call. It takes the number of qubits, the number of layers,
-# the cost Hamiltonian and the angles, and returns the qubits in the QAOA
-# state. The Hamiltonian comes from the model as `converter.hamiltonian`, so
-# the edges and coefficients no longer have to be passed one by one.
+# Steps 1 to 4 built the QAOA state by hand. `qamomile.stdlib.qaoa_state` builds it in one call. It takes the number of qubits, the number of layers, the cost Hamiltonian and the angles, and returns the qubits in the QAOA state. The Hamiltonian comes from the model as `converter.hamiltonian`, so the edges and coefficients no longer have to be passed one by one.
 
 
 # %%
@@ -1032,9 +973,7 @@ assert decoded_manual.mean_energy == decoded_builtin.mean_energy
 # and reuse the kernels. The time step $\Delta t$ of the ramp was taken from
 # MaxCut on 3-regular graphs and may need to change with the model.
 #
-# For a problem with a constraint, written with JijModeling and solved with the
-# higher-level `QAOAConverter`, see
-# [QAOA for Graph Partitioning](qaoa_graph_partition).
+# For a problem with a constraint, written with JijModeling and solved with the higher-level `QAOAConverter`, see [QAOA for Graph Partitioning](qaoa_graph_partition).
 
 # %% [markdown]
 # (qaoa-maxcut-small-angle-analysis)=

@@ -169,8 +169,7 @@ assert len(instance.constraints) == graph.number_of_nodes()
 # %% [markdown]
 # ## 3. Convert the Problem into a QAOA Circuit
 #
-# **QUBO** (quadratic unconstrained binary optimization) minimizes a quadratic expression in binary variables without explicit constraints.
-# OMMX's `uniform_penalty_method()` adds penalties for constraint violations to the original objective. Setting the penalty weight gives a QUBO instance. Our QUBO is
+# **QUBO** (quadratic unconstrained binary optimization) minimizes a quadratic expression in binary variables without explicit constraints. OMMX's `uniform_penalty_method()` adds penalties for constraint violations to the original objective. Setting the penalty weight gives a QUBO instance. Our QUBO is
 #
 # $$
 # F(x)=f(x)+A\sum_{v=0}^{N-1}\left(\sum_{c=0}^{K-1}x_{v,c}-1\right)^2.
@@ -182,14 +181,9 @@ assert len(instance.constraints) == graph.number_of_nodes()
 # A feasible solution has $F(x)=f(x)\leq |E|$; a candidate that violates a constraint has $F(x)\geq A$.
 # The optimal solution of the QUBO therefore also satisfies the constraints.
 #
-# Substituting $x=(1-z)/2$ replaces binary variables with spin variables $z\in\{+1,-1\}$, giving an Ising model.
-# `QAOAConverter(qubo_instance)` reads the QUBO as a model of binary variables, and `to_ising()` performs this substitution.
-# Using the corresponding cost Hamiltonian, `QAOAConverter(spin_model).program(layers=1)` creates a single-layer QAOA circuit, and `qm.compile(...)` compiles it for the simulator.
-# This model needs no auxiliary variables, so the qubit count equals the number of binary variables: $NK=12$.
+# Substituting $x=(1-z)/2$ replaces binary variables with spin variables $z\in\{+1,-1\}$, giving an Ising model. `QAOAConverter(qubo_instance)` reads the QUBO as a model of binary variables, and `to_ising()` performs this substitution. Using the corresponding cost Hamiltonian, `QAOAConverter(spin_model).program(layers=1)` creates a single-layer QAOA circuit, and `qm.compile(...)` compiles it for the simulator. This model needs no auxiliary variables, so the qubit count equals the number of binary variables: $NK=12$.
 #
-# `normalize_by_abs_max()` normalizes the coefficients by dividing them all by the same positive constant. This leaves the bit strings with minimum energy unchanged.
-# The normalized circuit keeps the same qubit order, so `converter` can still decode its measurements in Section 5.
-# `qm.qiskit.Aer()` sets up execution on the Qiskit Aer simulator.
+# `normalize_by_abs_max()` normalizes the coefficients by dividing them all by the same positive constant. This leaves the bit strings with minimum energy unchanged. The normalized circuit keeps the same qubit order, so `converter` can still decode its measurements in Section 5. `qm.qiskit.Aer()` sets up execution on the Qiskit Aer simulator.
 
 # %%
 penalty_weight = graph.number_of_edges() + 1
@@ -268,9 +262,7 @@ print("optimized parameters:", optimized.x)
 # %% [markdown]
 # ## 5. Decode Measurements into Color Assignments
 #
-# Using the optimized parameters, we take `FINAL_SHOTS` measurement shots. `converter.decode()` maps each shot back to the variables of the OMMX instance and returns an OMMX `SampleSet`.
-# The sample set records whether each shot satisfies the one-hot constraints. A feasible shot has zero penalty, so its objective value equals the original $f(x)$.
-# Changing the simulator seed can change the measurement results.
+# Using the optimized parameters, we take `FINAL_SHOTS` measurement shots. `converter.decode()` maps each shot back to the variables of the OMMX instance and returns an OMMX `SampleSet`. The sample set records whether each shot satisfies the one-hot constraints. A feasible shot has zero penalty, so its objective value equals the original $f(x)$. Changing the simulator seed can change the measurement results.
 #
 # The expected energy minimized in the previous section includes penalties.
 # **To compare solutions, we use the original objective value without penalties.** For a feasible solution, this is the number of conflicts.
@@ -564,5 +556,4 @@ plt.show()
 # We formulated the problem in JijModeling, created a QAOA circuit from an OMMX instance, and evaluated the resulting solutions against the original problem.
 # Passing the same instance to classical solvers let us **compare the objective values of feasible solutions and execution times on a common basis**.
 #
-# For API details, see the [JijModeling modeling guide](https://jij-inc-jijmodeling-tutorials-en.readthedocs-hosted.com/en/v2.6.0/basics/modeling.html) and
-# the [Qamomile QAOA converter reference](../api/optimization/qaoa.md).
+# For API details, see the [JijModeling modeling guide](https://jij-inc-jijmodeling-tutorials-en.readthedocs-hosted.com/en/v2.6.0/basics/modeling.html) and the [Qamomile QAOA converter reference](../api/optimization/qaoa.md).

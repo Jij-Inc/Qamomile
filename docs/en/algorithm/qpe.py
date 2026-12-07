@@ -144,11 +144,7 @@ endpoint = Aer()
 # qubits start in $|0\rangle^{\otimes m}$, and we write $M=2^m$.
 #
 # :::{note} Superpositions of Eigenstates
-# More generally, the target-register input does not have to be a single
-# eigenstate. If it is a superposition of eigenstates, QPE measures one of the
-# corresponding eigenphases with probability determined by that eigenstate's
-# weight in the input state. This notebook uses one known eigenstate so the
-# phase-kickback algebra and sampled output are easy to read.
+# More generally, the target-register input does not have to be a single eigenstate. If it is a superposition of eigenstates, QPE measures one of the corresponding eigenphases with probability determined by that eigenstate's weight in the input state. This notebook uses one known eigenstate so the phase-kickback algebra and sampled output are easy to read.
 # :::
 #
 # ### Step 1: Put the counting qubits in superposition

@@ -452,8 +452,7 @@ assert all(
 # (qaoa-graph-partition-penalty-model)=
 # ### ペナルティモデルの作成
 #
-# QAOAは制約のない目的関数を受け取ります。OMMXのペナルティ法で重みを明示し、変換後のインスタンスをConverterに渡します。
-# `converter.model` はペナルティ付きコストとそのハミルトニアンを提供します。元のカット数と制約の充足をあとで確認するため、変換前の `instance` も保持します。
+# QAOAは制約のない目的関数を受け取ります。OMMXのペナルティ法で重みを明示し、変換後のインスタンスをConverterに渡します。`converter.model`はペナルティ付きコストとそのハミルトニアンを提供します。元のカット数と制約の充足をあとで確認するため、変換前の`instance`も保持します。
 
 # %%
 PENALTY_WEIGHT = 4.0

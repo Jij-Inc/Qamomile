@@ -19,26 +19,15 @@
 #
 # # Grover Adaptive Search for Combinatorial Polynomial Binary Optimization
 #
-# In this notebook, we solve a small **portfolio selection** problem with
-# Grover Adaptive Search (GAS): for each of nine assets we decide whether to buy
-# it, so that a cost that combines risk and expected return is as small as
-# possible. The cost is a polynomial of binary variables, and there is no
-# constraint.
+# In this notebook, we solve a small **portfolio selection** problem with Grover Adaptive Search (GAS): for each of nine assets we decide whether to buy it, so that a cost that combines risk and expected return is as small as possible. The cost is a polynomial of binary variables, and there is no constraint.
 #
-# GAS finds the minimum of such a cost by repeating one step
-# {cite:p}`10.22331/q-2021-04-08-428`.
-# It keeps a threshold $y$, the lowest cost found so far. It repeatedly uses
-# Grover's search algorithm to ask which assignments have a cost below $y$.
-# When a measurement returns an assignment with a cost below $y$, that cost
-# becomes the new threshold. A classical loop repeats this until the
-# threshold stops improving.
+# GAS finds the minimum of such a cost by repeating one step {cite:p}`10.22331/q-2021-04-08-428`. It keeps a threshold $y$, the lowest cost found so far. It repeatedly uses Grover's search algorithm to ask which assignments have a cost below $y$. When a measurement returns an assignment with a cost below $y$, that cost becomes the new threshold. A classical loop repeats this until the threshold stops improving.
 #
 # The notebook follows these steps:
 #
 # 1. Write the cost as a `BinaryModel`, and find the exact minimum by trying
 #    every assignment.
-# 2. Build the circuit of one round, for a fixed threshold, with Qamomile's
-#    `GASConverter`.
+# 2. Build the circuit of one round, for a fixed threshold, with Qamomile's `GASConverter`.
 # 3. Run one round and compare its samples with what Grover's algorithm
 #    predicts.
 # 4. Write the classical loop that lowers the threshold, and compare its result
@@ -202,18 +191,12 @@ if not docs_test_mode:
 # P_r = \sin^2\big((2r+1)\,\theta\big), \qquad \sin^2\theta = M/N
 # $$
 #
-# {cite:p}`10.48550/arXiv.quant-ph/9605034`.
-# The probability rises and then falls again as $r$ increases, so the best
-# number of iterations depends on $M$.
+# {cite:p}`10.48550/arXiv.quant-ph/9605034`. The probability rises and then falls again as $r$ increases, so the best number of iterations depends on $M$.
 
 # %% [markdown]
 # ### The Oracle for $f(\boldsymbol{x}) < y$
 #
-# The circuit has two registers: $n$ *decision qubits* for the assignment, and
-# a *value register* that holds a whole number in two's complement. A
-# preparation $A_y$ puts the decision qubits into the uniform superposition and
-# writes $f(\boldsymbol{x}) - y$ into the value register
-# {cite:p}`10.22331/q-2021-04-08-428`:
+# The circuit has two registers: $n$ *decision qubits* for the assignment, and a *value register* that holds a whole number in two's complement. A preparation $A_y$ puts the decision qubits into the uniform superposition and writes $f(\boldsymbol{x}) - y$ into the value register {cite:p}`10.22331/q-2021-04-08-428`:
 #
 # $$
 # A_y\,|0\rangle = \frac{1}{\sqrt{N}} \sum_{\boldsymbol{x}} |\boldsymbol{x}\rangle\,|f(\boldsymbol{x}) - y\rangle
@@ -227,9 +210,7 @@ if not docs_test_mode:
 # $|0\rangle$, and does nothing otherwise. The product equals the reflection up
 # to a factor $-1$, which changes no probability.
 #
-# The value register must be wide enough to hold every $f(\boldsymbol{x}) - y$.
-# Otherwise a value wraps around and gets the wrong sign. `GASConverter`
-# chooses the width from the coefficients.
+# The value register must be wide enough to hold every $f(\boldsymbol{x}) - y$. Otherwise a value wraps around and gets the wrong sign. `GASConverter` chooses the width from the coefficients.
 
 # %% [markdown]
 # ### The Adaptive Loop
@@ -260,11 +241,7 @@ if not docs_test_mode:
 #
 # ### Build One Round
 #
-# `GASConverter` builds the program of one round from the model, a threshold
-# and a number of iterations: the preparation $A_y$, then the oracle and the
-# reflection `iterations` times, and a measurement. Here we set the threshold
-# to $y = 0$ and use one iteration. Buying nothing costs $f(0, \dots, 0) = 0$,
-# so this round searches for a portfolio that is better than buying nothing.
+# `GASConverter` builds the program of one round from the model, a threshold and a number of iterations: the preparation $A_y$, then the oracle and the reflection `iterations` times, and a measurement. Here we set the threshold to $y = 0$ and use one iteration. Buying nothing costs $f(0, \dots, 0) = 0$, so this round searches for a portfolio that is better than buying nothing.
 
 # %%
 # The cost of buying nothing.
@@ -287,11 +264,7 @@ print(f"Qubits of one round: {num_qubits}")
 # number of iterations does not change it.
 #
 # :::{note}
-# The coefficients here are integers, so the value register holds every
-# $f(\boldsymbol{x}) - y$ exactly. For real coefficients, `GASConverter`
-# quantizes the model and the threshold together and exposes the result as
-# `converter.integer_encoding(threshold=y)`, whose `model` and `scale` describe the integer cost.
-# For OMMX maximization, `threshold` uses the minimization energy of `converter.model`: a source score above 10.5 corresponds to an energy below -10.5.
+# The coefficients here are integers, so the value register holds every $f(\boldsymbol{x}) - y$ exactly. For real coefficients, `GASConverter` quantizes the model and the threshold together and exposes the result as `converter.integer_encoding(threshold=y)`, whose `model` and `scale` describe the integer cost. For OMMX maximization, `threshold` uses the minimization energy of `converter.model`: a source score above 10.5 corresponds to an energy below -10.5.
 # :::
 
 # %% [markdown]
@@ -313,9 +286,7 @@ print(f"Measured assignment: {bits}")
 print(f"Cost: {sample.energy}")
 
 # %% [markdown]
-# `converter.decode(record)` holds the measured assignments. With one shot it holds one
-# sample, which `converter.decode(record).lowest` returns. Its `assignment` pairs each
-# variable with its value, and its `energy` is the cost of the assignment.
+# `converter.decode(record)` holds the measured assignments. With one shot it holds one sample, which `converter.decode(record).lowest` returns. Its `assignment` pairs each variable with its value, and its `energy` is the cost of the assignment.
 
 # %% [markdown]
 # ## Result
@@ -427,14 +398,11 @@ if not docs_test_mode:
 # %% [markdown]
 # ## Summary
 #
-# In this notebook, we solved a portfolio selection problem with Grover
-# Adaptive Search:
+# In this notebook, we solved a portfolio selection problem with Grover Adaptive Search:
 #
 # 1. We wrote the cost as a `BinaryModel` and found the exact minimum by trying
 #    every assignment.
-# 2. We built one round for a fixed threshold with `GASConverter`, and saw
-#    that the share of rounds below the threshold follows
-#    $\sin^2((2r+1)\,\theta)$.
+# 2. We built one round for a fixed threshold with `GASConverter`, and saw that the share of rounds below the threshold follows $\sin^2((2r+1)\,\theta)$.
 # 3. We ran the adaptive loop, which lowers the threshold after every
 #    improvement and draws the number of iterations at random, and it reached
 #    the exact minimum.
