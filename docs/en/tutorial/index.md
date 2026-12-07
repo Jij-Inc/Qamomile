@@ -4,7 +4,7 @@ slug: tutorial
 
 # Tutorials
 
-Nine tutorials covering quantum functions, execution, reuse, and resource estimation. Start with the first chapter if you are new to Qamomile.
+These tutorials cover what you need to run common quantum computations with Qamomile, such as defining quantum kernels, estimating resources, and executing programs. Each page takes one topic far enough for you to use it for the first time. The pages assume that you can write Python and know the basics of quantum circuits, and they do not teach quantum computing itself. Start with the first chapter if you are new to Qamomile; later chapters link to the earlier ones they build on. [Usage](../usage/index.md) covers individual features in more depth.
 
 ::::{grid} 1 1 1 1
 
@@ -54,12 +54,6 @@ Prepare a GHZ state with reusable QKernels and pass kernels as arguments.
 :header: **8. Hermitian Operators**
 :link: 08_hermitian_decomposition
 Decompose a small Hermitian matrix into a sum of Pauli operators and simulate its time evolution.
-:::
-
-:::{card}
-:header: **9. Compilation and Transpilation**
-:link: 09_compilation_and_transpilation
-Learn how to compile for a target and run quantum programs in different environments.
 :::
 
 ::::

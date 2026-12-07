@@ -216,6 +216,15 @@ def test_cirq_executes_symbolic_observable_recipe() -> None:
     exercise_symbolic_observable_backend(endpoint=CirqSimulator(), seed=2)
 
 
+def test_cirq_executes_qdrift_composition() -> None:
+    """Cirq executes seeded qDRIFT through ordinary Pauli evolution."""
+    from qamomile.cirq import CirqSimulator
+
+    from .test_qdrift import exercise_qdrift_backend
+
+    exercise_qdrift_backend(endpoint=CirqSimulator(), seed=2)
+
+
 def test_cirq_executes_a_normalized_optimization_model() -> None:
     """Cirq executes the shared Rust-normalized model witness."""
 

@@ -23,11 +23,13 @@ jobs:
     timeout-minutes: 10
     env:
       MPLBACKEND: Agg
+      BASE_REV: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || 'origin/main' }}
     steps:
       - name: Check out the repository
         # v4.4.0 = https://github.com/actions/checkout/releases/tag/v4.4.0
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Python
@@ -46,6 +48,12 @@ jobs:
 
       - name: Install dependencies
         run: uv sync --frozen --no-default-groups --group docs --extra hugr
+
+      - name: Check paragraph breaks in changed documentation
+        run: uv run --no-sync python -m docs.check_changed_prose --base "$BASE_REV"
+
+      - name: Check changed article and card titles
+        run: uv run --no-sync python -m docs.check_card_titles --base "$BASE_REV"
 
       - name: Verify optional documentation dependencies
         run: >-

@@ -144,6 +144,35 @@ def test_qir_shared_static_library_witnesses(function: qm.QKernel) -> None:
     assert _counts(artifact) == expected
 
 
+def test_qir_executes_static_qdrift_composition() -> None:
+    """Seeded qDRIFT exports to executable Base Profile bitcode."""
+    from .test_qdrift import static_qdrift_sample
+
+    artifact = qm.compile(static_qdrift_sample, to=QIR())
+    module = pyqir.Module.from_bitcode(pyqir.Context(), load_bitcode(artifact))
+    assert module.verify() is None
+    expected = qm.run(
+        static_qdrift_sample, on=qm.Reference(), shots=8, seed=7
+    ).result.counts
+    assert _counts(artifact) == expected == {(1, 1, 0): 8}
+
+
+def test_qir_executes_a_qdrift_order_wider_than_one_machine_word() -> None:
+    """Forty sampled draws packed into 80 bits export in their sampled order."""
+    from .test_qdrift import wide_qdrift_sample
+
+    artifact = qm.compile(wide_qdrift_sample, to=QIR())
+    assert _counts(artifact) == {(1, 0, 1): 8}
+
+
+def test_qir_rejects_qdrift_runtime_time() -> None:
+    """qDRIFT runtime time remains unavailable to standalone Base Profile export."""
+    from .test_qdrift import qdrift_sample
+
+    with pytest.raises(qm.ArtifactError, match="Q7015"):
+        qm.compile(qdrift_sample, to=QIR())
+
+
 def test_qir_records_reordered_duplicate_and_private_measurements() -> None:
     """Only source-selected results are recorded, with duplicates and ordering."""
     source = """
@@ -239,6 +268,14 @@ def test_qir_rejects_launch_parameters_instead_of_exporting_a_recipe(
     source = f"import qamomile as qm\n@qm.qkernel\ndef sample({parameter}) -> qm.Bits[1]:\n    state = qm.qubits(1)\n    {body}\n    return qm.measure(state)\n"
     with pytest.raises(qm.ArtifactError, match="Q7015"):
         _compile(source)
+
+
+def test_qir_rejects_the_runtime_converter_ansatz(
+    measured_converter_program: qm.Program,
+) -> None:
+    """The PCE and QRAO state preparation cannot become a standalone module."""
+    with pytest.raises(qm.ArtifactError, match="Q7015.*parameterized_execution"):
+        qm.compile(measured_converter_program, to=QIR())
 
 
 def test_qir_rejects_computed_classical_output() -> None:

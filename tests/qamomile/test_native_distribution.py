@@ -112,6 +112,7 @@ def test_native_distribution_exposes_required_compiler_boundaries() -> None:
         "plan_boolean_lifts",
         "plan_pauli_realization",
         "plan_lcu_coefficients",
+        "qdrift_schedules",
         "plan_ekera_hastad",
         "plan_modular_multiplication",
         "plan_qwc_pauli_expectation",

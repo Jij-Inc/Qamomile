@@ -354,7 +354,7 @@ def test_braket_executes_variational_composition() -> None:
 
     from qamomile.braket import BraketLocal
 
-    exercise_variational_backend(endpoint=BraketLocal())
+    exercise_variational_backend(endpoint=BraketLocal(), seed=None)
 
 
 def test_braket_executes_grover_adaptive_search() -> None:
@@ -370,7 +370,16 @@ def test_braket_executes_product_formula_composition() -> None:
 
     from qamomile.braket import BraketLocal
 
-    exercise_product_formula_backend(endpoint=BraketLocal())
+    exercise_product_formula_backend(endpoint=BraketLocal(), seed=None)
+
+
+def test_braket_executes_qdrift_composition() -> None:
+    """Braket executes seeded qDRIFT through ordinary Pauli evolution."""
+    from qamomile.braket import BraketLocal
+
+    from .test_qdrift import exercise_qdrift_backend
+
+    exercise_qdrift_backend(endpoint=BraketLocal(), seed=None)
 
 
 def test_braket_executes_uniformly_controlled_rotation() -> None:
@@ -386,7 +395,7 @@ def test_braket_executes_coherent_xor_lookup() -> None:
 
     from qamomile.braket import BraketLocal
 
-    exercise_xor_lookup_backend(endpoint=BraketLocal())
+    exercise_xor_lookup_backend(endpoint=BraketLocal(), seed=None)
 
 
 def test_braket_executes_sparse_matrix_lookup() -> None:
@@ -394,7 +403,7 @@ def test_braket_executes_sparse_matrix_lookup() -> None:
 
     from qamomile.braket import BraketLocal
 
-    exercise_sparse_lookup_backend(endpoint=BraketLocal())
+    exercise_sparse_lookup_backend(endpoint=BraketLocal(), seed=None)
 
 
 def test_braket_executes_runtime_matrix_access() -> None:
@@ -402,7 +411,7 @@ def test_braket_executes_runtime_matrix_access() -> None:
 
     from qamomile.braket import BraketLocal
 
-    exercise_runtime_matrix_backend(endpoint=BraketLocal())
+    exercise_runtime_matrix_backend(endpoint=BraketLocal(), seed=None)
 
 
 def test_braket_executes_runtime_qsvt_phases() -> None:
@@ -410,7 +419,7 @@ def test_braket_executes_runtime_qsvt_phases() -> None:
 
     from qamomile.braket import BraketLocal
 
-    exercise_runtime_qsvt_backend(endpoint=BraketLocal())
+    exercise_runtime_qsvt_backend(endpoint=BraketLocal(), seed=None)
 
 
 @dataclass
@@ -497,7 +506,9 @@ def test_braket_reuses_runtime_parametric_amplitude_artifact() -> None:
 
     from qamomile.braket import Braket, BraketLocal
 
-    exercise_runtime_amplitude_backend(endpoint=BraketLocal(), target=Braket())
+    exercise_runtime_amplitude_backend(
+        endpoint=BraketLocal(), target=Braket(), seed=None
+    )
 
 
 def test_braket_executes_functional_pauli_block_encoding() -> None:
@@ -505,7 +516,7 @@ def test_braket_executes_functional_pauli_block_encoding() -> None:
 
     from qamomile.braket import BraketLocal
 
-    exercise_pauli_block_backend(endpoint=BraketLocal())
+    exercise_pauli_block_backend(endpoint=BraketLocal(), seed=None)
 
 
 def test_braket_executes_functional_block_producers() -> None:
@@ -513,7 +524,7 @@ def test_braket_executes_functional_block_producers() -> None:
 
     from qamomile.braket import BraketLocal
 
-    exercise_functional_block_producers_backend(endpoint=BraketLocal())
+    exercise_functional_block_producers_backend(endpoint=BraketLocal(), seed=None)
 
 
 def test_braket_executes_standard_python_record_results() -> None:
@@ -614,7 +625,7 @@ def test_braket_executes_functional_phase_estimation() -> None:
 
     assert qm.run(qpe_sample, on=BraketLocal(), shots=4).result.counts == {(1, 0, 1): 4}
     assert qm.expectation(qpe_state, qm.Z(0), on=BraketLocal(), shots=4).value == -1.0
-    exercise_nary_tensor_backend(endpoint=BraketLocal())
+    exercise_nary_tensor_backend(endpoint=BraketLocal(), seed=None)
 
 
 def test_braket_decodes_typed_fixed_point_after_q0_first_order() -> None:
@@ -622,8 +633,8 @@ def test_braket_decodes_typed_fixed_point_after_q0_first_order() -> None:
 
     from qamomile.braket import BraketLocal
 
-    exercise_fixed_qpe_backend(endpoint=BraketLocal())
-    exercise_windowed_qpe_backend(endpoint=BraketLocal())
+    exercise_fixed_qpe_backend(endpoint=BraketLocal(), seed=None)
+    exercise_windowed_qpe_backend(endpoint=BraketLocal(), seed=None)
     exercise_documented_windowed_qpe_backend(endpoint=BraketLocal())
     exercise_documented_reversible_arithmetic_backend(endpoint=BraketLocal())
     exercise_documented_gf2_arithmetic_backend(endpoint=BraketLocal())
@@ -660,7 +671,7 @@ def test_braket_executes_functional_modular_arithmetic() -> None:
 
     from qamomile.braket import Braket, BraketLocal, load_openqasm
 
-    exercise_modular_arithmetic_backend(endpoint=BraketLocal())
+    exercise_modular_arithmetic_backend(endpoint=BraketLocal(), seed=None)
     source = load_openqasm(qm.compile(subtract_register_sample, to=Braket()))
     assert "cnot q[1], q[4];" in source
     assert "ccnot q[1], q[4], q[5];" in source

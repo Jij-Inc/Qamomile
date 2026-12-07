@@ -28,7 +28,11 @@
 
 # %%
 # Put every import used by the notebook here.
+import os
+
 # import qamomile as qm
+
+docs_test_mode = os.environ.get("QAMOMILE_DOCS_TEST") == "1"
 
 # %% [markdown]
 # ## Feature or Workflow
@@ -41,8 +45,11 @@
 # Show the smallest Qamomile example that demonstrates the feature.
 
 # %%
-# Build the minimal example here.
+# Run the minimal example and display its result.
 # Assert the important shape, value, or behavior.
+
+# %% [markdown]
+# Point out the part of the result that demonstrates the feature.
 
 # %% [markdown]
 # ## Common Pattern

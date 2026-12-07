@@ -353,7 +353,7 @@ def test_quri_parts_deferred_expression_failure_has_stable_diagnostic():
     artifact = qm.compile(
         qm.build_source(source).specialize("sample"), to=endpoint.target
     )
-    with pytest.raises(qm.ExecutionError, match="Q8711"):
+    with pytest.raises(qm.ExecutionError, match="Q4482:.*division by zero"):
         qm.execute(artifact, on=endpoint, parameters={"theta": 0.0})
 
 

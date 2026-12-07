@@ -90,40 +90,18 @@ the actual articles. Compiler boundaries are documented in the
 [Python package](../qamomile/__init__.py); regression-only programs belong under
 `tests/`.
 
-The docs are reader-first, Qamomile-first, and testable. Each article should
-teach one clear purpose: a Qamomile workflow, an algorithm implemented with
-Qamomile, an integration boundary, or one usage detail. If a page needs two
-independent goals, split it into two pages.
+The rules for writing a page live in the
+[docs-authoring skill](../.claude/skills/docs-authoring/SKILL.md). Read it
+before adding or editing a page. It applies to human authors as well as agents.
 
-### Content principles
-
-- **One notebook for one purpose**: keep each notebook focused on a single outcome.
-- **Reader-first explanations**: prefer the shortest path that helps a user
-  understand and run the example. Move detailed mechanics into `usage/` pages.
-- **Verified claims only**: avoid unreviewed academic claims. When an algorithm
-  page needs theory, keep the statement narrow, cite or link the source, and
-  verify the implemented behavior with assertions or reference values.
-- **Qamomile-first examples**: use Qamomile functions, observables, optimization helpers,
-  drawings, resource estimates, and execution APIs wherever possible.
-- **Use MyST figures**: authored figures and screenshots should use MyST
-  `figure` directives so captions, alt text, and layout stay explicit.
-- **Commit static images as files**: when adding an image that is not generated
-  by Python during notebook execution (for example, not a matplotlib output),
-  add it as an image file and reference that file. Do not embed static images
-  as notebook blobs or base64 payloads.
-- **Docs as tests**: every runnable notebook should include assertions for the
-  important shapes, counts, or result properties. Keep runtime small enough for
-  [tests/docs/test_tutorials.py](../tests/docs/test_tutorials.py).
-- **Keep bilingual examples in sync.** The docs tests compare the executable
-  code in each English and Japanese pair and run the English page. Comments
-  and docstrings can be translated. Keep executable strings such as error
-  messages, plot labels, and dictionary keys in English in both versions.
-  For pages with an existing [localization record](../.github/docs-localization/),
-  the tests check each program against its recorded digest and run both pages.
-- **No manual References section**: use MyST cross-references, citations, or
-  external links instead of hand-maintaining a References section.
-- **Use MyST notes for remarks**: tips, notes, and remarks should use
-  `:::{note}` blocks.
+- [Choosing a section](../.claude/skills/docs-authoring/SKILL.md#choosing-a-section)
+  decides where a new page goes.
+- The [section guidance](../.claude/skills/docs-authoring/references/section-guidance.md)
+  says who each section is for, what its pages cover, and what they leave out.
+  The paragraph at the top of each section `index.md` tells readers the same
+  thing. Change both together.
+- The [page conventions](../.claude/skills/docs-authoring/references/page-conventions.md)
+  apply to every article page.
 
 ### Skeletons
 
@@ -212,9 +190,19 @@ credential-free engine integrations exercised by the documentation suite.
 Pages that require external credentials still need their service-specific
 setup.
 
+### Checking paragraphs
+
+Before requesting review, check that new and edited prose follows the shared [paragraph conventions](../.claude/skills/docs-authoring/references/page-conventions.md#paragraphs). Run this command from the repository root.
+
+```bash
+uv run --no-sync python -m docs.check_changed_prose
+```
+
+The check compares the working tree, including new files, with the common ancestor of your branch and `origin/main`. Use `--base REV` to select a different base. It reports the source file and line for breaks touched by your changes under `docs/en/` and `docs/ja/`. Join the reported lines if they form one paragraph, or add a blank line if a new paragraph begins there.
+
 ### Editing an existing page
 
-1. Edit the `.py` source — never the `.ipynb` directly.
+1. Edit the `.py` source following the [notebook authoring conventions](../.claude/skills/docs-authoring/references/page-conventions.md).
 2. Sync, execute, and build the edited page.
 
    English page:
@@ -243,7 +231,10 @@ setup.
 
 ### Creating a new page
 
-1. **Choose the English and Japanese templates** for the article type in the
+1. **Choose the section** with the
+   [docs-authoring skill](../.claude/skills/docs-authoring/SKILL.md#choosing-a-section)
+   and read its section guidance. Then **choose the English and Japanese
+   templates** for the article type in the
    [skeleton guide](skeletons/README.md). Use the same article filename in the
    matching `en/` and `ja/` sections and translate the English article using the
    Japanese template.
@@ -327,7 +318,7 @@ Update each of the following:
 
    # <Section Title>
 
-   One-line description of the section.
+   Three to five sentences telling readers what the pages cover and leave out.
 
    ## All articles
 
@@ -374,6 +365,11 @@ Update each of the following:
    specific credentialed or side-effecting pages via `SKIP_TUTORIALS`.
 8. **Update the `Directory Guide` section of this README** to
    mention the new directory.
+9. **Write the section's guidance** as the
+   [docs-authoring skill](../.claude/skills/docs-authoring/SKILL.md#adding-a-section)
+   requires: the reader-facing paragraph in both `index.md` files, the entry in
+   the section guidance, and a template pair or the name of the existing
+   template the section uses.
 
 After these steps, run `./docs/build.sh build` to verify the new section
 appears in the rendered nav and that auto-managed content (chip

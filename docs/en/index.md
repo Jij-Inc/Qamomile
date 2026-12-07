@@ -124,7 +124,7 @@ Install Qamomile and add Qiskit, Cirq, QURI Parts, CUDA-Q, Braket, or HUGR only 
 :::{card}
 :header: **Tutorials**
 :link: tutorial/index.md
-Learn typed functions, functional quantum values, parameters, resources, execution, and target compilation.
+Learn typed functions, functional quantum values, parameters, resources, and execution.
 :::
 
 :::{card}
@@ -150,7 +150,7 @@ Practical guides for implementing and running quantum algorithms such as QAOA an
 :::{card}
 :header: **Usage**
 :link: usage/index.md
-Task-focused guides for individual Qamomile modules, such as `BinaryModel`.
+In-depth guides to individual Qamomile features, such as `BinaryModel`.
 :::
 
 :::{card}

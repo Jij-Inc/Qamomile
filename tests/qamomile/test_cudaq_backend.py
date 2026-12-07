@@ -377,6 +377,16 @@ def test_cudaq_executes_product_formula_composition() -> None:
     exercise_product_formula_backend(endpoint=CudaqLocal(), seed=2)
 
 
+def test_cudaq_executes_qdrift_composition() -> None:
+    """CUDA-Q executes seeded qDRIFT through ordinary Pauli evolution."""
+    pytest.importorskip("cudaq")
+    from qamomile.cudaq import CudaqLocal
+
+    from .test_qdrift import exercise_qdrift_backend
+
+    exercise_qdrift_backend(endpoint=CudaqLocal(), seed=2)
+
+
 def test_cudaq_executes_uniformly_controlled_rotation() -> None:
     """CUDA-Q executes the public function-composed Gray walk."""
 

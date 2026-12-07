@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import enum
-import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -11,7 +10,8 @@ from typing import Generic, TypeVar
 
 from qamomile.observable import Hamiltonian, _hamiltonian_from_native_header
 
-from .model import BinaryModel, DecodedSample, DecodedSamples, VarType
+from .._pauli_readout import ExpectationVector, expectation_values
+from ..model import BinaryModel, DecodedSample, DecodedSamples, VarType
 
 _Domain = TypeVar("_Domain", bound=VarType)
 
@@ -74,17 +74,31 @@ class QRACEncoding(Generic[_Domain]):
         object.__setattr__(self, "_decode_cell_limit", cell_limit)
 
     @property
-    def correlations(self) -> Mapping[int, Hamiltonian]:
+    def observable_by_variable(self) -> Mapping[int, Hamiltonian]:
         """Return original variable IDs mapped to their decode observables."""
 
         return MappingProxyType(
             dict(zip(self.model.variables, self.observables, strict=True))
         )
 
-    def sign_decode(self, expectations: Sequence[float]) -> DecodedSamples[_Domain]:
-        """Round one complete expectation vector by sign."""
+    def sign_decode(self, expectations: ExpectationVector) -> DecodedSamples[_Domain]:
+        """Round one complete expectation vector by sign.
 
-        values = _expectations(expectations, self.model.num_variables)
+        Args:
+            expectations (ExpectationVector): One raw value per observable, in
+                observable order.
+
+        Returns:
+            DecodedSamples[_Domain]: The rounded assignment in the model's domain.
+
+        Raises:
+            TypeError: If expectations is not a real numeric sequence, or native
+                QRAC planning is unavailable.
+            ValueError: If the length differs from the number of variables or a
+                value is not finite or lies outside [-1, 1].
+        """
+
+        values = expectation_values(expectations, self.model.num_variables)
         decode = getattr(self._native_plan, "sign_decode", None)
         if not callable(decode):
             raise TypeError("Q7580: native QRAC planning is unavailable")
@@ -250,26 +264,6 @@ def _decode_native_samples(
             )
         )
     return tuple(samples)
-
-
-def _expectations(values: object, width: int) -> tuple[float, ...]:
-    """Validate one QRAC observable coordinate."""
-
-    if isinstance(values, (str, bytes, bytearray)) or not isinstance(values, Sequence):
-        raise TypeError("expectations must be a real numeric sequence")
-    if len(values) != width:
-        raise ValueError(f"expected {width} expectation values, got {len(values)}")
-    normalized: list[float] = []
-    for value in values:
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise TypeError("expectations must contain only real numbers")
-        expectation = float(value)
-        if not math.isfinite(expectation):
-            raise ValueError("expectations must be finite")
-        if not -1.0 <= expectation <= 1.0:
-            raise ValueError("expectations must lie in [-1, 1]")
-        normalized.append(expectation)
-    return tuple(normalized)
 
 
 def _spins(values: object, width: int) -> tuple[int, ...]:

@@ -19,26 +19,26 @@
 #
 # # Grover Adaptive Search for Combinatorial Polynomial Binary Optimization
 #
-# In this tutorial, we solve a small **portfolio selection** problem with
+# In this notebook, we solve a small **portfolio selection** problem with
 # Grover Adaptive Search (GAS): for each of nine assets we decide whether to buy
 # it, so that a cost that combines risk and expected return is as small as
 # possible. The cost is a polynomial of binary variables, and there is no
 # constraint.
 #
 # GAS finds the minimum of such a cost by repeating one step
-# ([Gilliam, Woerner and Gonciulea, Quantum 5, 428 (2021)](https://doi.org/10.22331/q-2021-04-08-428)).
+# {cite:p}`10.22331/q-2021-04-08-428`.
 # It keeps a threshold $y$, the lowest cost found so far. It repeatedly uses
 # Grover's search algorithm to ask which assignments have a cost below $y$.
 # When a measurement returns an assignment with a cost below $y$, that cost
 # becomes the new threshold. A classical loop repeats this until the
 # threshold stops improving.
 #
-# The tutorial follows these steps:
+# The notebook follows these steps:
 #
 # 1. Write the cost as a `BinaryModel`, and find the exact minimum by trying
 #    every assignment.
 # 2. Build the circuit of one round, for a fixed threshold, with Qamomile's
-#    `GASExperiment`.
+#    `GASConverter`.
 # 3. Run one round and compare its samples with what Grover's algorithm
 #    predicts.
 # 4. Write the classical loop that lowers the threshold, and compare its result
@@ -62,7 +62,7 @@ import os
 import numpy as np
 
 import qamomile as qm
-from qamomile.optimization import BinaryModel, GASExperiment
+from qamomile.optimization import BinaryModel, GASConverter
 
 docs_test_mode = os.environ.get("QAMOMILE_DOCS_TEST") == "1"
 
@@ -202,7 +202,7 @@ if not docs_test_mode:
 # P_r = \sin^2\big((2r+1)\,\theta\big), \qquad \sin^2\theta = M/N
 # $$
 #
-# ([Boyer, Brassard, Høyer and Tapp, arXiv:quant-ph/9605034](https://doi.org/10.48550/arXiv.quant-ph/9605034)).
+# {cite:p}`10.48550/arXiv.quant-ph/9605034`.
 # The probability rises and then falls again as $r$ increases, so the best
 # number of iterations depends on $M$.
 
@@ -213,7 +213,7 @@ if not docs_test_mode:
 # a *value register* that holds a whole number in two's complement. A
 # preparation $A_y$ puts the decision qubits into the uniform superposition and
 # writes $f(\boldsymbol{x}) - y$ into the value register
-# ([Gilliam, Woerner and Gonciulea, Quantum 5, 428 (2021)](https://doi.org/10.22331/q-2021-04-08-428)):
+# {cite:p}`10.22331/q-2021-04-08-428`:
 #
 # $$
 # A_y\,|0\rangle = \frac{1}{\sqrt{N}} \sum_{\boldsymbol{x}} |\boldsymbol{x}\rangle\,|f(\boldsymbol{x}) - y\rangle
@@ -228,7 +228,7 @@ if not docs_test_mode:
 # to a factor $-1$, which changes no probability.
 #
 # The value register must be wide enough to hold every $f(\boldsymbol{x}) - y$.
-# Otherwise a value wraps around and gets the wrong sign. `GASExperiment`
+# Otherwise a value wraps around and gets the wrong sign. `GASConverter`
 # chooses the width from the coefficients.
 
 # %% [markdown]
@@ -260,7 +260,7 @@ if not docs_test_mode:
 #
 # ### Build One Round
 #
-# `GASExperiment` builds the program of one round from the model, a threshold
+# `GASConverter` builds the program of one round from the model, a threshold
 # and a number of iterations: the preparation $A_y$, then the oracle and the
 # reflection `iterations` times, and a measurement. Here we set the threshold
 # to $y = 0$ and use one iteration. Buying nothing costs $f(0, \dots, 0) = 0$,
@@ -269,13 +269,14 @@ if not docs_test_mode:
 # %%
 # The cost of buying nothing.
 threshold = 0.0
-experiment = GASExperiment(model, threshold=threshold, iterations=1)
+converter = GASConverter(model)
+program = converter.program(threshold=threshold, iterations=1)
 
 print(f"Decision qubits: {model.num_variables}")
-print(f"Value register qubits: {experiment.resolved_output_bits}")
+print(f"Value register qubits: {converter.integer_encoding(threshold=threshold).output_bits}")
 
 # Count the qubits of the whole program without running it.
-study = qm.resources.logical(experiment.program)
+study = qm.resources.logical(program)
 num_qubits, _ = study.metric(qm.resources.LOGICAL_PEAK_QUBITS).numeric_enclosure()
 print(f"Qubits of one round: {num_qubits}")
 
@@ -287,9 +288,10 @@ print(f"Qubits of one round: {num_qubits}")
 #
 # :::{note}
 # The coefficients here are integers, so the value register holds every
-# $f(\boldsymbol{x}) - y$ exactly. For real coefficients, `GASExperiment`
+# $f(\boldsymbol{x}) - y$ exactly. For real coefficients, `GASConverter`
 # quantizes the model and the threshold together and exposes the result as
-# `effective_model` and `quantization_scale`.
+# `converter.integer_encoding(threshold=y)`, whose `model` and `scale` describe the integer cost.
+# For OMMX maximization, `threshold` uses the minimization energy of `converter.model`: a source score above 10.5 corresponds to an energy below -10.5.
 # :::
 
 # %% [markdown]
@@ -302,17 +304,17 @@ print(f"Qubits of one round: {num_qubits}")
 # %%
 endpoint = qm.Reference()
 
-compiled = experiment.compile(to=endpoint.target)
-run = compiled.run(on=endpoint, shots=1, seed=7)
+compiled = qm.compile(program, to=endpoint.target)
+record = qm.run(compiled, on=endpoint, shots=1, seed=7)
 
-sample = run.samples.lowest
+sample = converter.decode(record).lowest
 bits = tuple(bit for _, bit in sample.assignment)
 print(f"Measured assignment: {bits}")
 print(f"Cost: {sample.energy}")
 
 # %% [markdown]
-# `run.samples` holds the measured assignments. With one shot it holds one
-# sample, which `run.samples.lowest` returns. Its `assignment` pairs each
+# `converter.decode(record)` holds the measured assignments. With one shot it holds one
+# sample, which `converter.decode(record).lowest` returns. Its `assignment` pairs each
 # variable with its value, and its `energy` is the cost of the assignment.
 
 # %% [markdown]
@@ -333,14 +335,14 @@ NUM_ROUNDS = 4 if docs_test_mode else 256
 @functools.cache
 def compiled_round(threshold: float, iterations: int):
     """Compile the round for one threshold and one number of iterations."""
-    round_experiment = GASExperiment(model, threshold=threshold, iterations=iterations)
-    return round_experiment.compile(to=endpoint.target)
+    program = converter.program(threshold=threshold, iterations=iterations)
+    return qm.compile(program, to=endpoint.target)
 
 
 def run_round(threshold: float, iterations: int, seed: int):
     """Run one round with one shot and return the measured assignment and its cost."""
-    run = compiled_round(threshold, iterations).run(on=endpoint, shots=1, seed=seed)
-    sample = run.samples.lowest
+    record = qm.run(compiled_round(threshold, iterations), on=endpoint, shots=1, seed=seed)
+    sample = converter.decode(record).lowest
     return tuple(bit for _, bit in sample.assignment), sample.energy
 
 
@@ -425,12 +427,12 @@ if not docs_test_mode:
 # %% [markdown]
 # ## Summary
 #
-# In this tutorial, we solved a portfolio selection problem with Grover
+# In this notebook, we solved a portfolio selection problem with Grover
 # Adaptive Search:
 #
 # 1. We wrote the cost as a `BinaryModel` and found the exact minimum by trying
 #    every assignment.
-# 2. We built one round for a fixed threshold with `GASExperiment`, and saw
+# 2. We built one round for a fixed threshold with `GASConverter`, and saw
 #    that the share of rounds below the threshold follows
 #    $\sin^2((2r+1)\,\theta)$.
 # 3. We ran the adaptive loop, which lowers the threshold after every

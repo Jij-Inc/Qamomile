@@ -20,7 +20,7 @@
 #
 # # Pauli相関エンコーディングを用いたポートフォリオ最適化
 #
-# このチュートリアルでは、Pauli相関エンコーディング（PCE）を用いてポートフォリオの銘柄選択問題を解く方法を示します。{cite:t}`10.48550/arXiv.2511.21305`の手順に沿って、PCEで市場グラフを再帰的に分割し、各クラスタから1銘柄を選びます。`PauliCorrelationEncoding`、`@qm.qkernel`で定義するアンザッツ、`Estimator`による測定に基づく期待値推定を使い、アルゴリズムをQamomileで実装して量子回路を`qm.Reference()`でエミュレートします。この例では、2013〜2018年のS&P 500構成銘柄から30銘柄を取り出し、データを時系列に沿って4:1に分割します。
+# このノートブックでは、Pauli相関エンコーディング（PCE）を用いてポートフォリオの銘柄選択問題を解く方法を示します。{cite:t}`10.48550/arXiv.2511.21305`の手順に沿って、PCEで市場グラフを再帰的に分割し、各クラスタから1銘柄を選びます。`PCEConverter`、`@qm.qkernel`で定義するアンザッツ、`Estimator`による測定に基づく期待値推定を使い、アルゴリズムをQamomileで実装して量子回路を`qm.Reference()`でエミュレートします。この例では、2013〜2018年のS&P 500構成銘柄から30銘柄を取り出し、データを時系列に沿って4:1に分割します。
 
 # %%
 # pipで最新版のQamomileをインストールします。
@@ -43,7 +43,7 @@ from scipy.optimize import minimize
 
 import qamomile as qm
 from qamomile.measurement import Estimator
-from qamomile.optimization import BinaryModel, PauliCorrelationEncoding
+from qamomile.optimization import BinaryModel, PCEConverter
 from qamomile.stdlib import cx_entangling_layer
 
 docs_test_mode = os.environ.get("QAMOMILE_DOCS_TEST") == "1"
@@ -53,12 +53,12 @@ docs_test_mode = os.environ.get("QAMOMILE_DOCS_TEST") == "1"
 #
 # ポートフォリオの銘柄選択では、期待リターンと資産価値の変動のバランスを考えます。ポートフォリオの分散は、各銘柄のリターンの分散と銘柄間の共分散の両方に依存します。そのため、値動きの連動が弱い銘柄を組み合わせることで、リスクを低減できる場合があります。ここでは、関連する銘柄をグループ化し、各グループからリターンが最も高い代表銘柄を選ぶことで分散投資を図ります。これはヒューリスティックであり、平均分散最適化問題を直接解くものではありません。
 #
-# 銘柄選択に量子アルゴリズムを適用する動機の1つは、組合せ最適化を高速化できる可能性です。標準的なQAOAやVQEのエンコードでは、通常、選択を表す各バイナリ変数に1量子ビットを割り当てるため、小規模なデバイスで扱える銘柄数に制約があります。{cite:t}`10.1038/s41467-024-55346-z`で提案されたPauli相関エンコーディング（PCE）は、$k$を固定したとき、$n = \mathcal{O}(m^{1/k})$量子ビット上の$m$個の$k$体のPauli相関演算子の期待値の符号で$m$個のバイナリ変数を表します。PCEの基礎（エンコード、損失関数、デコード）については、[PCEによるMaxCutのチュートリアル](pce_maxcut.ipynb)を参照してください。ここでは、市場グラフにPCEによる分割を繰り返し適用する方法に焦点を当てます。
+# 銘柄選択に量子アルゴリズムを適用する動機の1つは、組合せ最適化を高速化できる可能性です。標準的なQAOAやVQEのエンコードでは、通常、選択を表す各バイナリ変数に1量子ビットを割り当てるため、小規模なデバイスで扱える銘柄数に制約があります。{cite:t}`10.1038/s41467-024-55346-z`で提案されたPauli相関エンコーディング（PCE）は、$k$を固定したとき、$n = \mathcal{O}(m^{1/k})$量子ビット上の$m$個の$k$体のPauli相関演算子の期待値の符号で$m$個のバイナリ変数を表します。PCEの基礎（エンコード、損失関数、デコード）については、[PCEによるMaxCutのノートブック](pce_maxcut.ipynb)を参照してください。ここでは、市場グラフにPCEによる分割を繰り返し適用する方法に焦点を当てます。
 
 # %% [markdown]
 # ## 問題設定
 #
-# このチュートリアルでは、Kaggleの`camnugent/sandp500`データセットのバージョン4を使用します。2013年2月8日から2018年2月7日までのS&P 500構成銘柄505銘柄について、始値・高値・安値・終値・出来高を含む619,040件の日次レコードが収録されています。このうち470銘柄には、データセット内の全取引日の終値が揃っています。
+# このノートブックでは、Kaggleの`camnugent/sandp500`データセットのバージョン4を使用します。2013年2月8日から2018年2月7日までのS&P 500構成銘柄505銘柄について、始値・高値・安値・終値・出来高を含む619,040件の日次レコードが収録されています。このうち470銘柄には、データセット内の全取引日の終値が揃っています。
 #
 # 終値に欠損のない銘柄を残し、アルファベット順で先頭から`M = 30`銘柄を取り出します。日次騰落率をリターンとして計算し、時系列に沿って4:1に分割します。最初の80%をグラフの構築と代表銘柄の選択に、最後の20%を評価に使用します。データセットの終値をそのまま使い、株式分割や配当の追加調整は行いません。そのため、結果は比較の一例であり、トータルリターンのバックテストではありません。
 
@@ -109,7 +109,7 @@ n_splits = 1 if docs_test_mode else 6
 # \nu=\frac W2+\frac{\bar w(m_a-1)}4.
 # ```
 #
-# ここで$W=\sum_{(i,j)\in E}w_{ij}$、$\bar w=W/|E|$です。緩和と正則化項については、[PCEのチュートリアル](pce_maxcut.ipynb)で説明しています。データ項にはIsing係数$w_{ij}/2$ではなく$w_{ij}$を用います。この係数のスケールは、正則化項との相対的な大きさに影響します。Pauli相関演算子の次数を$k=2$、$\beta=0.5$とし、論文の調整規則$\alpha=n^{\lfloor k/2\rfloor}$を使います。この$\alpha$は最適性が証明された値ではありません。`ALPHA = None`を指定すると各分割にこの規則を適用し、数値を指定するとその値を使用します。回路パラメータの最適化後、正の期待値を$+1$、0以下の期待値を$-1$にデコードします。孤立ノードはカットに影響しないため、別途割り当てます。
+# ここで$W=\sum_{(i,j)\in E}w_{ij}$、$\bar w=W/|E|$です。緩和と正則化項については、[PCEのノートブック](pce_maxcut.ipynb)で説明しています。データ項にはIsing係数$w_{ij}/2$ではなく$w_{ij}$を用います。この係数のスケールは、正則化項との相対的な大きさに影響します。Pauli相関演算子の次数を$k=2$、$\beta=0.5$とし、論文の調整規則$\alpha=n^{\lfloor k/2\rfloor}$を使います。この$\alpha$は最適性が証明された値ではありません。`ALPHA = None`を指定すると各分割にこの規則を適用し、数値を指定するとその値を使用します。回路パラメータの最適化後、このポートフォリオの例では正の期待値を$+1$、0以下を$-1$に割り当てます。標準の`PCEConverter.decode`ではちょうど0の期待値を$+1$に割り当てるため、ここでは測定した値にこの例の規則を適用します。孤立ノードはカットに影響しないため、別途割り当てます。
 #
 # :::{note}
 # Qamomileのエンコードには$X_iY_j$のように異なるPauli演算子が混在するPauli文字列が含まれます。一方、ポートフォリオ論文では、恒等演算子以外の位置がすべて$X$、すべて$Y$、またはすべて$Z$である文字列を使います。そのため、変数と演算子の対応が異なり、必要な量子ビット数も変わる場合があります。ここでは、Qamomileのエンコードを用いて論文のポートフォリオ構築手順を実装します。
@@ -257,7 +257,7 @@ MEASUREMENT_SEED = 100
 # %% [markdown]
 # ### エンコードと測定に基づく期待値
 #
-# 孤立ノードを取り除き、残りのノード識別子を連続した添字に対応付けます。`BinaryModel.from_ising`に結合係数$J_{ij}=w_{ij}/2$とオフセット$-W/2$を渡すと、そのエネルギーは式{eq}`eq-portfolio-cut`の符号を反転したものに一致します。`PauliCorrelationEncoding`は、アクティブな変数ごとに1つのオブザーバブルを提供します。
+# 孤立ノードを取り除き、残りのノード識別子を連続した添字に対応付けます。`BinaryModel.from_ising`に結合係数$J_{ij}=w_{ij}/2$とオフセット$-W/2$を渡すと、そのエネルギーは式{eq}`eq-portfolio-cut`の符号を反転したものに一致します。`PCEConverter`は、アクティブな変数ごとに1つのオブザーバブルを提供します。
 #
 # `qm.specialize`で、その分割に用いるHEAの次元を固定します。各オブザーバブルに再利用可能な`Estimator`を用意し、試行するパラメータベクトルを渡して、`qm.Reference()`でそれぞれ1,024回測定して期待値を推定します。オブザーバブルごとに異なる非ゼロのシードを固定し、繰り返し評価したときの再現性を保ちます。この推定にはサンプリングノイズが含まれるため、最適化した分割は厳密な期待値を用いた場合と異なることがあります。
 
@@ -271,25 +271,25 @@ def encode_subgraph(sub, active):
         for u, v, data in sub.edges(data=True)
     }
     total_weight = sum(data["weight"] for _, _, data in sub.edges(data=True))
-    encoding = PauliCorrelationEncoding(
+    converter = PCEConverter(
         BinaryModel.from_ising(couplings, constant=-total_weight / 2.0),
         correlator_order=K,
     )
-    n_var, nq = len(active), encoding.num_qubits
-    assert len(encoding.observables) == n_var
+    n_var, nq = len(active), converter.num_qubits
+    assert len(converter.observables) == n_var
     assert comb(nq, K) * 3**K >= n_var
     assert nq == K or comb(nq - 1, K) * 3**K < n_var
-    return encoding, index, total_weight
+    return converter, index, total_weight
 
 
-def sampled_expectations(encoding, n_var):
+def sampled_expectations(converter, n_var):
     """Create a sampled expectation evaluator for a specialized HEA."""
-    nq = encoding.num_qubits
+    nq = converter.num_qubits
     layers = DEPTH if DEPTH is not None else max(1, n_var // nq)
     count = 2 * nq * layers
     program = qm.specialize(hea, width=nq, layers=layers, count=count)
     estimators = tuple(
-        Estimator(program, observable) for observable in encoding.observables
+        Estimator(program, observable) for observable in converter.observables
     )
 
     def expectations(theta):
@@ -310,7 +310,7 @@ def sampled_expectations(encoding, n_var):
 # %% [markdown]
 # ### 損失関数の最適化と結果のデコード
 #
-# `encoding.model`から、エンコードしたIsingモデルを取得できます。このMaxCutの定式化には1次項がありません。式{eq}`eq-portfolio-loss`の係数のスケールを保つため、グラフの重みからデータ項を計算します。正則化項には、アクティブなノード数と、その時点の部分グラフの重みのスケールを用います。
+# `converter.model`から、エンコードしたIsingモデルを取得できます。このMaxCutの定式化には1次項がありません。式{eq}`eq-portfolio-loss`の係数のスケールを保つため、グラフの重みからデータ項を計算します。正則化項には、アクティブなノード数と、その時点の部分グラフの重みのスケールを用います。
 #
 # COBYLAは勾配を使わずに回路パラメータを最適化します。評価回数の上限を`MAXITER = 200`、初期パラメータを生成するシードを`SEED = 42`とします。損失関数を最小化した後、測定から推定した期待値の符号を使って2つのグループに割り当てます。
 
@@ -347,10 +347,10 @@ def bipartition(sub):
     if len(active) < 2:
         return {v: (1 if i < len(nodes) // 2 else -1) for i, v in enumerate(nodes)}
 
-    encoding, index, total_weight = encode_subgraph(sub, active)
-    n_var, nq = len(active), encoding.num_qubits
-    assert all(len(indices) == 2 for indices in encoding.model.coefficients)
-    expectations, count = sampled_expectations(encoding, n_var)
+    converter, index, total_weight = encode_subgraph(sub, active)
+    n_var, nq = len(active), converter.num_qubits
+    assert all(len(indices) == 2 for indices in converter.model.coefficients)
+    expectations, count = sampled_expectations(converter, n_var)
     alpha = float(nq ** (K // 2)) if ALPHA is None else float(ALPHA)
     mean_weight = total_weight / sub.number_of_edges()
     nu = total_weight / 2.0 + mean_weight * (n_var - 1) / 4.0
@@ -520,12 +520,12 @@ plt.title("Out-of-sample performance")
 plt.show()
 
 # %% [markdown]
-# このチュートリアルの設定で実行すると、選んだ銘柄のポートフォリオは全銘柄の比較対象より最終資産価値が高く、シャープレシオも高くなります。一方、訓練期間における相関係数の絶対値の平均は高くなるため、この指標では分散投資の改善を示していません。これらは1つの時系列分割と1つの最適化シードによる結果であり、一般にリターンが向上することや量子優位性の根拠ではありません。古典的なポートフォリオ最適化手法との比較や、論文の250銘柄の実験の再現は行っていません。
+# このノートブックの設定で実行すると、選んだ銘柄のポートフォリオは全銘柄の比較対象より最終資産価値が高く、シャープレシオも高くなります。一方、訓練期間における相関係数の絶対値の平均は高くなるため、この指標では分散投資の改善を示していません。これらは1つの時系列分割と1つの最適化シードによる結果であり、一般にリターンが向上することや量子優位性の根拠ではありません。古典的なポートフォリオ最適化手法との比較や、論文の250銘柄の実験の再現は行っていません。
 
 # %% [markdown]
 # ## まとめ
 #
-# - `PauliCorrelationEncoding`は、最初の30変数の分割を4量子ビットに対応付けます。この例の後続の分割では、2または3量子ビットを使用します。
+# - `PCEConverter`は、最初の30変数の分割を4量子ビットに対応付けます。この例の後続の分割では、2または3量子ビットを使用します。
 # - QamomileのHEAとreferenceによる測定に基づく期待値推定を用いてPCEの損失関数を評価し、グラフの再帰的分割と訓練期間のデータだけによる代表銘柄の選択を行います。
 # - この例の7銘柄のポートフォリオは、等ウェイトの比較対象を最終資産価値とシャープレシオで上回りますが、相関の指標では改善を示しません。
 # - この実験は、1つのデータ分割とシードによる小規模なシミュレーションです。量子ビット数の削減だけでは、実行時間の優位性や投資価値は示せません。

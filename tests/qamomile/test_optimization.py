@@ -10,22 +10,21 @@ from types import SimpleNamespace
 
 import ommx.v1
 import pytest
+from ommx.v1 import instance_pb2
 
 import qamomile as qm
-import qamomile.optimization.ommx as ommx_module
 from qamomile.optimization import (
     BinaryModel,
-    CompiledQAOAExperiment,
     DecodedSample,
     DecodedSamples,
-    FQAOAExperiment,
+    FQAOAConverter,
     LocalSearch,
     LocalSearchMethod,
-    OMMXProblem,
-    PauliCorrelationEncoding,
-    QAOAExperiment,
+    PCEConverter,
+    QAOAConverter,
     QRACEncoding,
     QRACVariant,
+    QRAOConverter,
     VarType,
 )
 from qamomile.persistence import deserialize, serialize
@@ -565,55 +564,52 @@ def test_model_hamiltonian_drives_plain_qaoa_and_decodes_the_result() -> None:
 
 
 @pytest.mark.parametrize("seed", (None, 0, 3))
-def test_qaoa_experiment_closes_topology_and_returns_decoded_execution(seed) -> None:
-    """The high-level lifecycle remains ordinary body-derived composition."""
-
+def test_qaoa_converter_closes_topology_and_decodes_execution(seed) -> None:
+    """The converter exposes an ordinary parametrized Qamomile program."""
     model = BinaryModel.from_hubo({(4,): -1.0, (4, 9): 0.5})
-    experiment = QAOAExperiment(model, layers=2)
+    converter = QAOAConverter(model)
     endpoint = qm.Reference()
-    compiled = experiment.compile(to=endpoint.target)
+    program = converter.program(layers=2)
+    compiled = qm.compile(program, to=endpoint.target)
+    parameters = {"gammas": (0.0, 0.0), "betas": (0.0, 0.0)}
+    record = qm.run(compiled, on=endpoint, parameters=parameters, shots=6, seed=seed)
+    samples = converter.decode(record)
 
-    study = qm.resources.logical(experiment.program)
-    run = compiled.run(
-        on=endpoint,
-        gammas=(0.0, 0.0),
-        betas=(0.0, 0.0),
-        shots=6,
-        seed=seed,
-    )
-
-    assert "quantum.qaoa" not in experiment.program.inspect()
-    assert study.metric(
+    assert "quantum.qaoa" not in program.inspect()
+    assert qm.resources.logical(program).metric(
         qm.resources.logical_operation_count("quantum.pauli_evolution")
     ).numeric_enclosure() == (2, 2)
-    assert (
-        run.execution.artifact.source_digest.hex() == experiment.program.semantic_digest
+    assert record.artifact is compiled
+    assert record.invocation.values() == parameters
+    assert record.invocation.seed == seed
+    assert samples.vartype is VarType.BINARY
+    assert samples.total_occurrences == 6
+    assert serialize(deserialize(serialize(compiled))) == serialize(compiled)
+
+
+def test_qaoa_rejects_active_constraints_and_evaluates_penalized_samples() -> None:
+    """The caller chooses the penalty; SDK v2 retains feasibility diagnostics."""
+    x = ommx.v1.DecisionVariable.binary(7)
+    original = ommx.v1.Instance.from_components(
+        decision_variables=[x],
+        objective=x,
+        constraints=[(x == 1).set_id(37)],
+        sense=ommx.v1.Instance.MINIMIZE,
     )
-    assert run.execution.artifact is compiled.artifact
-    assert run.identity == compiled.identity == experiment.identity
-    assert run.identity.problem_digest == model.semantic_digest
-    assert run.invocation.values() == {
-        "gammas": (0.0, 0.0),
-        "betas": (0.0, 0.0),
+    with pytest.raises(ValueError, match="37"):
+        QAOAConverter(original)
+    parametric = original.uniform_penalty_method()
+    prepared = parametric.with_parameters({parametric.parameters[0].id: 4.0})
+    converter = QAOAConverter(prepared)
+    record = qm.run(converter.program(layers=0), on=qm.Reference(), shots=16, seed=7)
+    samples = converter.decode(record)
+    assert len(samples.sample_ids) == 16
+    assert {
+        (samples.feasible[i], samples.objectives[i]) for i in samples.sample_ids
+    } == {
+        (True, 1.0),
+        (False, 4.0),
     }
-    assert run.samples.vartype is VarType.BINARY
-    assert run.samples.total_occurrences == 6
-    assert run.invocation.seed == seed
-    with pytest.raises(TypeError, match="process-local"):
-        pickle.dumps(compiled)
-    restored = deserialize(serialize(compiled.artifact))
-    assert serialize(restored) == serialize(compiled.artifact)
-
-
-def test_compiled_qaoa_rejects_an_artifact_for_another_experiment() -> None:
-    """A target artifact cannot be attached to a different model identity."""
-
-    expected = QAOAExperiment(BinaryModel.from_hubo({(4,): -1.0}), layers=1)
-    foreign = QAOAExperiment(BinaryModel.from_hubo({(9,): 1.0}), layers=1)
-    artifact = qm.compile(foreign.program, to=qm.Reference())
-
-    with pytest.raises(ValueError, match="Q7670"):
-        CompiledQAOAExperiment(expected, artifact)
 
 
 @pytest.mark.parametrize(
@@ -624,43 +620,12 @@ def test_compiled_qaoa_rejects_an_artifact_for_another_experiment() -> None:
         (BinaryModel.from_hubo({(0,): 1.0}), True, TypeError, "integer"),
     ),
 )
-def test_qaoa_experiment_rejects_invalid_static_topology(
-    model: BinaryModel[VarType],
-    layers: int,
-    error: type[Exception],
-    message: str,
+def test_qaoa_converter_rejects_invalid_static_topology(
+    model, layers, error, message
 ) -> None:
     """Malformed compile-time topology fails before program construction."""
-
     with pytest.raises(error, match=message):
-        QAOAExperiment(model, layers=layers)
-
-
-@pytest.mark.parametrize(
-    ("gammas", "betas", "error", "message"),
-    (
-        ((0.0,), (0.0, 0.0), ValueError, "gammas.*exactly 2"),
-        ((0.0, 0.0), (0.0,), ValueError, "betas.*exactly 2"),
-        ((0.0, math.inf), (0.0, 0.0), ValueError, "finite"),
-        ((0.0, True), (0.0, 0.0), TypeError, "real numbers"),
-    ),
-)
-def test_qaoa_experiment_validates_variational_coordinates(
-    gammas: tuple[object, ...],
-    betas: tuple[object, ...],
-    error: type[Exception],
-    message: str,
-) -> None:
-    """Parameter shape and finiteness fail at the host experiment boundary."""
-
-    experiment = QAOAExperiment(BinaryModel.from_hubo({(0,): 1.0}), layers=2)
-    with pytest.raises(error, match=message):
-        experiment.run(
-            on=qm.Reference(),
-            gammas=gammas,  # type: ignore[arg-type]
-            betas=betas,  # type: ignore[arg-type]
-            shots=1,
-        )
+        QAOAConverter(model).program(layers=layers)
 
 
 @pytest.mark.parametrize(
@@ -861,32 +826,6 @@ def test_local_search_refines_and_merges_a_decoded_distribution() -> None:
     assert refined.total_occurrences == decoded.total_occurrences
 
 
-def test_local_search_composes_with_original_ommx_evaluation() -> None:
-    """Refinement reuses the existing immutable OMMX evaluation boundary."""
-
-    variable = ommx.v1.DecisionVariable.binary(3)
-    instance = ommx.v1.Instance.from_components(
-        decision_variables=[variable],
-        objective=-variable,
-        constraints=[],
-        sense=ommx.v1.Instance.MINIMIZE,
-    )
-    problem = OMMXProblem.from_instance(instance)
-    decoded = problem.model.decode(
-        qm.SampleResult.from_counts(backend="test", counts={(0,): 4})
-    )
-
-    refined = LocalSearch(problem.model).refine(decoded)
-    evaluated = problem.evaluate(refined)
-
-    assert refined.samples == (DecodedSample(((3, 1),), -1.0, 4),)
-    assert evaluated.occurrences == {0: 4}
-    assert evaluated.total_occurrences == 4
-    assert all(
-        evaluated.get(sample_id).objective == -1.0 for sample_id in evaluated.sample_ids
-    )
-
-
 @pytest.mark.parametrize(
     ("action", "error", "message"),
     (
@@ -926,156 +865,6 @@ def test_local_search_rejects_ambiguous_inputs(
         action(model)  # type: ignore[operator]
 
 
-def test_ommx_problem_preserves_caller_and_separates_penalty_energy() -> None:
-    """OMMX normalization mutates only its copy and original evaluation is clean."""
-
-    left = ommx.v1.DecisionVariable.binary(0, name="left")
-    right = ommx.v1.DecisionVariable.binary(1, name="right")
-    instance = ommx.v1.Instance.from_components(
-        decision_variables=[left, right],
-        objective=-10.0 * left,
-        constraints=[(left + right == 1).set_id(0)],
-        sense=ommx.v1.Instance.MINIMIZE,
-    )
-    original_bytes = instance.to_bytes()
-
-    problem = OMMXProblem.from_instance(instance, uniform_penalty_weight=2.0)
-    decoded = problem.model.decode(
-        qm.SampleResult.from_counts(backend="test", counts={(1, 1): 3})
-    )
-    evaluated = problem.evaluate(decoded)
-
-    assert instance.to_bytes() == original_bytes
-    assert decoded.samples[0].energy == pytest.approx(-8.0)
-    assert evaluated.sample_ids == (0,)
-    assert evaluated.occurrences == {0: 3}
-    assert evaluated.total_occurrences == 3
-    assert all(
-        evaluated.get(sample_id).objective == -10.0
-        for sample_id in evaluated.sample_ids
-    )
-    assert not any(evaluated.feasible.values())
-
-
-def test_ommx_evaluation_never_expands_arbitrary_precision_occurrences() -> None:
-    """One unique solution stays one OMMX row regardless of shot multiplicity."""
-
-    variable = ommx.v1.DecisionVariable.binary(0)
-    instance = ommx.v1.Instance.from_components(
-        decision_variables=[variable],
-        objective=variable,
-        constraints=[],
-        sense=ommx.v1.Instance.MINIMIZE,
-    )
-    problem = OMMXProblem.from_instance(instance)
-    occurrences = 10**30
-    decoded = DecodedSamples(
-        VarType.BINARY,
-        (DecodedSample(((0, 1),), 1.0, occurrences),),
-    )
-
-    evaluated = problem.evaluate(decoded)
-    restored = pickle.loads(pickle.dumps(evaluated))
-
-    assert evaluated.sample_ids == (0,)
-    assert evaluated.occurrences == {0: occurrences}
-    assert evaluated.total_occurrences == occurrences
-    assert evaluated.sample_set.sample_ids == [0]
-    assert restored == evaluated
-
-
-def test_ommx_evaluation_rejects_corruption_and_budget_overflow(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Persistence fails before parsing malformed or oversized external data."""
-
-    with pytest.raises(ValueError, match="Q7672"):
-        ommx_module._restore_ommx_evaluation(b"not an OMMX artifact", ((0, 1),))
-    with pytest.raises(ValueError, match="Q7672.*canonical"):
-        ommx_module._restore_ommx_evaluation(b"", ((1, 1),))
-
-    monkeypatch.setattr(ommx_module, "_MAX_OMMX_EVALUATION_BYTES", 1)
-    with pytest.raises(ValueError, match="Q7673.*64 MiB"):
-        ommx_module._restore_ommx_evaluation(b"xx", ())
-
-
-def test_ommx_problem_retains_unused_binary_variables_only() -> None:
-    """The sampling ABI includes disconnected binaries but not substituted integers."""
-
-    active = ommx.v1.DecisionVariable.binary(0, name="active")
-    integer = ommx.v1.DecisionVariable.integer(
-        1,
-        lower=0,
-        upper=3,
-        name="integer",
-    )
-    unused = ommx.v1.DecisionVariable.binary(9, name="unused")
-    instance = ommx.v1.Instance.from_components(
-        decision_variables=[active, integer, unused],
-        objective=active + 2 * integer,
-        constraints=[],
-        sense=ommx.v1.Instance.MINIMIZE,
-    )
-
-    problem = OMMXProblem.from_instance(instance)
-
-    assert 0 in problem.model.variables
-    assert 9 in problem.model.variables
-    assert 1 not in problem.model.variables
-    assert problem.model.num_variables == 4
-
-
-def test_ommx_problem_reconstructs_original_integer_variables() -> None:
-    """The retained transformed instance inverts its binary substitutions."""
-
-    binary = ommx.v1.DecisionVariable.binary(0, name="binary")
-    integer = ommx.v1.DecisionVariable.integer(
-        1,
-        lower=0,
-        upper=3,
-        name="integer",
-    )
-    instance = ommx.v1.Instance.from_components(
-        decision_variables=[binary, integer],
-        objective=binary + 2 * integer,
-        constraints=[],
-        sense=ommx.v1.Instance.MINIMIZE,
-    )
-    problem = OMMXProblem.from_instance(instance)
-    zero_bits = (0,) * problem.model.num_variables
-    decoded = problem.model.decode(
-        qm.SampleResult.from_counts(backend="test", counts={zero_bits: 1})
-    )
-
-    solution = problem.evaluate(decoded).get(0)
-    values = solution.decision_variables_df["value"]
-
-    assert 0 in values.index
-    assert 1 in values.index
-    assert float(values.loc[0]) in {0.0, 1.0}
-    assert 0.0 <= float(values.loc[1]) <= 3.0
-    assert float(values.loc[1]).is_integer()
-
-
-def test_ommx_problem_rejects_samples_from_another_model() -> None:
-    """Original-problem evaluation cannot accept a coincidental bit width."""
-
-    variable = ommx.v1.DecisionVariable.binary(7)
-    instance = ommx.v1.Instance.from_components(
-        decision_variables=[variable],
-        objective=variable,
-        constraints=[],
-        sense=ommx.v1.Instance.MINIMIZE,
-    )
-    problem = OMMXProblem.from_instance(instance)
-    other = BinaryModel.from_hubo({(8,): 1.0}).decode(
-        qm.SampleResult.from_counts(backend="test", counts={(0,): 1})
-    )
-
-    with pytest.raises(ValueError, match="variables do not match"):
-        problem.evaluate(other)
-
-
 @pytest.mark.parametrize(
     ("num_variables", "order", "expected"),
     (
@@ -1093,17 +882,17 @@ def test_pce_capacity_is_the_exact_combinatorial_minimum(
 ) -> None:
     """PCE uses the smallest register containing enough distinct words."""
 
-    assert PauliCorrelationEncoding.min_num_qubits(num_variables, order) == expected
+    assert PCEConverter.min_num_qubits(num_variables, order) == expected
 
 
 def test_pce_enumerates_distinct_observables_in_original_variable_order() -> None:
     """Sparse variable IDs map to deterministic lexicographic Pauli words."""
 
     model = BinaryModel.from_ising({(10,): 1.0, (20,): 1.0, (30,): 1.0})
-    encoding = PauliCorrelationEncoding(model, correlator_order=1)
+    encoding = PCEConverter(model, correlator_order=1)
 
     assert encoding.num_qubits == 1
-    assert tuple(encoding.correlations) == (10, 20, 30)
+    assert tuple(encoding.observable_by_variable) == (10, 20, 30)
     factors = tuple(
         observable.terms[0][0].factors for observable in encoding.observables
     )
@@ -1123,60 +912,46 @@ def test_pce_relaxed_cost_and_decode_share_the_spin_polynomial() -> None:
         {(10,): 1.0, (20,): -2.0, (10, 20): 0.5},
         constant=0.25,
     )
-    encoding = PauliCorrelationEncoding(model, correlator_order=2)
+    encoding = PCEConverter(model, correlator_order=2)
 
     assert encoding.relaxed_cost((0.4, -0.5)) == pytest.approx(1.55)
-    decoded = encoding.decode((0.4, -0.5))
-    assert decoded.vartype is VarType.SPIN
-    assert decoded.samples[0].assignment == ((10, 1), (20, -1))
-    assert decoded.samples[0].energy == pytest.approx(2.75)
-    assert encoding.relaxed_cost((1.0, -1.0)) == pytest.approx(
-        decoded.samples[0].energy
-    )
+    sample = encoding.decode((0.4, -0.5)).lowest
+    assert sample.values == {10: 1, 20: -1}
+    assert sample.energy == pytest.approx(2.75)
+    assert encoding.relaxed_cost((1.0, -1.0)) == pytest.approx(sample.energy)
 
 
 def test_pce_decodes_back_to_the_original_binary_domain() -> None:
     """A BINARY problem is not exposed as an internal SPIN assignment."""
 
     model = BinaryModel.from_hubo({(4,): 1.0, (4, 9): -1.0})
-    decoded = PauliCorrelationEncoding(model, correlator_order=2).decode((0.2, -0.7))
+    decoded = PCEConverter(model, correlator_order=2).decode((0.2, -0.7))
 
-    assert decoded.vartype is VarType.BINARY
-    assert decoded.samples[0].assignment == ((4, 0), (9, 1))
-    assert decoded.samples[0].energy == 0.0
-
-
-def test_pce_pickle_reconstructs_its_native_plan() -> None:
-    """Serialization persists stable inputs rather than a process-local handle."""
-
-    encoding = PauliCorrelationEncoding(
-        BinaryModel.from_ising({(4,): 1.0, (9,): -2.0}),
-        correlator_order=2,
-    )
-
-    restored = pickle.loads(pickle.dumps(encoding))
-
-    assert restored == encoding
-    assert restored.relaxed_cost((0.25, -0.5)) == pytest.approx(1.25)
+    assert decoded.samples == (DecodedSample(((4, 0), (9, 1)), 0.0, 1),)
 
 
 def test_pce_output_composes_with_ommx_original_evaluation() -> None:
     """PCE and OMMX remain independent adapters over one decoded type."""
 
-    left = ommx.v1.DecisionVariable.binary(0)
-    right = ommx.v1.DecisionVariable.binary(1)
+    left = ommx.v1.DecisionVariable.binary(4)
+    right = ommx.v1.DecisionVariable.binary(19)
     instance = ommx.v1.Instance.from_components(
         decision_variables=[left, right],
         objective=left - right,
         constraints=[(left + right == 1).set_id(0)],
         sense=ommx.v1.Instance.MINIMIZE,
     )
-    problem = OMMXProblem.from_instance(instance)
-    encoding = PauliCorrelationEncoding(problem.model, correlator_order=2)
+    with pytest.raises(ValueError, match="constraint"):
+        PCEConverter(instance, correlator_order=2)
 
-    evaluated = problem.evaluate(encoding.decode((-0.8, 0.6)))
-    solution = evaluated.get(0)
-
+    penalties = instance.uniform_penalty_method()
+    prepared = penalties.with_parameters({penalties.parameters[0].id: 4.0})
+    encoding = PCEConverter(prepared, correlator_order=2)
+    decoded = encoding.decode((-0.8, 0.6))
+    assert isinstance(decoded, ommx.v1.SampleSet)
+    assert set(decoded.sample_ids) == {0}
+    solution = decoded.get(0)
+    assert solution.state.entries == {4: 1, 19: 0}
     assert solution.objective == pytest.approx(1.0)
     assert solution.feasible
 
@@ -1185,7 +960,7 @@ def test_pce_output_composes_with_ommx_original_evaluation() -> None:
     ("operation", "error", "message"),
     (
         (
-            lambda: PauliCorrelationEncoding(
+            lambda: PCEConverter(
                 BinaryModel.from_hubo({(0, 1, 2): 1.0}),
                 correlator_order=2,
             ),
@@ -1193,7 +968,7 @@ def test_pce_output_composes_with_ommx_original_evaluation() -> None:
             "quadratic",
         ),
         (
-            lambda: PauliCorrelationEncoding(
+            lambda: PCEConverter(
                 BinaryModel.from_ising({(0,): 1.0, (1,): 1.0}),
                 correlator_order=2,
                 num_qubits=1,
@@ -1202,12 +977,12 @@ def test_pce_output_composes_with_ommx_original_evaluation() -> None:
             "too small",
         ),
         (
-            lambda: PauliCorrelationEncoding.min_num_qubits(1, True),
+            lambda: PCEConverter.min_num_qubits(1, True),
             TypeError,
             "integer",
         ),
         (
-            lambda: PauliCorrelationEncoding.min_num_qubits(-1, 2),
+            lambda: PCEConverter.min_num_qubits(-1, 2),
             ValueError,
             "non-negative",
         ),
@@ -1240,7 +1015,7 @@ def test_pce_rejects_invalid_expectation_coordinates(
 ) -> None:
     """Expectation coordinates are complete, finite, and physically bounded."""
 
-    encoding = PauliCorrelationEncoding(
+    encoding = PCEConverter(
         BinaryModel.from_ising({(0,): 1.0, (1,): 1.0}),
         correlator_order=2,
     )
@@ -1254,7 +1029,7 @@ def test_pce_fails_closed_for_missing_or_malformed_native_authority() -> None:
     missing = BinaryModel.from_ising({(0,): 1.0})
     object.__setattr__(missing, "_native_model", SimpleNamespace())
     with pytest.raises(TypeError, match="Q7570"):
-        PauliCorrelationEncoding(missing, correlator_order=1)
+        PCEConverter(missing, correlator_order=1)
 
     malformed = BinaryModel.from_ising({(0,): 1.0, (1,): 1.0})
     object.__setattr__(
@@ -1268,9 +1043,9 @@ def test_pce_fails_closed_for_missing_or_malformed_native_authority() -> None:
         ),
     )
     with pytest.raises(TypeError, match="Q7575"):
-        PauliCorrelationEncoding(malformed, correlator_order=1)
+        PCEConverter(malformed, correlator_order=1)
 
-    encoding = PauliCorrelationEncoding(
+    encoding = PCEConverter(
         BinaryModel.from_ising({(0,): 1.0}),
         correlator_order=1,
     )
@@ -1324,7 +1099,7 @@ def test_qrac_coloring_is_deterministic_independent_and_capacity_bounded(
     assert group_of[0] != group_of[1]
     assert group_of[1] != group_of[2]
     assert group_of[2] != group_of[3]
-    assert tuple(encoding.correlations) == model.variables
+    assert tuple(encoding.observable_by_variable) == model.variables
     assert all(
         observable.num_qubits == encoding.num_qubits
         for observable in encoding.observables
@@ -1406,20 +1181,21 @@ def test_qrac_decode_aggregates_rounding_rows_in_the_original_domain() -> None:
 def test_qrac_decode_composes_with_ommx_evaluation() -> None:
     """Rounded QRAC rows reuse the same original-problem evaluation boundary."""
 
-    left = ommx.v1.DecisionVariable.binary(0)
-    right = ommx.v1.DecisionVariable.binary(1)
+    left = ommx.v1.DecisionVariable.binary(4)
+    right = ommx.v1.DecisionVariable.binary(19)
     instance = ommx.v1.Instance.from_components(
         decision_variables=[left, right],
         objective=left + 2 * right,
         constraints=[],
         sense=ommx.v1.Instance.MINIMIZE,
     )
-    problem = OMMXProblem.from_instance(instance)
-    encoding = QRACEncoding(problem.model, QRACVariant.QRAC21)
-
-    evaluated = problem.evaluate(encoding.decode((-1, 1)))
-
-    assert evaluated.get(0).objective == pytest.approx(1.0)
+    converter = QRAOConverter(instance, variant=QRACVariant.QRAC21)
+    decoded = converter.decode((-0.5, 0.0))
+    assert isinstance(decoded, ommx.v1.SampleSet)
+    assert set(decoded.sample_ids) == {0}
+    solution = decoded.get(0)
+    assert solution.state.entries == {4: 1, 19: 0}
+    assert solution.objective == pytest.approx(1.0)
 
 
 def test_qrac_pickle_reconstructs_its_native_plan() -> None:
@@ -1553,263 +1329,269 @@ def _fqaoa_grid_instance(
     )
 
 
-def test_fqaoa_experiment_closes_geometry_and_retains_runtime_coordinates() -> None:
-    """Only variational coordinates survive the closed FQAOA program ABI."""
-
-    experiment = FQAOAExperiment.from_instance(
-        _fqaoa_grid_instance(),
-        particles=2,
-        layers=2,
-        uniform_penalty_weight=4.0,
+def test_fqaoa_converter_closes_geometry_and_retains_runtime_coordinates() -> None:
+    """The circuit cost uses physical order and excludes the particle penalty."""
+    instance = _fqaoa_grid_instance(ids=(40, 7, 20, 3))
+    converter = FQAOAConverter(instance, particles=2)
+    program = converter.program(layers=2)
+    runtime = tuple(
+        p.name
+        for p in program.entry.parameters
+        if str(p.value.type).startswith("Param[")
     )
-    runtime_parameters = tuple(
-        parameter.name
-        for parameter in experiment.program.entry.parameters
-        if str(parameter.value.type).startswith("Param[")
+    assert runtime == ("hopping", "gammas", "betas")
+    assert (converter.num_sites, converter.num_orbitals, converter.num_qubits) == (
+        2,
+        2,
+        4,
     )
-    study = qm.resources.logical(experiment.program)
-
-    assert experiment.num_sites == 2
-    assert experiment.num_orbitals == 2
-    assert experiment.num_qubits == 4
-    assert experiment.variable_order == (0, 2, 1, 3)
-    assert len(experiment.givens_pairs) == len(experiment.givens_angles)
-    assert runtime_parameters == ("hopping", "gammas", "betas")
-    assert "quantum.fqaoa" not in experiment.program.inspect()
-    for bits in itertools.product((0, 1), repeat=experiment.num_qubits):
-        diagonal = experiment.hamiltonian.constant.real + sum(
-            coefficient.real
-            * math.prod(1 - 2 * bits[factor.index] for factor in word.factors)
-            for word, coefficient in experiment.hamiltonian.terms
-        )
-        assignment = dict(zip(experiment.variable_order, bits, strict=True))
-        assert diagonal == pytest.approx(experiment.problem.model.energy(assignment))
-    assert study.metric(
+    assert converter.variable_order == (40, 20, 7, 3)
+    assert qm.resources.logical(program).metric(
         qm.resources.logical_operation_count("quantum.pauli_evolution")
     ).numeric_enclosure() == (2, 2)
+    for bits in itertools.product((0, 1), repeat=4):
+        diagonal = converter.hamiltonian.constant.real + sum(
+            coefficient.real * math.prod(1 - 2 * bits[f.index] for f in word.factors)
+            for word, coefficient in converter.hamiltonian.terms
+        )
+        assignment = dict(zip(converter.variable_order, bits, strict=True))
+        assert diagonal == pytest.approx(instance.evaluate(assignment).objective)
+        assert diagonal == pytest.approx(converter.model.energy(assignment))
 
 
 @pytest.mark.parametrize("seed", (None, 0, 9))
-def test_fqaoa_run_preserves_particles_and_decodes_original_sparse_ids(seed) -> None:
-    """Physical cyclic mode order is inverted before typed model decoding."""
-
-    experiment = FQAOAExperiment.from_instance(
-        _fqaoa_grid_instance(ids=(40, 7, 20, 3)),
+def test_fqaoa_decodes_sparse_ids_to_model_and_ommx(seed) -> None:
+    """One physical measurement record can be read through either domain."""
+    instance = _fqaoa_grid_instance(ids=(40, 7, 20, 3))
+    converter = FQAOAConverter(instance, particles=2)
+    model_converter = FQAOAConverter(
+        converter.model,
         particles=2,
-        layers=1,
-        uniform_penalty_weight=3.0,
+        layout={40: (0, 0), 7: (0, 1), 20: (1, 0), 3: (1, 1)},
     )
-    endpoint = qm.Reference()
-    compiled = experiment.compile(to=endpoint.target)
-    run = compiled.run(
-        on=endpoint,
-        gammas=(0.0,),
-        betas=(0.0,),
-        hopping=0.0,
+    record = qm.run(
+        converter.program(),
+        on=qm.Reference(),
         shots=12,
         seed=seed,
+        parameters={"gammas": (0.0,), "betas": (0.0,), "hopping": 0.0},
     )
-
-    assert experiment.variable_order == (40, 20, 7, 3)
-    assert run.execution.artifact is compiled.artifact
-    assert run.identity == compiled.identity == experiment.identity
-    assert run.identity.problem_digest == experiment.problem.model.semantic_digest
-    assert run.invocation.values() == {
-        "hopping": 0.0,
-        "gammas": (0.0,),
-        "betas": (0.0,),
+    distribution = model_converter.decode(record)
+    solutions = converter.decode(record)
+    assert len(solutions.sample_ids) == distribution.total_occurrences == 12
+    assert all(solutions.feasible.values())
+    by_assignment = {
+        tuple(row.values[i] for i in converter.variable_order): row.occurrences
+        for row in distribution.samples
     }
-    assert run.samples.total_occurrences == 12
-    assert run.invocation.seed == seed
-    assert all(
-        sum(value for _, value in sample.assignment) == 2
-        for sample in run.samples.samples
-    )
-    assert all(
-        tuple(index for index, _ in sample.assignment) == (3, 7, 20, 40)
-        for sample in run.samples.samples
-    )
-    assert all(
-        sample.energy == pytest.approx(experiment.problem.model.energy(sample.values))
-        for sample in run.samples.samples
-    )
-    evaluated = experiment.problem.evaluate(run.samples)
-    assert len(evaluated.sample_ids) == len(run.samples.samples)
-    assert evaluated.total_occurrences == 12
-    assert evaluated.occurrences == {
-        sample_id: sample.occurrences
-        for sample_id, sample in enumerate(run.samples.samples)
-    }
-    assert all(evaluated.feasible.values())
-
-
-def test_fqaoa_one_particle_givens_preparation_is_uniform_on_the_ring() -> None:
-    """The constant occupied orbital gives equal single-mode marginals."""
-
-    experiment = FQAOAExperiment.from_instance(
-        _fqaoa_grid_instance(particles=1),
-        particles=1,
-    )
-    run = experiment.run(
-        on=qm.Reference(),
-        gammas=(0.0,),
-        betas=(0.0,),
-        hopping=0.0,
-        shots=128,
-        seed=23,
-    )
-    marginals = [0] * experiment.num_qubits
-    for sample in run.samples.samples:
-        physical = {
-            variable: index for index, variable in enumerate(experiment.variable_order)
-        }
-        for variable, value in sample.assignment:
-            marginals[physical[variable]] += value * sample.occurrences
-
-    expected = 0.25
-    tolerance = 6.0 * math.sqrt(
-        expected * (1.0 - expected) / run.samples.total_occurrences
-    )
-    assert all(
-        abs(marginal / run.samples.total_occurrences - expected) <= tolerance
-        for marginal in marginals
-    )
-
-
-def test_fqaoa_pickle_reconstructs_its_native_plan() -> None:
-    """Serialization persists public experiment inputs rather than a native handle."""
-
-    experiment = FQAOAExperiment.from_instance(
-        _fqaoa_grid_instance(ids=(40, 7, 20, 3)),
-        particles=2,
-    )
-
-    restored = pickle.loads(pickle.dumps(experiment))
-
-    assert restored == experiment
-    assert restored.variable_order == experiment.variable_order
-    assert restored.hamiltonian == experiment.hamiltonian
-
-
-def test_fqaoa_fails_closed_for_missing_or_malformed_native_authority() -> None:
-    """FQAOA never selects Python geometry, preparation, cost, or decode semantics."""
-
-    missing = OMMXProblem.from_instance(_fqaoa_grid_instance())
-    object.__setattr__(missing.model, "_native_model", SimpleNamespace())
-    with pytest.raises(TypeError, match="Q7590"):
-        FQAOAExperiment(missing, particles=2)
-
-    malformed = OMMXProblem.from_instance(_fqaoa_grid_instance())
-    object.__setattr__(
-        malformed.model,
-        "_native_model",
-        SimpleNamespace(
-            fqaoa_plan=lambda _ids, _positions, _particles: SimpleNamespace(
-                num_sites=2,
-                num_orbitals=2,
-                variable_order=[0, 0, 1, 2],
-                givens_pairs=[],
-                givens_angles=[],
-                hamiltonian=None,
-                max_decode_rows=1_000_000,
-                max_decode_cells=10_000_000,
-            )
-        ),
-    )
-    with pytest.raises(TypeError, match="Q7590"):
-        FQAOAExperiment(malformed, particles=2)
-
-    experiment = FQAOAExperiment.from_instance(
-        _fqaoa_grid_instance(),
-        particles=2,
-    )
-    result = qm.SampleResult.from_counts(
-        backend="test",
-        counts={(1, 1, 0, 0): 1},
-        expected_width=4,
-    )
-    object.__setattr__(
-        experiment,
-        "_native_plan",
-        SimpleNamespace(decode=lambda _rows: [([0], 0.0, 1)]),
-    )
-    with pytest.raises(TypeError, match="Q7590"):
-        experiment._decode(result)
-
-
-@pytest.mark.parametrize("particles", (0, 4))
-def test_fqaoa_extreme_particle_sectors_need_no_givens_rotations(
-    particles: int,
-) -> None:
-    """Empty and full sectors compile with a statically empty preparation."""
-
-    experiment = FQAOAExperiment.from_instance(
-        _fqaoa_grid_instance(particles=particles),
-        particles=particles,
-    )
-
-    assert experiment.givens_pairs == ()
-    assert experiment.givens_angles == ()
-    assert experiment.program.entry.contract.kind.value == "instrument"
-
-
-def test_fqaoa_rejects_a_mismatched_cardinality_sector() -> None:
-    """An explicit cardinality constraint cannot disagree with preparation."""
-
-    with pytest.raises(ValueError, match="cardinality constraint 17"):
-        FQAOAExperiment.from_instance(
-            _fqaoa_grid_instance(particles=2),
-            particles=1,
+    assert by_assignment == record.result.counts
+    for row in distribution.samples:
+        assert row.energy == pytest.approx(
+            instance.evaluate(dict(row.values)).objective
         )
 
 
-def test_fqaoa_rejects_nonrectangular_and_auxiliary_mode_layouts() -> None:
-    """Every sampled cost variable must own exactly one fermionic coordinate."""
+@qm.qkernel
+def _empty_four_modes() -> qm.Shot[qm.Bits[4]]:
+    """Supply a known occupation row outside the requested particle sector."""
+    return qm.measure(qm.qubits(4))
 
-    malformed = ommx.v1.DecisionVariable.binary(0, subscripts=[0])
-    malformed_instance = ommx.v1.Instance.from_components(
-        decision_variables=[malformed],
-        objective=malformed,
+
+def test_fqaoa_reports_occupations_outside_the_particle_sector() -> None:
+    """Decoded measurements retain noise or custom-state constraint violations."""
+    converter = FQAOAConverter(_fqaoa_grid_instance(), particles=2)
+    record = qm.run(_empty_four_modes, on=qm.Reference(), shots=2, seed=3)
+    evaluated = converter.decode(record)
+    assert evaluated.feasible == {0: False, 1: False}
+    assert evaluated.objectives == {0: 0.0, 1: 0.0}
+
+
+def test_fqaoa_one_particle_givens_preparation_is_uniform_on_the_ring() -> None:
+    """The one-particle initial orbital has uniform single-mode marginals."""
+    converter = FQAOAConverter(_fqaoa_grid_instance(particles=1), particles=1)
+    record = qm.run(
+        converter.program(),
+        on=qm.Reference(),
+        parameters={
+            "gammas": (0.0,),
+            "betas": (0.0,),
+            "hopping": 0.0,
+        },
+        shots=128,
+        seed=23,
+    )
+    for i in range(converter.num_qubits):
+        occupied = sum(n for bits, n in record.result.counts.items() if bits[i])
+        assert abs(occupied / 128 - 0.25) <= 6.0 * math.sqrt(0.25 * 0.75 / 128)
+
+
+@pytest.mark.parametrize("particles", (0, 4))
+def test_fqaoa_extreme_sectors_stay_in_their_initial_state(particles) -> None:
+    """The empty and full sectors support a program with no preparation rotations."""
+    converter = FQAOAConverter(
+        _fqaoa_grid_instance(particles=particles), particles=particles
+    )
+    record = qm.run(
+        converter.program(),
+        on=qm.Reference(),
+        parameters={
+            "gammas": (0.0,),
+            "betas": (0.0,),
+            "hopping": 0.0,
+        },
+        shots=4,
+        seed=2,
+    )
+    assert record.result.counts == {(int(particles != 0),) * 4: 4}
+
+
+def test_fqaoa_rejects_unknown_constraints_and_particle_mismatch() -> None:
+    """Only the configured cardinality may be left active during conversion."""
+    grid = _fqaoa_grid_instance()
+    with pytest.raises(ValueError, match="cardinality constraint 17"):
+        FQAOAConverter(grid, particles=1)
+    x = list(grid.decision_variables)
+    for c in [
+        x[0] + x[1] <= 1,
+        x[0] + x[1] == 1,
+        2 * x[0] + x[1] + x[2] + x[3] == 2,
+        sum(x) == 1.5,
+    ]:
+        instance = ommx.v1.Instance.from_components(
+            decision_variables=x,
+            objective=grid.objective,
+            constraints=[c.set_id(9)],
+            sense=ommx.v1.Instance.MINIMIZE,
+        )
+        with pytest.raises(ValueError, match="constraint 9"):
+            FQAOAConverter(instance, particles=2)
+    scaled = ommx.v1.Instance.from_components(
+        decision_variables=x,
+        objective=grid.objective,
+        constraints=[(-2 * sum(x) == -4).set_id(9)],
+        sense=ommx.v1.Instance.MINIMIZE,
+    )
+    assert (
+        FQAOAConverter(scaled, particles=2).model
+        == FQAOAConverter(grid, particles=2).model
+    )
+
+
+def test_fqaoa_uses_ommx_feasibility_for_scaled_cardinality_roundoff() -> None:
+    """A one-ULP target difference is accepted only when the actual constraint is feasible."""
+    grid = _fqaoa_grid_instance()
+    variables = grid.decision_variables
+
+    def instance(weight, target):
+        return ommx.v1.Instance.from_components(
+            decision_variables=variables,
+            objective=grid.objective,
+            constraints=[(weight * sum(variables) == target).set_id(22)],
+            sense=ommx.v1.Instance.MINIMIZE,
+        )
+
+    assert FQAOAConverter(instance(0.1, 0.3), particles=3).particles == 3
+    with pytest.raises(ValueError, match="constraint 22"):
+        FQAOAConverter(instance(1e15, math.nextafter(3e15, math.inf)), particles=3)
+
+
+def test_fqaoa_verify_uses_the_configured_layout_and_particle_sector() -> None:
+    """Verifying another source checks coordinates without changing the compiled layout."""
+    layout = {4: (1, 0), 7: (0, 0)}
+    model = BinaryModel.from_hubo({(4, 7): 1.0})
+    converter = FQAOAConverter(model, particles=1, layout=layout)
+    layout.clear()
+    converter.verify(model)
+    assert converter.variable_order == (7, 4)
+    with pytest.raises(ValueError, match="layout for every model variable"):
+        converter.verify(BinaryModel.from_hubo({(4, 9): 1.0}))
+    x = [ommx.v1.DecisionVariable.binary(i) for i in (4, 7)]
+    unsited = ommx.v1.Instance.from_components(
+        decision_variables=x,
+        objective=x[0] + x[1],
         constraints=[],
         sense=ommx.v1.Instance.MINIMIZE,
     )
-    grid = _fqaoa_grid_instance()
-    constrained = ommx.v1.Instance.from_components(
-        decision_variables=list(grid.decision_variables),
-        objective=grid.objective,
-        constraints=[
-            (grid.decision_variables[0] + grid.decision_variables[1] <= 1).set_id(9)
-        ],
-        sense=ommx.v1.Instance.MINIMIZE,
-    )
+    with pytest.raises(ValueError, match="subscripts"):
+        FQAOAConverter(_fqaoa_grid_instance(), particles=2).verify(unsited)
 
-    with pytest.raises(ValueError, match="exactly two"):
-        FQAOAExperiment.from_instance(malformed_instance, particles=1)
-    with pytest.raises(ValueError, match="auxiliary variables"):
-        FQAOAExperiment.from_instance(constrained, particles=1)
+
+def test_fqaoa_uses_binary_cost_degree_and_independent_occupations() -> None:
+    """Binary powers simplify before planning, while each mode must be an independent bit."""
+    x, y, z = [ommx.v1.DecisionVariable.binary(i, subscripts=[i, 0]) for i in range(3)]
+
+    def instance(cost):
+        return ommx.v1.Instance.from_components(
+            decision_variables=[x, y, z],
+            objective=cost,
+            constraints=[],
+            sense=ommx.v1.Instance.MINIMIZE,
+        )
+
+    source = instance(x * x * x + y)
+    assert FQAOAConverter(source, particles=1).model.order == 1
+    assert source.objective.degree() == 3
+    with pytest.raises(ValueError, match="quadratic or linear"):
+        FQAOAConverter(instance(x * y * z), particles=1)
+    with pytest.raises(ValueError, match="fixed or dependent"):
+        FQAOAConverter(source.partial_evaluate({1: 0}), particles=1)
+    prepared = instance(x * x * x + (1 - x))
+    encoded = instance_pb2.Instance.FromString(prepared.to_bytes())
+    encoded.decision_variable_dependency[1].ParseFromString(
+        ommx.v1.Function(1 - x).to_bytes()
+    )
+    dependent = ommx.v1.Instance.from_bytes(encoded.SerializeToString())
+    with pytest.raises(ValueError, match="fixed or dependent"):
+        FQAOAConverter(dependent, particles=1)
 
 
 @pytest.mark.parametrize(
     ("particles", "layers", "error", "message"),
     (
-        (True, 1, TypeError, "particles.*integer"),
+        (True, 1, TypeError, "integer"),
         (-1, 1, ValueError, "between zero"),
         (5, 1, ValueError, "between zero"),
-        (2, 0, ValueError, "layers.*positive"),
-        (2, True, TypeError, "layers.*integer"),
+        (2, 0, ValueError, "positive"),
+        (2, True, TypeError, "integer"),
     ),
 )
 def test_fqaoa_rejects_invalid_static_coordinates(
-    particles: object,
-    layers: object,
-    error: type[Exception],
-    message: str,
+    particles, layers, error, message
 ) -> None:
-    """Static FQAOA topology fails before compiler construction."""
-
+    """Invalid particle sectors and topology fail during construction."""
     with pytest.raises(error, match=message):
-        FQAOAExperiment.from_instance(
-            _fqaoa_grid_instance(),
-            particles=particles,  # type: ignore[arg-type]
-            layers=layers,  # type: ignore[arg-type]
+        FQAOAConverter(_fqaoa_grid_instance(), particles=particles).program(
+            layers=layers
         )
+
+
+def test_fqaoa_requires_a_complete_rectangular_layout() -> None:
+    """A binary model needs one grid position per decision variable."""
+    model = BinaryModel.from_hubo({(4, 7): 1.0})
+    for layout in [None, {4: (0, 0)}, {4: (0, 0), 7: (0, 0)}, {4: (0, 0), 7: (2, 0)}]:
+        with pytest.raises(ValueError, match="layout|rectangular"):
+            FQAOAConverter(model, particles=1, layout=layout)
+
+
+def test_fqaoa_requires_a_valid_native_plan_and_decode_projection() -> None:
+    """The Python facade rejects incomplete or unavailable native projections."""
+    layout = {7: (1, 0), 40: (0, 0)}
+    missing = BinaryModel.from_hubo({(7, 40): 1.0})
+    object.__setattr__(missing, "_native_model", SimpleNamespace())
+    with pytest.raises(TypeError, match="Q7590"):
+        FQAOAConverter(missing, particles=1, layout=layout)
+    object.__setattr__(
+        missing,
+        "_native_model",
+        SimpleNamespace(fqaoa_plan=lambda *_: SimpleNamespace(variable_order=[0, 0])),
+    )
+    with pytest.raises(TypeError, match="Q7590"):
+        FQAOAConverter(missing, particles=1, layout=layout)
+
+    converter = FQAOAConverter(_fqaoa_grid_instance(), particles=2)
+    record = qm.run(_empty_four_modes, on=qm.Reference(), shots=1, seed=1)
+    object.__setattr__(
+        converter, "_native_plan", SimpleNamespace(decode=lambda _: [([0], 0.0, 1)])
+    )
+    with pytest.raises(TypeError, match="Q7590"):
+        converter.decode(record)

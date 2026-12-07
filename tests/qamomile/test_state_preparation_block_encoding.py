@@ -199,7 +199,7 @@ def test_sparse_block_executes_on_supported_backends(
     module = importlib.import_module(module_name)
     endpoint = getattr(module, endpoint_name)()
     target = getattr(module, target_name)()
-    seed = 0 if endpoint_name == "BraketLocal" else 2
+    seed = None if endpoint_name == "BraketLocal" else 2
     block = state_preparation_block_encoding(scipy_sparse.csr_array([[0, 1], [1, 0]]))
     artifact = qm.compile(sparse_swap_sample, to=target, block=block)
     assert qm.run(artifact, on=endpoint, shots=4, seed=seed).result.values == {

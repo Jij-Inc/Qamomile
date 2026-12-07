@@ -6,6 +6,7 @@ from collections.abc import Callable
 
 import pytest
 
+from qamomile._measurement_plan import _measurement_program
 from qamomile.compilation import (
     CompilationReport,
     CompiledProgram,
@@ -14,10 +15,21 @@ from qamomile.compilation import (
     Reference,
 )
 from qamomile.ir import Program
+from qamomile.observable import Z
+from qamomile.optimization import BinaryModel, PCEConverter, QRAOConverter
 from qamomile.persistence import deserialize, serialize
 from qamomile.serialization import _TargetProgramView, decode_target_adjoint
 
 _BackendLaunch = Callable[[object, CompiledProgram, Invocation], Job]
+
+
+@pytest.fixture(params=[PCEConverter, QRAOConverter])
+def measured_converter_program(request: pytest.FixtureRequest) -> Program:
+    """Measure a public converter program so static targets see its launch angles."""
+
+    converter = request.param(BinaryModel.from_ising({(0, 1): 1.0}))
+    word, _ = Z(0).terms[0]
+    return _measurement_program(converter.program(), word)
 
 
 @pytest.fixture

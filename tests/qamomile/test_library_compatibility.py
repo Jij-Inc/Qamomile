@@ -6,7 +6,7 @@ import pytest
 
 import qamomile as qm
 from qamomile.compilation import ExecutionEndpoint
-from qamomile.optimization import BinaryModel, QAOAExperiment
+from qamomile.optimization import BinaryModel, QAOAConverter
 from qamomile.stdlib import approximate_qft, qft
 
 
@@ -75,22 +75,23 @@ def exercise_zero_layer_qaoa_backend(
 ) -> None:
     """Execute the same initial-state program and retain model and invocation identity."""
     model = BinaryModel.from_hubo({(4,): -1.0, (4, 9): 0.5})
-    experiment = QAOAExperiment(model, layers=0)
-    compiled = experiment.compile(to=endpoint.target)
-    run = compiled.run(on=endpoint, gammas=(), betas=(), shots=128, seed=seed)
-    result = run.execution.result
+    converter = QAOAConverter(model)
+    compiled = qm.compile(converter.program(layers=0), to=endpoint.target)
+    record = qm.run(compiled, on=endpoint, shots=128, seed=seed)
+    samples = converter.decode(record)
+    result = record.result
     assert isinstance(result, qm.SampleResult)
     assert set(result.counts) == {(0, 0), (0, 1), (1, 0), (1, 1)}
     for count in result.counts.values():
         assert abs(count / 128 - 0.25) < 0.15
-    assert run.execution.artifact is compiled.artifact
-    assert run.invocation.values() == {}
-    assert not compiled.artifact.parameter_abi.slots
-    assert run.identity == experiment.identity
-    assert run.samples.total_occurrences == 128
-    assert {
-        index for sample in run.samples.samples for index, _ in sample.assignment
-    } == {4, 9}
+    assert record.artifact is compiled
+    assert record.invocation.values() == {}
+    assert not compiled.parameter_abi.slots
+    assert samples.total_occurrences == 128
+    assert {index for sample in samples.samples for index, _ in sample.assignment} == {
+        4,
+        9,
+    }
 
 
 def test_reference_library_compatibility() -> None:
@@ -142,22 +143,11 @@ def test_approximate_qft_rejects_noninteger_cutoffs(distance: object) -> None:
         approximate_component.specialize(distance=distance)
 
 
-@pytest.mark.parametrize("name", ["gammas", "betas"])
-def test_zero_layer_qaoa_rejects_nonempty_coordinates(name: str) -> None:
-    """Zero-layer coordinates must still satisfy the experiment's fixed topology."""
-    experiment = QAOAExperiment(BinaryModel.from_hubo({(0,): -1.0}), layers=0)
-    values: dict[str, tuple[float, ...]] = {"gammas": (), "betas": ()}
-    values[name] = (0.2,)
-    with pytest.raises(ValueError, match=f"{name}.*exactly 0"):
-        experiment.run(
-            on=qm.Reference(), shots=1, gammas=values["gammas"], betas=values["betas"]
-        )
-
-
 def test_zero_layer_qaoa_resources_and_direct_launch() -> None:
     """The initial state has no angle ABI, cost evolution, or mixer rotations."""
-    experiment = QAOAExperiment(BinaryModel.from_hubo({(0,): -1.0}), layers=0)
-    study = qm.resources.logical(experiment.program)
+    converter = QAOAConverter(BinaryModel.from_hubo({(0,): -1.0}))
+    program = converter.program(layers=0)
+    study = qm.resources.logical(program)
     for opcode in ["quantum.rx", "quantum.pauli_evolution"]:
         assert (
             qm.resources.logical_operation_count(opcode).identifier not in study.values
@@ -165,5 +155,5 @@ def test_zero_layer_qaoa_resources_and_direct_launch() -> None:
     assert study.metric(
         qm.resources.logical_operation_count("quantum.h")
     ).numeric_enclosure() == (1, 1)
-    run = experiment.run(on=qm.Reference(), gammas=[], betas=[], shots=8, seed=7)
-    assert run.samples.total_occurrences == 8
+    record = qm.run(program, on=qm.Reference(), shots=8, seed=7)
+    assert converter.decode(record).total_occurrences == 8

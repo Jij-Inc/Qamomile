@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import runpy
 import shutil
@@ -479,15 +480,49 @@ def test_skill_flow_and_library_examples(tmp_path: Path) -> None:
         else:
             program = qm.specialize(namespace["state"], terms=(qm.Z(0), qm.X(0)))
             assert program.to_bytes()
-            filter_result = namespace["filter_result"]
-            assert filter_result.success_probability > 0.0
-            assert filter_result.samples.lowest.energy == 0.0
+            assert namespace["filter_success"].probability > 0.0
+            assert namespace["filtered_samples"].lowest.energy == 0.0
             record = qm.run(
                 namespace["approximate_roundtrip"], on=qm.Reference(), shots=8, seed=7
             )
             assert record.result.counts == {(1, 0, 1): 8}
-            assert namespace["initial_run"].samples.total_occurrences == 8
+            assert namespace["initial_samples"].total_occurrences == 8
             assert namespace["initial_run"].invocation.values() == {}
+
+
+def test_skill_qdrift_example(tmp_path: Path) -> None:
+    """The shipped factory example creates and executes separate fixed circuits."""
+    blocks = re.findall(
+        r"```python\n(.*?)```",
+        _skills.read_reference("references/libraries.md"),
+        re.DOTALL,
+    )
+    body = next(block for block in blocks if "qdrift_evolutions" in block)
+    path = tmp_path / "qdrift_example.py"
+    path.write_text("import qamomile as qm\n" + body, encoding="utf-8")
+    namespace = runpy.run_path(str(path))
+    evolutions = namespace["qdrift_evolutions"]
+    assert isinstance(evolutions, tuple)
+    assert len(evolutions) == 2
+    assert all(isinstance(evolution, qm.QKernel) for evolution in evolutions)
+    assert [result.counts for result in namespace["qdrift_results"]] == [
+        {(1, 1, 0): 8},
+        {(1, 1, 0): 8},
+    ]
+    for sample in namespace["qdrift_samplers"]:
+        assert qm.run(
+            sample,
+            on=qm.Reference(),
+            shots=4,
+            seed=7,
+        ).result.counts == {(1, 1, 0): 4}
+        steps, upper = (
+            qm.resources.logical(sample.specialize())
+            .metric(qm.resources.logical_operation_count("quantum.pauli_evolution"))
+            .numeric_enclosure()
+        )
+        assert steps == upper
+        assert 2 * (qm.pi / 2) ** 2 / steps * math.exp(qm.pi / steps) <= 0.1
 
 
 @pytest.mark.parametrize("backend", ["reference", "qiskit"])
@@ -572,11 +607,11 @@ def test_skill_keyed_parameters_and_exact_gas_examples(tmp_path: Path) -> None:
             assert namespace["keyed_result"].counts == {(1,): 8}
             assert namespace["unseeded_result"].counts == {(1,): 8}
         else:
-            assert namespace["exact_gas_run"].samples.lowest.assignment == (
+            assert namespace["gas_samples"].lowest.assignment == (
                 (4, 0),
                 (9, 0),
             )
-            assert namespace["exact_gas_run"].samples.lowest.occurrences == 8
+            assert namespace["gas_samples"].lowest.occurrences == 8
 
 
 def test_skill_ibm_runtime_dry_run_example(monkeypatch: pytest.MonkeyPatch) -> None:

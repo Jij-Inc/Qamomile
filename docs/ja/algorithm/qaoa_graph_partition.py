@@ -20,15 +20,15 @@
 #
 # # QAOAによるグラフ分割
 #
-# このチュートリアルでは、量子近似最適化アルゴリズム（Quantum Approximate Optimization Algorithm、QAOA）で**グラフ分割**問題を解きます。グラフの頂点を同じ大きさの2つのグループに分け、グループの間をつなぐ辺をできるだけ少なくする問題です。同じ大きさにするという条件は制約であり、標準のQAOA回路にはこれを直接課す方法がありません。そこで、制約をペナルティ項としてコストに加え、サンプルした解はすべて、あとで元の問題に照らして確認します。
+# このノートブックでは、量子近似最適化アルゴリズム（Quantum Approximate Optimization Algorithm、QAOA）で**グラフ分割**問題を解きます。グラフの頂点を同じ大きさの2つのグループに分け、グループの間をつなぐ辺をできるだけ少なくする問題です。同じ大きさにするという条件は制約であり、標準のQAOA回路にはこれを直接課す方法がありません。そこで、制約をペナルティ項としてコストに加え、サンプルした解はすべて、あとで元の問題に照らして確認します。
 #
 # グラフ分割はMaxCutとは別の問題です。2つのグループの間の辺の数を、MaxCutは最大化しますが、グラフ分割は*最小化*します。さらに、2つのグループが同じ大きさであることを要求します。
 #
-# このチュートリアルは次の手順で進みます。
+# このノートブックは次の手順で進みます。
 #
 # 1. JijModelingで問題を書き、グラフのデータを入れて、具体的な問題インスタンスを作ります。
-# 2. インスタンスを`OMMXProblem`に渡します。`OMMXProblem`は制約をペナルティ項に変換します。
-# 3. Qamomileの`QAOAExperiment`で、ペナルティを加えた問題からQAOA回路を作り、コンパイルします。
+# 2. OMMXのペナルティ法を適用し、制約違反の重みを設定します。
+# 3. Qamomileの`QAOAConverter`で、ペナルティを加えた問題からQAOA回路を作り、コンパイルします。
 # 4. 古典オプティマイザが角度を調整しながら、回路を繰り返し実行します。
 # 5. オプティマイザが返した角度で、回路をもう一度測定し、すべてのサンプルを元の問題で評価します。
 #
@@ -53,7 +53,7 @@ import numpy as np
 from scipy.optimize import minimize
 
 import qamomile as qm
-from qamomile.optimization import BinaryModel, OMMXProblem, QAOAExperiment, VarType
+from qamomile.optimization import BinaryModel, QAOAConverter, VarType
 
 docs_test_mode = os.environ.get("QAMOMILE_DOCS_TEST") == "1"
 
@@ -149,7 +149,7 @@ plt.title(f"Graph: {graph.number_of_nodes()} vertices, {graph.number_of_edges()}
 plt.show()
 
 # %% [markdown]
-# 別のグラフを試すには、`NUM_NODES`と`EDGE_LIST`を変更してください。頂点の数は偶数のままにし、辺を1本以上残してください。このチュートリアルのassertにある数、たとえばここでの16辺や、以下のハミルトニアンの28項は、このグラフでのみ成り立つので、あわせて更新してください。また、[ペナルティ定式化](#qaoa-graph-partition-penalty-formulation)で説明するように、ペナルティの重みが十分大きいことも確認してください。重みが小さすぎると、[ペナルティモデルの作成](#qaoa-graph-partition-penalty-model)にある全探索の確認で、ノートブックが止まります。
+# 別のグラフを試すには、`NUM_NODES`と`EDGE_LIST`を変更してください。頂点の数は偶数のままにし、辺を1本以上残してください。このノートブックのassertにある数、たとえばここでの16辺や、以下のハミルトニアンの28項は、このグラフでのみ成り立つので、あわせて更新してください。また、[ペナルティ定式化](#qaoa-graph-partition-penalty-formulation)で説明するように、ペナルティの重みが十分大きいことも確認してください。重みが小さすぎると、[ペナルティモデルの作成](#qaoa-graph-partition-penalty-model)にある全探索の確認で、ノートブックが止まります。
 #
 # [結果](#qaoa-graph-partition-result)の節では、実行結果を3つのassertで確認します。1つ目は、実行可能なサンプルの割合が、一様ランダムなビット列での割合より大きいことです。2つ目は、最良の実行可能なサンプルのカットの大きさが、厳密解で求めた最小のカットの大きさに等しいことです。3つ目は、そのカットの大きさが、同じショット数の一様ランダムなビット列で期待される回数より多くサンプルされることです。QAOAはこのどれも保証しません。あなたのグラフや設定でどれかが成り立たないと、ノートブックはそこで`AssertionError`を出して止まります。これは、QAOAの結果が弱かったことを示していて、コードの誤りではありません。
 #
@@ -235,7 +235,7 @@ assert all(
 # (qaoa-graph-partition-algorithm)=
 # ## アルゴリズム
 #
-# 量子近似最適化アルゴリズム（QAOA）は、[Farhi, Goldstone and Gutmann, arXiv:1411.4028](https://doi.org/10.48550/arXiv.1411.4028)で提案されました。QAOAへの入力はコスト関数です。コスト関数とは、バイナリ変数のすべての割り当てに、コストという1つの数を与える規則です。QAOAはこの関数から、調整できる角度を$2p$個持つ回路を作ります。$p$は繰り返す層の数で、私たちが選びます。回路を実行して量子ビットを測定すると、割り当てが1つ返ります。測定でコストの低い割り当てが得られやすくなるように、古典オプティマイザが角度を調整します。この節では、まず制約付きの問題を、QAOAが必要とする形である、1つのコスト関数を持つ制約なしの問題に直し、その関数をイジングモデルのエネルギーとして書きます。そのあと、回路とその状態、角度の調整の仕方、サンプルを元の問題に照らして確認する方法を説明します。
+# 量子近似最適化アルゴリズム（QAOA）は、{cite:t}`10.48550/arXiv.1411.4028`で提案されました。QAOAへの入力はコスト関数です。コスト関数とは、バイナリ変数のすべての割り当てに、コストという1つの数を与える規則です。QAOAはこの関数から、調整できる角度を$2p$個持つ回路を作ります。$p$は繰り返す層の数で、私たちが選びます。回路を実行して量子ビットを測定すると、割り当てが1つ返ります。測定でコストの低い割り当てが得られやすくなるように、古典オプティマイザが角度を調整します。この節では、まず制約付きの問題を、QAOAが必要とする形である、1つのコスト関数を持つ制約なしの問題に直し、その関数をイジングモデルのエネルギーとして書きます。そのあと、回路とその状態、角度の調整の仕方、サンプルを元の問題に照らして確認する方法を説明します。
 #
 # (qaoa-graph-partition-penalty-formulation)=
 # ### ペナルティ定式化
@@ -252,7 +252,7 @@ assert all(
 #
 # 重みは十分大きくなければなりません。$\lambda$が小さすぎると、$E_\lambda$を最小にする割り当てが実行不可能になることがあります。たとえば$\lambda = 0$では、すべての頂点を1つのグループに入れる割り当てが$E_\lambda$を最小にします。この割り当てでは、分割をまたぐ辺はありません。
 #
-# 簡単な見積もりとして、頂点を1つ動かす場合を考えます。同じ大きさの分割から、頂点を1つもう一方のグループへ移します。ペナルティは0から$\lambda$に増えます。カットの大きさが減るのは、多くても、その頂点につながっていて分割をまたいでいる辺の数だけです。この数は$\min(\Delta, |V|/2)$以下で、$\Delta$は1つの頂点につながる辺の数の最大値です。したがって、$\lambda \ge \min(\Delta, |V|/2)$であれば、この移動でエネルギーは下がりません。これは[Lucas, Frontiers in Physics 2, 5 (2014)](https://doi.org/10.3389/fphy.2014.00005)（第2.2節）が行っている比較です。このグラフは$\Delta = 5$、$|V| = 8$なので、見積もりは$\lambda \ge 4$を要求します。この見積もりは1回の移動しか考えていないので、目安であって証明ではありません。ここでは$\lambda = 4$を使い、この値でよいことを[ペナルティモデルの作成](#qaoa-graph-partition-penalty-model)で全探索によって確認します。
+# 簡単な見積もりとして、頂点を1つ動かす場合を考えます。同じ大きさの分割から、頂点を1つもう一方のグループへ移します。ペナルティは0から$\lambda$に増えます。カットの大きさが減るのは、多くても、その頂点につながっていて分割をまたいでいる辺の数だけです。この数は$\min(\Delta, |V|/2)$以下で、$\Delta$は1つの頂点につながる辺の数の最大値です。したがって、$\lambda \ge \min(\Delta, |V|/2)$であれば、この移動でエネルギーは下がりません。これは{cite:t}`10.3389/fphy.2014.00005`（第2.2節）が行っている比較です。このグラフは$\Delta = 5$、$|V| = 8$なので、見積もりは$\lambda \ge 4$を要求します。この見積もりは1回の移動しか考えていないので、目安であって証明ではありません。ここでは$\lambda = 4$を使い、この値でよいことを[ペナルティモデルの作成](#qaoa-graph-partition-penalty-model)で全探索によって確認します。
 #
 # ### イジング定式化
 #
@@ -394,13 +394,13 @@ assert all(
 #
 # この推定値には統計的なノイズがあり、$N$を増やすと小さくなります。古典オプティマイザは、$F_p$をブラックボックスとして扱い、角度を探します。オプティマイザが角度の組を1つ選ぶと、その角度で回路を$N$回実行し、エネルギーの平均が値として返ります。オプティマイザは、それまでに受け取った値から次の角度の組を選び、オプティマイザが止まるまでこれを繰り返します。1回の評価は$N$ショットの新しいバッチなので、全体のコストは評価の回数に$N$を掛けたものです。このためQAOAはハイブリッドアルゴリズムと呼ばれます。量子回路が与えられた角度でのコストを評価し、古典コンピュータが角度を探します。
 #
-# このチュートリアルでは、SciPyのConstrained Optimization BY Linear Approximation（COBYLA）法を使います。この方法は勾配を必要としません。COBYLAは、$2p + 1$組の角度での値を保持し、それらを通る角度の1次関数を当てはめ、その関数を使って次の組を選びます。1ステップにかかる評価は1回です。どのように始まり、どのように止まるかは、[結果](#qaoa-graph-partition-result)の節で見ます。
+# このノートブックでは、SciPyのConstrained Optimization BY Linear Approximation（COBYLA）法を使います。この方法は勾配を必要としません。COBYLAは、$2p + 1$組の角度での値を保持し、それらを通る角度の1次関数を当てはめ、その関数を使って次の組を選びます。1ステップにかかる評価は1回です。どのように始まり、どのように止まるかは、[結果](#qaoa-graph-partition-result)の節で見ます。
 #
 # 回路のサンプリングには2つの段階があります。最適化の間は、各角度でのサンプルは$F_p$の推定にだけ使い、個々のビット列は使いません。最適化のあとは、返された角度での最後のバッチが、答えの候補になります。
 #
-# 層を増やすことは、原理的には悪影響を与えません。$M_p$を、すべての角度の中での$F_p$の最小値とします。このとき$M_p \le M_{p-1}$であり、$p \to \infty$で$M_p$は$E_\lambda$の最小値に近づきます（[Farhi, Goldstone and Gutmann, arXiv:1411.4028](https://doi.org/10.48550/arXiv.1411.4028)の式(9)と式(10)。論文では最大化の形で書かれています）。小さな$p$に固定すると、このような保証はありません。結果は、オプティマイザ、初期角度、ショット数、$\lambda$にも依存します。
+# 層を増やすことは、原理的には悪影響を与えません。$M_p$を、すべての角度の中での$F_p$の最小値とします。このとき$M_p \le M_{p-1}$であり、$p \to \infty$で$M_p$は$E_\lambda$の最小値に近づきます（{cite:t}`10.48550/arXiv.1411.4028`の式(9)と式(10)。論文では最大化の形で書かれています）。小さな$p$に固定すると、このような保証はありません。結果は、オプティマイザ、初期角度、ショット数、$\lambda$にも依存します。
 #
-# **初期角度:** ランダムな初期角度から最適化すると、質の悪い局所解に収束しやすいことが、MaxCutについて報告されています（[Sack and Serbyn, Quantum 5, 491 (2021)](https://doi.org/10.22331/q-2021-07-01-491)）。そこで、量子アニーリングから得られる角度を初期角度にします。
+# **初期角度:** ランダムな初期角度から最適化すると、質の悪い局所解に収束しやすいことが、MaxCutについて報告されています{cite:p}`10.22331/q-2021-07-01-491`。そこで、量子アニーリングから得られる角度を初期角度にします。
 #
 # 量子アニーリングは、あるハミルトニアンのエネルギーが最も低い状態を準備し、そのハミルトニアンを問題のハミルトニアンへゆっくり変化させます。ここでは、ハミルトニアン
 #
@@ -408,7 +408,7 @@ assert all(
 # H(s) = -(1 - s) \sum_u X_u + s\, H_C
 # $$
 #
-# を考え、$s$を0から1まで変化させます。$s = 0$では、エネルギーが最も低い状態は一様状態で、これは回路の出発点です。$s = 1$では、最も低いエネルギーは最適な分割のもので、その2つの割り当てが同じエネルギーを持ちます。エネルギーが最も低い状態から出発した系は、変化が十分にゆっくりで、その状態がエネルギーギャップによってほかの状態から隔てられていれば、ハミルトニアンが変化しても、エネルギーが最も低い状態の近くにとどまります（[Albash and Lidar, Reviews of Modern Physics 90, 015002 (2018)](https://doi.org/10.1103/RevModPhys.90.015002)）。最も低いエネルギーを2つの割り当てが共有していても、この条件は崩れません。2つのグループを入れ替えても、$H(s)$も一様状態も変わりません。そのため、状態は途中でもこの対称性を保ち、問題になるのは、同じ対称性を持つほかの状態とのギャップだけです。このギャップが開いたままなら、十分にゆっくりした変化によって、2つの割り当てを等しい重みで重ね合わせた状態に行き着き、測定すると最適な分割が得られます。[QAOAによるMaxCut](qaoa_maxcut)でも、同じ考え方から初期角度を選んでいます。ここではこの条件を確かめず、この考え方は角度を選ぶための指針としてだけ使います。
+# を考え、$s$を0から1まで変化させます。$s = 0$では、エネルギーが最も低い状態は一様状態で、これは回路の出発点です。$s = 1$では、最も低いエネルギーは最適な分割のもので、その2つの割り当てが同じエネルギーを持ちます。エネルギーが最も低い状態から出発した系は、変化が十分にゆっくりで、その状態がエネルギーギャップによってほかの状態から隔てられていれば、ハミルトニアンが変化しても、エネルギーが最も低い状態の近くにとどまります{cite:p}`10.1103/RevModPhys.90.015002`。最も低いエネルギーを2つの割り当てが共有していても、この条件は崩れません。2つのグループを入れ替えても、$H(s)$も一様状態も変わりません。そのため、状態は途中でもこの対称性を保ち、問題になるのは、同じ対称性を持つほかの状態とのギャップだけです。このギャップが開いたままなら、十分にゆっくりした変化によって、2つの割り当てを等しい重みで重ね合わせた状態に行き着き、測定すると最適な分割が得られます。[QAOAによるMaxCut](qaoa_maxcut)でも、同じ考え方から初期角度を選んでいます。ここではこの条件を確かめず、この考え方は角度を選ぶための指針としてだけ使います。
 #
 # これを層に直すために、変化にかける全体の時間を$T$とし、時刻$t$で$s = t/T$とします。そして、変化を長さ$\Delta t = T/p$の等しい$p$個のステップに区切ります。ステップ$k$では、$s$をステップの中央での値
 #
@@ -436,7 +436,7 @@ assert all(
 #
 # $\beta_k$の負号は、$\sum_u X_u$の前の負号から来ていて、上の式でエネルギーの低いビット列を有利にする符号です。これらの角度は層ごとに一定の割合で変わるので、この選び方を*線形ランプ*と呼びます。$p = 5$ステップだけでは、変化が十分にゆっくりであることを示すものは何もありません。したがって、ランプは出発点であり、そこからオプティマイザが改善します。
 #
-# ステップ$\Delta t$は、問題のエネルギーの大きさに合わせる必要があります。Sack and Serbynは、3-正則グラフのMaxCutについて$\Delta t = 0.75$を見つけました。そこでは結合はすべて1で、各スピンは3つの結合を持ちます。ここでは、どのスピンもほかの7つすべてと、強さ1.5または2で結合しています。$\Delta t = 0.75$とすると、ランプだけでのエネルギーの期待値は19.4で、一様ランダムなビット列の16を上回ります。$\Delta t = 0.4$では8.6です。ここでは$\Delta t = 0.4$を使います。これは、このグラフでいくつかの値を試して選んだ値なので、このチュートリアルの設定であって、一般的な規則ではありません。$p = 5$のとき、初期角度は$\boldsymbol{\gamma} = (0.04, 0.12, 0.2, 0.28, 0.36)$と$\boldsymbol{\beta} = (-0.36, -0.28, -0.2, -0.12, -0.04)$です。
+# ステップ$\Delta t$は、問題のエネルギーの大きさに合わせる必要があります。Sack and Serbynは、3-正則グラフのMaxCutについて$\Delta t = 0.75$を見つけました。そこでは結合はすべて1で、各スピンは3つの結合を持ちます。ここでは、どのスピンもほかの7つすべてと、強さ1.5または2で結合しています。$\Delta t = 0.75$とすると、ランプだけでのエネルギーの期待値は19.4で、一様ランダムなビット列の16を上回ります。$\Delta t = 0.4$では8.6です。ここでは$\Delta t = 0.4$を使います。これは、このグラフでいくつかの値を試して選んだ値なので、このノートブックの設定であって、一般的な規則ではありません。$p = 5$のとき、初期角度は$\boldsymbol{\gamma} = (0.04, 0.12, 0.2, 0.28, 0.36)$と$\boldsymbol{\beta} = (-0.36, -0.28, -0.2, -0.12, -0.04)$です。
 #
 # ### サンプリング後の実行可能性の確認
 #
@@ -452,10 +452,8 @@ assert all(
 # (qaoa-graph-partition-penalty-model)=
 # ### ペナルティモデルの作成
 #
-# 次にペナルティを加えます。`OMMXProblem.from_instance`は、インスタンスと重み$\lambda$（`uniform_penalty_weight`で指定します）を受け取り、次の2つを持つ`problem`オブジェクトを返します。
-#
-# - `problem.model`：QAOAが最小化するペナルティ付きコスト$E_\lambda$です。そのハミルトニアン$H_C$は`problem.model.hamiltonian`です。
-# - 制約を含む元の問題：あとで`problem.evaluate`がサンプルの確認に使います。
+# QAOAは制約のない目的関数を受け取ります。OMMXのペナルティ法で重みを明示し、変換後のインスタンスをConverterに渡します。
+# `converter.model` はペナルティ付きコストとそのハミルトニアンを提供します。元のカット数と制約の充足をあとで確認するため、変換前の `instance` も保持します。
 
 # %%
 PENALTY_WEIGHT = 4.0
@@ -463,16 +461,19 @@ PENALTY_WEIGHT = 4.0
 # 変換でインスタンスが変わらないことを確認するため、元の内容を保存します。
 original_payload = instance.to_bytes()
 
-problem = OMMXProblem.from_instance(instance, uniform_penalty_weight=PENALTY_WEIGHT)
+parametric = instance.uniform_penalty_method()
+prepared = parametric.with_parameters({parametric.parameters[0].id: PENALTY_WEIGHT})
+converter = QAOAConverter(prepared)
+model = converter.model
 
 assert instance.to_bytes() == original_payload
-assert problem.model.vartype is VarType.BINARY
-assert problem.model.num_variables == NUM_NODES
-assert problem.model.order == 2
-assert BinaryModel.from_bytes(problem.model.to_bytes()) == problem.model
+assert model.vartype is VarType.BINARY
+assert model.num_variables == NUM_NODES
+assert model.order == 2
+assert BinaryModel.from_bytes(model.to_bytes()) == model
 
 # ハミルトニアンを、イジング定式化の節の展開式と比べます。
-hamiltonian = problem.model.hamiltonian
+hamiltonian = model.hamiltonian
 couplings = [coefficient.real for _, coefficient in hamiltonian.terms]
 
 print(f"Constant c_0: {hamiltonian.constant.real}")
@@ -493,7 +494,7 @@ assert len(hamiltonian.terms) == 28
 # 実行不可能なものも含めて、すべての割り当てのエネルギーを計算します。
 penalty_energies = {}
 for bits in itertools.product((0, 1), repeat=NUM_NODES):
-    penalty_energies[bits] = problem.model.energy(bits)
+    penalty_energies[bits] = model.energy(bits)
 
 # 最小のエネルギーと、それを実現するすべての割り当てを求めます。
 min_penalty_energy = min(penalty_energies.values())
@@ -509,31 +510,27 @@ assert min_penalty_energy == best_feasible_cut
 assert all(sum(bits) == NUM_NODES // 2 for bits in minimizers)
 
 # %% [markdown]
-# ### 実験の構築とコンパイル
+# ### 回路の構築とコンパイル
 #
-# `QAOAExperiment`は、`problem.model`から[アルゴリズム](#qaoa-graph-partition-algorithm)の節のQAOA回路を作ります。ここでは$p = 5$層です。このチュートリアルでは、Qamomile組み込みのシミュレータ`qm.Reference()`を量子コンピュータの代わりに使います。回路のコンパイルは1回だけです。角度`gammas`と`betas`はパラメータのまま残し、実行時に値を与えるので、どの評価でも同じコンパイル済み回路を使い回せます。
+# `QAOAConverter`は、`model`から[アルゴリズム](#qaoa-graph-partition-algorithm)の節のQAOA回路を作ります。ここでは$p = 5$層です。このノートブックでは、Qamomile組み込みのシミュレータ`qm.Reference()`を量子コンピュータの代わりに使います。回路のコンパイルは1回だけです。角度`gammas`と`betas`はパラメータのまま残し、実行時に値を与えるので、どの評価でも同じコンパイル済み回路を使い回せます。
 
 # %%
 LAYERS = 1 if docs_test_mode else 5
 
-experiment = QAOAExperiment(problem.model, layers=LAYERS)
+program = converter.program(layers=LAYERS)
 
 # シミュレータ向けに1回だけコンパイルします。
 endpoint = qm.Reference()
-compiled = experiment.compile(to=endpoint.target)
+compiled = qm.compile(program, to=endpoint.target)
 
 # 実行時のパラメータとして残るのは角度だけです。
-assert tuple(slot.name for slot in compiled.artifact.parameter_abi.slots) == (
+assert tuple(slot.name for slot in compiled.parameter_abi.slots) == (
     "gammas",
     "betas",
 )
 
-# コンパイル済み回路は、この実験とこの問題に対応します。
-assert compiled.identity == experiment.identity
-assert compiled.identity.problem_digest == problem.model.semantic_digest
-
 # QAOAは通常の演算の組み合わせで、専用の演算はありません。
-assert "quantum.qaoa" not in experiment.program.inspect()
+assert "quantum.qaoa" not in program.inspect()
 
 # %% [markdown]
 # ### 回路の確認
@@ -541,7 +538,7 @@ assert "quantum.qaoa" not in experiment.program.inspect()
 # Qamomileでは、どのエンジン向けにも変換せずに演算の数を数えられます。`qm.resources.logical`はプログラムを直接読み取ります。`LAYERS`層の場合、量子ビットごとに1つのアダマールゲート、コスト層ごとに1つのPauli時間発展（28項のコストユニタリ$U_C$全体）、量子ビットと層ごとに1つの$R_X$回転が報告されます。
 
 # %%
-study = qm.resources.logical(experiment.program)
+study = qm.resources.logical(program)
 
 # 量子ビットごとに1つのアダマールゲート。
 assert study.metric(
@@ -581,15 +578,19 @@ def cost_function(parameters) -> float:
     """Run the circuit at the given angles and return the mean sample energy."""
 
     # オプティマイザはすべての角度を1つの配列で渡します。gammas、betasの順です。
-    run = compiled.run(
+    record = qm.run(
+        compiled,
         on=endpoint,
-        gammas=tuple(float(value) for value in parameters[:LAYERS]),
-        betas=tuple(float(value) for value in parameters[LAYERS:]),
+        parameters={
+            "gammas": tuple(float(value) for value in parameters[:LAYERS]),
+            "betas": tuple(float(value) for value in parameters[LAYERS:]),
+        },
         shots=SAMPLE_SHOTS,
         seed=901 + len(cost_history),
     )
-    cost_history.append(run.samples.mean_energy)
-    return run.samples.mean_energy
+    energy = model.decode(record.result).mean_energy
+    cost_history.append(energy)
+    return energy
 
 
 # アルゴリズムの節の線形ランプから始めます。
@@ -639,37 +640,39 @@ plt.show()
 # %% [markdown]
 # ### サンプリングと評価
 #
-# これはサンプリングの第2段階です。返された角度で最後に実行し、分割の候補を得ます。この実行は独自のシードを使うので新しいバッチであり、そのエネルギーの平均は$F_p$の新しい推定値です。この推定値は、最適化での推定値の最小値を上回ることがあり、この実行では実際に上回ります。最小値は、ノイズのある多くの値の中で最も低いものだからです。セルは、この平均の標準誤差も表示します。これは、サンプルのエネルギーの標準偏差を$\sqrt{256}$で割ったもので、「角度を最適化する」で述べた、1つの推定値の不確かさです。続いて`problem.evaluate`が、各サンプルを元の問題で確認し、実行可能かどうかと、カットの大きさを報告します。セルは、実行可能なサンプルの割合を、一様ランダムなビット列での割合と比べます。一様ランダムなビット列は、すべての角度が0のときに回路が返すものなので、この比較から、層が加えた効果がわかります。
+# これはサンプリングの第2段階です。返された角度で最後に実行し、分割の候補を得ます。この実行は独自のシードを使うので新しいバッチであり、そのエネルギーの平均は$F_p$の新しい推定値です。この推定値は、最適化での推定値の最小値を上回ることがあり、この実行では実際に上回ります。最小値は、ノイズのある多くの値の中で最も低いものだからです。セルは、この平均の標準誤差も表示します。これは、サンプルのエネルギーの標準偏差を$\sqrt{256}$で割ったもので、「角度を最適化する」で述べた、1つの推定値の不確かさです。続いて、復号した各ショットの解を元のインスタンスで評価し、制約の充足とカットの大きさを求めます。セルは、実行可能なサンプルの割合を、一様ランダムなビット列での割合と比べます。一様ランダムなビット列は、すべての角度が0のときに回路が返すものなので、この比較から、層が加えた効果がわかります。
 
 # %%
-optimized_run = compiled.run(
+record = qm.run(
+    compiled,
     on=endpoint,
-    gammas=tuple(float(value) for value in optimization.x[:LAYERS]),
-    betas=tuple(float(value) for value in optimization.x[LAYERS:]),
+    parameters={
+        "gammas": tuple(float(value) for value in optimization.x[:LAYERS]),
+        "betas": tuple(float(value) for value in optimization.x[LAYERS:]),
+    },
     shots=FINAL_SHOTS,
     seed=1901,
 )
-evaluation = problem.evaluate(optimized_run.samples)
+penalized_samples = converter.decode(record)
+evaluation = instance.evaluate_samples(
+    {
+        sample_id: penalized_samples.get(sample_id).state
+        for sample_id in penalized_samples.sample_ids
+    }
+)
 
 # 制約を満たすサンプルのショット数を数えます。
-feasible_shots = sum(
-    evaluation.occurrences[sample_id]
-    for sample_id, feasible in evaluation.feasible.items()
-    if feasible
-)
+feasible_shots = sum(evaluation.feasible.values())
 
 # 厳密解の`cuts`には、すべての実行可能な割り当てが入っています。
 uniform_feasible = len(cuts) / 2**NUM_NODES
 
 # エネルギーの平均の標準誤差：サンプルのエネルギーの標準偏差を、
 # ショット数の平方根で割ったものです。
-sample_energies = np.repeat(
-    [sample.energy for sample in optimized_run.samples.samples],
-    [sample.occurrences for sample in optimized_run.samples.samples],
-)
+sample_energies = np.asarray(list(penalized_samples.objectives.values()))
 standard_error = sample_energies.std() / np.sqrt(FINAL_SHOTS)
 
-print(f"Mean energy of the final batch: {optimized_run.samples.mean_energy:.4f}")
+print(f"Mean energy of the final batch: {sample_energies.mean():.4f}")
 print(f"Standard error of this mean: {standard_error:.4f}")
 print(
     f"Feasible samples: {feasible_shots} / {FINAL_SHOTS} "
@@ -677,9 +680,10 @@ print(
 )
 print(f"Feasible share of uniformly random bitstrings: {100.0 * uniform_feasible:.1f}%")
 
-assert optimized_run.execution.artifact is compiled.artifact
-assert optimized_run.samples.total_occurrences == FINAL_SHOTS
-assert evaluation.total_occurrences == FINAL_SHOTS
+assert record.artifact is compiled
+assert len(penalized_samples.sample_ids) == FINAL_SHOTS
+assert len(evaluation.sample_ids) == FINAL_SHOTS
+assert evaluation.feasible == penalized_samples.feasible
 if not docs_test_mode:
     assert feasible_shots / FINAL_SHOTS > uniform_feasible
 
@@ -725,7 +729,7 @@ if not docs_test_mode:
 # %% [markdown]
 # ### カットの大きさの分布
 #
-# 評価結果は、異なるサンプルを1回ずつ、出現回数とともに保持しています。実行可能なサンプルについて、カットの大きさごとに出現回数を合計し、同じショット数で一様ランダムなビット列から得られる回数と比べます。
+# 評価結果では、測定1回につき1個のサンプルIDを保持します。実行可能なサンプルについて、カットの大きさごとに出現回数を合計し、同じショット数で一様ランダムなビット列から得られる回数と比べます。
 
 # %%
 # カットの大きさごとに実行可能なサンプルを数えます。
@@ -734,9 +738,7 @@ for sample_id in evaluation.sample_ids:
     if not evaluation.feasible[sample_id]:
         continue
     objective = int(round(evaluation.objectives[sample_id]))
-    objective_counts[objective] = (
-        objective_counts.get(objective, 0) + evaluation.occurrences[sample_id]
-    )
+    objective_counts[objective] = objective_counts.get(objective, 0) + 1
 
 assert sum(objective_counts.values()) == feasible_shots
 
@@ -810,11 +812,11 @@ plt.show()
 # %% [markdown]
 # ## まとめ
 #
-# このチュートリアルでは、次のことを行いました。
+# このノートブックでは、次のことを行いました。
 #
 # 1. JijModelingでグラフ分割問題を書き、すべての割り当てを試して、カットの大きさ6の厳密解を求めました。
-# 2. 同じ大きさという制約を`OMMXProblem`で2次のペナルティに変え、重み$\lambda = 4$が十分大きいことを全探索で確認しました。
-# 3. `QAOAExperiment`でQAOA回路を構築し、コンパイルしました。ペナルティが頂点のすべてのペアを結合するので、グラフの辺は16本だけですが、5つの層のそれぞれに28個の$R_{ZZ}$回転があります。
+# 2. 同じ大きさという制約をOMMXのペナルティ法で2次のペナルティに変え、重み$\lambda = 4$が十分大きいことを全探索で確認しました。
+# 3. `QAOAConverter`でQAOA回路を構築し、コンパイルしました。ペナルティが頂点のすべてのペアを結合するので、グラフの辺は16本だけですが、5つの層のそれぞれに28個の$R_{ZZ}$回転があります。
 # 4. 線形ランプから始めて、COBYLAで10個の角度を調整しました。評価のたびに、コンパイル済みの回路を新しい角度の組で実行し、そのサンプルのエネルギーの平均を返しました。
 # 5. 返された角度で回路をサンプリングし、すべてのサンプルを元の問題で評価しました。一様ランダムなビット列と比べて、実行可能な割合は27.3%から92.2%に上がり、最適なカットの大きさは2回ではなく256サンプル中24回現れました。
 #

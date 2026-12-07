@@ -326,12 +326,10 @@ def gf2_multiply_add(*, width: int, modulus: int) -> qm.QKernel:
 
     _validate_width(width)
     _validate_integer(modulus, name="modulus")
-    if 3 * width > 512:
-        raise ValueError("GF(2^m) arithmetic exceeds the 512-qubit budget")
-    if modulus >> width != 1 or modulus & 1 == 0:
-        raise ValueError(
-            "modulus must be monic of degree width with a nonzero constant"
-        )
+    try:
+        supports = native.gf2_monomial_supports(width, format(modulus, "x"))
+    except OverflowError as error:
+        raise ValueError("GF(2^m) arithmetic exceeds the 512-qubit budget") from error
     steps = tuple(
         _gf2_product_coefficient(
             width=width,
@@ -341,11 +339,7 @@ def gf2_multiply_add(*, width: int, modulus: int) -> qm.QKernel:
         )
         for left_index in range(width)
         for right_index in range(width)
-        for output_index in _gf2_monomial_support(
-            degree=left_index + right_index,
-            width=width,
-            modulus=modulus,
-        )
+        for output_index in supports[left_index + right_index]
     )
     return compose_unary(width=3 * width, steps=steps)
 
@@ -1162,21 +1156,6 @@ def _gf2_product_coefficient(
         )
 
     return toggle
-
-
-def _gf2_monomial_support(
-    *,
-    degree: int,
-    width: int,
-    modulus: int,
-) -> tuple[int, ...]:
-    """Return coefficient indices of one monomial reduced modulo ``modulus``."""
-
-    remainder = 1 << degree
-    while remainder.bit_length() - 1 >= width:
-        shift = remainder.bit_length() - width - 1
-        remainder ^= modulus << shift
-    return tuple(index for index in range(width) if remainder & (1 << index))
 
 
 def _controlled_suffix_addition(

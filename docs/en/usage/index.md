@@ -4,14 +4,20 @@ slug: usage
 
 # Usage
 
-How-to guides for Qamomile features and API patterns.
+Each page covers one Qamomile feature in more depth than the [Tutorials](../tutorial/index.md): its options, constraints, common patterns, and points to watch. The pages assume that you have read the Tutorials, and the code on each page runs on its own. For quantum algorithms, see [Algorithms](../algorithm/index.md). For an exhaustive list of classes and functions, see the [API Reference](../api/index.md).
 
 ::::{grid} 1 1 1 1
 
 :::{card}
-:header: **Immutable Binary and Spin Models**
+:header: **How to use `BinaryModel`**
 :link: binary_model
 Build a model from polynomial coefficients, evaluate assignments, and map measurement results back to the original variable IDs.
+:::
+
+:::{card}
+:header: **Writing Your Own Converter**
+:link: custom_converter
+Implement recursive QAOA as a `Converter` subclass, run it on an OMMX instance, and get an OMMX solution from the inherited `decode`.
 :::
 
 :::{card}

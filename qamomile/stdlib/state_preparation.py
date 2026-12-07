@@ -74,10 +74,25 @@ def amplitude_angles(amplitudes: Sequence[complex]) -> AmplitudeAngles:
 
     coordinates = _native_amplitude_coordinates(amplitudes)
     try:
-        width, ry, rz, phase = coordinates
-        return AmplitudeAngles(width, tuple(ry), tuple(rz), phase)
+        return _amplitude_angles_from_projection(coordinates)
     except (TypeError, ValueError) as error:
         raise TypeError("Q7506: malformed native amplitude coordinates") from error
+
+
+def _amplitude_angles_from_projection(
+    coordinates: tuple[int, Sequence[float], Sequence[float], float],
+) -> AmplitudeAngles:
+    """Freeze the native amplitude preparation coordinates.
+
+    Args:
+        coordinates (tuple[int, Sequence[float], Sequence[float], float]):
+            Width, Y angles, Z angles, and global phase.
+
+    Returns:
+        AmplitudeAngles: Validated immutable coordinates.
+    """
+    width, ry, rz, phase = coordinates
+    return AmplitudeAngles(width, tuple(ry), tuple(rz), phase)
 
 
 def amplitude_encoding(amplitudes: Sequence[complex]) -> qm.QKernel:
@@ -104,7 +119,18 @@ def amplitude_encoding(amplitudes: Sequence[complex]) -> qm.QKernel:
             vector is zero.
     """
 
-    angles = amplitude_angles(amplitudes)
+    return _amplitude_encoding_from_coordinates(amplitude_angles(amplitudes))
+
+
+def _amplitude_encoding_from_coordinates(angles: AmplitudeAngles) -> qm.QKernel:
+    """Close fixed Möttönen angles into ordinary rotation and CNOT operations.
+
+    Args:
+        angles (AmplitudeAngles): Validated rotation coordinates and global phase.
+
+    Returns:
+        qm.QKernel: Fixed unitary preparing the corresponding state from zero.
+    """
     width = angles.width
     ry_angles = angles.ry
     rz_angles = angles.rz

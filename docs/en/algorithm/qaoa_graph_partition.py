@@ -20,7 +20,7 @@
 #
 # # QAOA for Graph Partitioning
 #
-# In this tutorial, we solve a **graph partitioning** problem with the Quantum
+# In this notebook, we solve a **graph partitioning** problem with the Quantum
 # Approximate Optimization Algorithm (QAOA): split the vertices of a graph into
 # two groups of equal size so that as few edges as possible run between the two
 # groups. The equal-size requirement is a constraint, and the standard QAOA
@@ -32,14 +32,13 @@
 # number of edges between the two groups, where MaxCut maximizes it, and it
 # requires the groups to have equal size.
 #
-# The tutorial follows these steps:
+# The notebook follows these steps:
 #
 # 1. Write the problem with JijModeling, and fill in the graph data to get a
 #    concrete problem instance.
-# 2. Pass the instance to `OMMXProblem`, which turns the constraint into a
-#    penalty term.
+# 2. Apply the OMMX penalty method explicitly and set its weight.
 # 3. Build the QAOA circuit from the penalized problem with Qamomile's
-#    `QAOAExperiment`, and compile it.
+#    `QAOAConverter`, and compile it.
 # 4. Run the circuit repeatedly while a classical optimizer tunes its angles.
 # 5. Measure the circuit once more at the angles the optimizer returned, and
 #    evaluate every sample on the original problem.
@@ -71,7 +70,7 @@ import numpy as np
 from scipy.optimize import minimize
 
 import qamomile as qm
-from qamomile.optimization import BinaryModel, OMMXProblem, QAOAExperiment, VarType
+from qamomile.optimization import BinaryModel, QAOAConverter, VarType
 
 docs_test_mode = os.environ.get("QAMOMILE_DOCS_TEST") == "1"
 
@@ -184,7 +183,7 @@ plt.show()
 # %% [markdown]
 # To try another graph, change `NUM_NODES` and `EDGE_LIST`. Keep the number of
 # vertices even, and keep at least one edge. Counts in the assertions in this
-# tutorial, such as the 16 edges here and the 28 terms of the Hamiltonian
+# notebook, such as the 16 edges here and the 28 terms of the Hamiltonian
 # below, hold for this graph only, so update them too. Also check that the
 # penalty weight is still large enough, as explained in
 # [Penalty Formulation](#qaoa-graph-partition-penalty-formulation). If it is
@@ -291,7 +290,7 @@ assert all(
 # ## Algorithm
 #
 # The Quantum Approximate Optimization Algorithm was introduced by
-# [Farhi, Goldstone and Gutmann, arXiv:1411.4028](https://doi.org/10.48550/arXiv.1411.4028).
+# {cite:t}`10.48550/arXiv.1411.4028`.
 # Its input is a cost function: a rule that gives a number, the cost, to every
 # assignment of the binary variables. From this function QAOA builds a circuit
 # with $2p$ adjustable angles, where $p$ is a number of repeated layers that we
@@ -332,7 +331,7 @@ assert all(
 # at most $\min(\Delta, |V|/2)$, where $\Delta$ is the largest number of edges
 # at any vertex. So the move does not lower the energy if
 # $\lambda \ge \min(\Delta, |V|/2)$. This is the comparison made by
-# [Lucas, Frontiers in Physics 2, 5 (2014)](https://doi.org/10.3389/fphy.2014.00005) (Section
+# {cite:t}`10.3389/fphy.2014.00005` (Section
 # 2.2). This graph has $\Delta = 5$ and $|V| = 8$, so the estimate asks for
 # $\lambda \ge 4$. It considers a single move only, so it is an estimate and
 # not a proof. We use $\lambda = 4$, and
@@ -562,7 +561,7 @@ assert all(
 # algorithm for this reason: the quantum circuit evaluates the cost at given
 # angles, and a classical computer searches for the angles.
 #
-# This tutorial uses SciPy's Constrained Optimization BY Linear Approximation
+# This notebook uses SciPy's Constrained Optimization BY Linear Approximation
 # (COBYLA) method, which needs no gradients. It keeps the values at $2p + 1$
 # sets of angles, fits a linear function of the angles through them, and uses
 # that function to choose the next set. Each step costs a single evaluation.
@@ -577,14 +576,14 @@ assert all(
 # More layers can only help in principle. Let $M_p$ be the smallest value of
 # $F_p$ over all angles. Then $M_p \le M_{p-1}$, and $M_p$ approaches the
 # minimum of $E_\lambda$ as $p \to \infty$
-# ([Farhi, Goldstone and Gutmann, arXiv:1411.4028](https://doi.org/10.48550/arXiv.1411.4028),
+# ({cite:t}`10.48550/arXiv.1411.4028`,
 # Eqs. (9) and (10), written there for maximization). At a small, fixed $p$
 # there is no such guarantee, and the result also depends on the optimizer, the
 # starting angles, the number of shots and $\lambda$.
 #
 # **Starting angles.** Optimization from random starting angles tends to end in
 # poor local minima, as reported for MaxCut
-# ([Sack and Serbyn, Quantum 5, 491 (2021)](https://doi.org/10.22331/q-2021-07-01-491)).
+# {cite:p}`10.22331/q-2021-07-01-491`.
 # We therefore start from angles taken from quantum annealing.
 #
 # Quantum annealing prepares the lowest-energy state of one Hamiltonian and
@@ -600,14 +599,14 @@ assert all(
 # that starts in the lowest-energy state stays close to the lowest-energy state
 # while the Hamiltonian changes, if the change is slow enough and an energy gap
 # keeps that state apart from the others
-# ([Albash and Lidar, Reviews of Modern Physics 90, 015002 (2018)](https://doi.org/10.1103/RevModPhys.90.015002)).
+# {cite:p}`10.1103/RevModPhys.90.015002`.
 # The two assignments that share the lowest energy do not break this condition.
 # Swapping the two groups changes neither $H(s)$ nor the uniform state, so the
 # state keeps this symmetry along the way, and only the gap to other states
 # with the same symmetry matters. If that gap stays open, a slow enough change
 # ends in the equal superposition of the two assignments, and a measurement
 # then returns the optimal partition. The [QAOA for MaxCut](qaoa_maxcut)
-# tutorial uses the same idea to choose its starting angles. We do not check the
+# notebook uses the same idea to choose its starting angles. We do not check the
 # condition here, and use the idea only as a guide for choosing the angles.
 #
 # To turn this into layers, let the change take a total time $T$, so that
@@ -651,7 +650,7 @@ assert all(
 # others, with strength 1.5 or 2. With $\Delta t = 0.75$ the ramp alone gives
 # an expected energy of 19.4, above the 16 of uniformly random bitstrings, and
 # with $\Delta t = 0.4$ it gives 8.6. We use $\Delta t = 0.4$, chosen by trying
-# several values on this graph, so it is a setting of this tutorial and not a
+# several values on this graph, so it is a setting of this notebook and not a
 # general rule. With $p = 5$, the starting angles are
 # $\boldsymbol{\gamma} = (0.04, 0.12, 0.2, 0.28, 0.36)$ and
 # $\boldsymbol{\beta} = (-0.36, -0.28, -0.2, -0.12, -0.04)$.
@@ -680,14 +679,10 @@ assert all(
 # (qaoa-graph-partition-penalty-model)=
 # ### Create the Penalty Model
 #
-# The next step adds the penalty. `OMMXProblem.from_instance` takes the instance
-# and the weight $\lambda$, given as `uniform_penalty_weight`, and returns a
-# `problem` object that holds two things:
-#
-# - `problem.model`, the penalized cost $E_\lambda$, which QAOA will minimize.
-#   Its Hamiltonian $H_C$ is `problem.model.hamiltonian`.
-# - The original problem with its constraint, which `problem.evaluate` uses later
-#   to check the samples.
+# QAOA accepts an unconstrained objective. Apply the OMMX penalty method
+# with the chosen weight and pass that prepared instance to the converter.
+# `converter.model` contains the penalized cost and its Hamiltonian. Keep
+# `instance` so that the original cut and feasibility can be evaluated later.
 
 # %%
 PENALTY_WEIGHT = 4.0
@@ -695,16 +690,19 @@ PENALTY_WEIGHT = 4.0
 # Remember the instance, to check that the conversion does not change it.
 original_payload = instance.to_bytes()
 
-problem = OMMXProblem.from_instance(instance, uniform_penalty_weight=PENALTY_WEIGHT)
+parametric = instance.uniform_penalty_method()
+prepared = parametric.with_parameters({parametric.parameters[0].id: PENALTY_WEIGHT})
+converter = QAOAConverter(prepared)
+model = converter.model
 
 assert instance.to_bytes() == original_payload
-assert problem.model.vartype is VarType.BINARY
-assert problem.model.num_variables == NUM_NODES
-assert problem.model.order == 2
-assert BinaryModel.from_bytes(problem.model.to_bytes()) == problem.model
+assert model.vartype is VarType.BINARY
+assert model.num_variables == NUM_NODES
+assert model.order == 2
+assert BinaryModel.from_bytes(model.to_bytes()) == model
 
 # Compare the Hamiltonian with the expanded form in the Ising Form section.
-hamiltonian = problem.model.hamiltonian
+hamiltonian = model.hamiltonian
 couplings = [coefficient.real for _, coefficient in hamiltonian.terms]
 
 print(f"Constant c_0: {hamiltonian.constant.real}")
@@ -728,7 +726,7 @@ assert len(hamiltonian.terms) == 28
 # Compute the energy of every assignment, including the infeasible ones.
 penalty_energies = {}
 for bits in itertools.product((0, 1), repeat=NUM_NODES):
-    penalty_energies[bits] = problem.model.energy(bits)
+    penalty_energies[bits] = model.energy(bits)
 
 # Find the smallest energy and every assignment that reaches it.
 min_penalty_energy = min(penalty_energies.values())
@@ -744,11 +742,11 @@ assert min_penalty_energy == best_feasible_cut
 assert all(sum(bits) == NUM_NODES // 2 for bits in minimizers)
 
 # %% [markdown]
-# ### Build and Compile the Experiment
+# ### Build and Compile the Circuit
 #
-# `QAOAExperiment` builds the QAOA circuit of the
-# [Algorithm](#qaoa-graph-partition-algorithm) section from `problem.model`,
-# here with $p = 5$ layers. In this tutorial, `qm.Reference()`, Qamomile's
+# `QAOAConverter` builds the QAOA circuit of the
+# [Algorithm](#qaoa-graph-partition-algorithm) section from `model`,
+# here with $p = 5$ layers. In this notebook, `qm.Reference()`, Qamomile's
 # built-in simulator, takes the place of a quantum computer. We compile the
 # circuit once. The angles `gammas` and `betas` stay open as parameters and get
 # their values at run time, so every evaluation can reuse the same compiled
@@ -757,24 +755,20 @@ assert all(sum(bits) == NUM_NODES // 2 for bits in minimizers)
 # %%
 LAYERS = 1 if docs_test_mode else 5
 
-experiment = QAOAExperiment(problem.model, layers=LAYERS)
+program = converter.program(layers=LAYERS)
 
 # Compile once for the simulator.
 endpoint = qm.Reference()
-compiled = experiment.compile(to=endpoint.target)
+compiled = qm.compile(program, to=endpoint.target)
 
 # Only the angles remain as runtime parameters.
-assert tuple(slot.name for slot in compiled.artifact.parameter_abi.slots) == (
+assert tuple(slot.name for slot in compiled.parameter_abi.slots) == (
     "gammas",
     "betas",
 )
 
-# The compiled circuit belongs to this experiment and this problem.
-assert compiled.identity == experiment.identity
-assert compiled.identity.problem_digest == problem.model.semantic_digest
-
 # QAOA is composed of ordinary operations, not one special operation.
-assert "quantum.qaoa" not in experiment.program.inspect()
+assert "quantum.qaoa" not in program.inspect()
 
 # %% [markdown]
 # ### Inspect the Circuit
@@ -785,7 +779,7 @@ assert "quantum.qaoa" not in experiment.program.inspect()
 # 28-term cost unitary $U_C$), and one $R_X$ rotation per qubit and layer.
 
 # %%
-study = qm.resources.logical(experiment.program)
+study = qm.resources.logical(program)
 
 # One Hadamard per qubit.
 assert study.metric(
@@ -842,15 +836,19 @@ def cost_function(parameters) -> float:
     """Run the circuit at the given angles and return the mean sample energy."""
 
     # The optimizer passes all angles in one array: gammas, then betas.
-    run = compiled.run(
+    record = qm.run(
+        compiled,
         on=endpoint,
-        gammas=tuple(float(value) for value in parameters[:LAYERS]),
-        betas=tuple(float(value) for value in parameters[LAYERS:]),
+        parameters={
+            "gammas": tuple(float(value) for value in parameters[:LAYERS]),
+            "betas": tuple(float(value) for value in parameters[LAYERS:]),
+        },
         shots=SAMPLE_SHOTS,
         seed=901 + len(cost_history),
     )
-    cost_history.append(run.samples.mean_energy)
-    return run.samples.mean_energy
+    energy = model.decode(record.result).mean_energy
+    cost_history.append(energy)
+    return energy
 
 
 # Start from the linear ramp of the Algorithm section.
@@ -924,41 +922,43 @@ plt.show()
 # values, and it does in this run. The cell also prints the standard error of
 # this mean, the standard deviation of the sample energies divided by
 # $\sqrt{256}$. This is the uncertainty of one estimate mentioned under
-# Optimize the Angles. `problem.evaluate` then checks each sample against the
-# original problem and reports whether it is feasible and what its cut size is.
+# Optimize the Angles. We decode the record and evaluate its states on the
+# original instance to obtain feasibility and cut size for every shot.
 # The cell compares the share of feasible samples with the share among
 # uniformly random bitstrings. These are what the circuit returns when every
 # angle is zero, so the comparison shows what the layers add.
 
 # %%
-optimized_run = compiled.run(
+record = qm.run(
+    compiled,
     on=endpoint,
-    gammas=tuple(float(value) for value in optimization.x[:LAYERS]),
-    betas=tuple(float(value) for value in optimization.x[LAYERS:]),
+    parameters={
+        "gammas": tuple(float(value) for value in optimization.x[:LAYERS]),
+        "betas": tuple(float(value) for value in optimization.x[LAYERS:]),
+    },
     shots=FINAL_SHOTS,
     seed=1901,
 )
-evaluation = problem.evaluate(optimized_run.samples)
+penalized_samples = converter.decode(record)
+evaluation = instance.evaluate_samples(
+    {
+        sample_id: penalized_samples.get(sample_id).state
+        for sample_id in penalized_samples.sample_ids
+    }
+)
 
 # Count the shots whose sample satisfies the constraint.
-feasible_shots = sum(
-    evaluation.occurrences[sample_id]
-    for sample_id, feasible in evaluation.feasible.items()
-    if feasible
-)
+feasible_shots = sum(evaluation.feasible.values())
 
 # `cuts` from the exact solution holds every feasible assignment.
 uniform_feasible = len(cuts) / 2**NUM_NODES
 
 # Standard error of the mean energy: the standard deviation of the sample
 # energies divided by the square root of the number of shots.
-sample_energies = np.repeat(
-    [sample.energy for sample in optimized_run.samples.samples],
-    [sample.occurrences for sample in optimized_run.samples.samples],
-)
+sample_energies = np.asarray(list(penalized_samples.objectives.values()))
 standard_error = sample_energies.std() / np.sqrt(FINAL_SHOTS)
 
-print(f"Mean energy of the final batch: {optimized_run.samples.mean_energy:.4f}")
+print(f"Mean energy of the final batch: {sample_energies.mean():.4f}")
 print(f"Standard error of this mean: {standard_error:.4f}")
 print(
     f"Feasible samples: {feasible_shots} / {FINAL_SHOTS} "
@@ -966,9 +966,10 @@ print(
 )
 print(f"Feasible share of uniformly random bitstrings: {100.0 * uniform_feasible:.1f}%")
 
-assert optimized_run.execution.artifact is compiled.artifact
-assert optimized_run.samples.total_occurrences == FINAL_SHOTS
-assert evaluation.total_occurrences == FINAL_SHOTS
+assert record.artifact is compiled
+assert len(penalized_samples.sample_ids) == FINAL_SHOTS
+assert len(evaluation.sample_ids) == FINAL_SHOTS
+assert evaluation.feasible == penalized_samples.feasible
 if not docs_test_mode:
     assert feasible_shots / FINAL_SHOTS > uniform_feasible
 
@@ -1023,8 +1024,7 @@ if not docs_test_mode:
 # %% [markdown]
 # ### Distribution of Cut Sizes
 #
-# The evaluation stores each distinct sample once, together with how often it
-# occurred. We add up those counts for each cut size among the feasible
+# The sample set contains one sample ID per shot. We count the IDs for each cut size among the feasible
 # samples, and compare them with what uniformly random bitstrings would give in
 # the same number of shots.
 
@@ -1035,9 +1035,7 @@ for sample_id in evaluation.sample_ids:
     if not evaluation.feasible[sample_id]:
         continue
     objective = int(round(evaluation.objectives[sample_id]))
-    objective_counts[objective] = (
-        objective_counts.get(objective, 0) + evaluation.occurrences[sample_id]
-    )
+    objective_counts[objective] = objective_counts.get(objective, 0) + 1
 
 assert sum(objective_counts.values()) == feasible_shots
 
@@ -1119,14 +1117,14 @@ plt.show()
 # %% [markdown]
 # ## Summary
 #
-# In this tutorial we:
+# In this notebook we:
 #
 # 1. Wrote a graph partitioning problem with JijModeling, and found its exact
 #    solution, with cut size 6, by trying every assignment.
 # 2. Turned the equal-size constraint into a quadratic penalty with
-#    `OMMXProblem`, and checked by brute force that the weight $\lambda = 4$ is
+#    the OMMX penalty method, and checked by brute force that the weight $\lambda = 4$ is
 #    large enough.
-# 3. Built and compiled the QAOA circuit with `QAOAExperiment`. The penalty
+# 3. Built and compiled the QAOA circuit with `QAOAConverter`. The penalty
 #    couples every pair of vertices, so each of the 5 layers has 28 $R_{ZZ}$
 #    rotations, although the graph has only 16 edges.
 # 4. Tuned the 10 angles with COBYLA, starting from a linear ramp. Every

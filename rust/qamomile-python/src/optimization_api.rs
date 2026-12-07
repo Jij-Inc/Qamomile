@@ -10,11 +10,11 @@ use pyo3::types::PyBytes;
 use qamomile_compiler::{
     CanonicalPolynomial, CorrelationPauli,
     DecodedPolynomialSample as NativeDecodedPolynomialSample,
-    DecodedPolynomialSamples as NativeDecodedPolynomialSamples, ExactBinaryEncoding, FermionicMode,
-    FqaoaDecodedSample, FqaoaPlan as NativeFqaoaPlan, ImprovementMethod, LocalSearchResult,
-    MAX_FQAOA_DECODE_CELLS, MAX_FQAOA_DECODE_ROWS, MAX_QRAC_DECODE_CELLS, MAX_QRAC_DECODE_ROWS,
-    PauliCorrelationPlan as NativePauliCorrelationPlan, PolynomialDomain, QracDecodedSample,
-    QracPlan as NativeQracPlan, QracVariant as NativeQracVariant,
+    DecodedPolynomialSamples as NativeDecodedPolynomialSamples, FermionicMode, FqaoaDecodedSample,
+    FqaoaPlan as NativeFqaoaPlan, GasIntegerEncoding, GasQuantization, ImprovementMethod,
+    LocalSearchResult, MAX_FQAOA_DECODE_CELLS, MAX_FQAOA_DECODE_ROWS, MAX_QRAC_DECODE_CELLS,
+    MAX_QRAC_DECODE_ROWS, PauliCorrelationPlan as NativePauliCorrelationPlan, PolynomialDomain,
+    QracDecodedSample, QracPlan as NativeQracPlan, QracVariant as NativeQracVariant,
     convert_polynomial as convert_native_polynomial,
     decode_optimization_problem as decode_native_optimization_problem,
     encode_optimization_problem as encode_native_optimization_problem,
@@ -24,6 +24,8 @@ use qamomile_compiler::{
     optimization_problem_digest as native_optimization_problem_digest,
     validate_decoded_polynomial_samples as validate_native_decoded_polynomial_samples,
 };
+
+type GasEncodingProjection = (SparsePolynomial, f64, String, usize, bool, bool);
 
 type DecodedPolynomialInputRow = (Vec<String>, Vec<String>, f64, String);
 type DecodedPolynomialOutputRow = (Vec<String>, Vec<String>, f64, String);
@@ -160,22 +162,32 @@ impl SparsePolynomial {
         Ok(Self { polynomial })
     }
 
-    /// Return an exact integer model, scale, strict threshold, and safe width.
-    fn exact_integer_encoding(
+    /// Return the integer GAS objective, exact offset, width, and quantization flags.
+    fn gas_integer_encoding(
         &self,
         py: Python<'_>,
         threshold: f64,
-    ) -> PyResult<(SparsePolynomial, f64, String, usize)> {
+        approximate: bool,
+        precision: Option<usize>,
+    ) -> PyResult<GasEncodingProjection> {
         let encoding = py
-            .detach(|| ExactBinaryEncoding::new(&self.polynomial, threshold))
+            .detach(|| {
+                if approximate {
+                    GasIntegerEncoding::approximate(&self.polynomial, threshold, precision)
+                } else {
+                    GasIntegerEncoding::exact(&self.polynomial, threshold)
+                }
+            })
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         Ok((
             Self {
                 polynomial: encoding.polynomial().clone(),
             },
             encoding.scale(),
-            encoding.threshold().to_string(),
+            encoding.offset().to_string(),
             encoding.output_bits(),
+            encoding.quantization() != GasQuantization::Unscaled,
+            encoding.quantization() == GasQuantization::Clamped,
         ))
     }
 

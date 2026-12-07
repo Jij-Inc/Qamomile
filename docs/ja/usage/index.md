@@ -4,14 +4,20 @@ slug: usage
 
 # 使い方
 
-Qamomileの機能やAPIの使い方を目的別に紹介します。
+各ページでは、Qamomileの機能を1つ取り上げ、オプション、制約、よくある使い方、注意点を[チュートリアル](../tutorial/index.md)より詳しく説明します。チュートリアルを読み終えていることを前提とし、各ページのコードは単独で実行できます。量子アルゴリズムについては[アルゴリズム](../algorithm/index.md)を参照してください。クラスや関数の網羅的な一覧は[APIリファレンス](../api/index.md)を参照してください。
 
 ::::{grid} 1 1 1 1
 
 :::{card}
-:header: **不変なBinary・Spinモデル**
+:header: **`BinaryModel`の使い方**
 :link: binary_model
 多項式の係数からモデルを作り、変数に値を代入して目的関数を評価し、測定結果を元の変数IDに対応づけます。
+:::
+
+:::{card}
+:header: **独自のConverterの書き方**
+:link: custom_converter
+再帰的QAOAを`Converter`のサブクラスとして実装し、OMMXのインスタンスに対して実行して、継承した`decode`からOMMXの解を得ます。
 :::
 
 :::{card}

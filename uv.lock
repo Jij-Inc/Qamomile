@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11, <4"
 resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'linux'",
@@ -1208,11 +1208,11 @@ wheels = [
 
 [[package]]
 name = "filelock"
-version = "4.2.1"
+version = "4.3.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/d5/98/771d8ca889f220d7d7e352addf500666368f0fd081c6080a83767580c6e4/filelock-4.2.1.tar.gz", hash = "sha256:c4c937ccac2a813cee448e662a56366cfb374c0f8702e75f295c412cc1c5d5a3", size = 650997, upload-time = "2026-10-17T16:48:14.435Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/6c/bf/a895b0b8e83d0a64d134f658e393e83998abfc22bbb8b58181ce55268706/filelock-4.3.0.tar.gz", hash = "sha256:143407310acf479e82d88068e3b9a6486f45fb410c0ed8729fe7359eaabeb6f1", size = 742199, upload-time = "2026-11-22T02:15:03.187Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/28/00/db89d339bc4ecdc8087fa7b8607ba22ffc27bf96286f340c9620bea428b3/filelock-4.2.1-py3-none-any.whl", hash = "sha256:7be2662e9e826b9bba28afc0f843a123280d799a2ea44bb5d35ccec67905ae44", size = 162455, upload-time = "2026-10-17T16:48:12.937Z" },
+    { url = "https://files.pythonhosted.org/packages/68/66/870b527908a06c7ec0e91239bd2c4d0bb22921efd4f915428b4e47d461a6/filelock-4.3.0-py3-none-any.whl", hash = "sha256:f933f39f7e01249a4a49b9abab30edc6d4b874624c3de5dd0b0d137aa8adb979", size = 244553, upload-time = "2026-11-22T02:15:01.667Z" },
 ]
 
 [[package]]
@@ -4313,30 +4313,30 @@ wheels = [
 
 [[package]]
 name = "pyqasm"
-version = "1.0.4"
+version = "1.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
     { name = "openqasm3", extra = ["parser"] },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/bd/84/763307de6fc221864019622b639c6433fe3e757cc9ad28e86563836f1725/pyqasm-1.0.4.tar.gz", hash = "sha256:2a7a4505cc1e5e15e7c3a97149d1dfeedc8165ce937c136c700f5bbf5067828c", size = 110621, upload-time = "2026-07-15T14:38:40.281Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/23/8d/69f1530021875438aca81647d41808977654f4a44edf0f7255838d3f16b4/pyqasm-1.4.0.tar.gz", hash = "sha256:825bfc8cf99e1f280bb8cad73fc0b8c4bae74d5f54cd36158fb2a72bd8ebce09", size = 135834, upload-time = "2026-11-19T06:46:52.073Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b2/cc/c861db292d6c9e1e9abe415e6b44ae329e032426b8e924623378f67f3d34/pyqasm-1.0.4-cp311-cp311-macosx_10_9_x86_64.whl", hash = "sha256:18e811b37b5fcd9f84f94a665af8b6ae290b63a3e939bdbe5b4b934c19349dad", size = 223604, upload-time = "2026-07-15T14:38:22.878Z" },
-    { url = "https://files.pythonhosted.org/packages/a3/67/e1b53f3834bddbe44beeaffa246ee2477a34bdf77217794002734b88aa11/pyqasm-1.0.4-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:e8cb89c6c2742a8c003d5fd8f1d9615a8f75aad3aa1adfbb1a6421622d1a6290", size = 213521, upload-time = "2026-07-15T14:38:23.904Z" },
-    { url = "https://files.pythonhosted.org/packages/13/b0/ad36796290353b0bff3a512fc4234733dfc2fb44df11365f47d865f6d24f/pyqasm-1.0.4-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:891d074a481ba5d5311b85664d6a53bc5eb37f9bd2e398f0e14497cc6b6aa1cf", size = 753183, upload-time = "2026-07-15T14:38:25.279Z" },
-    { url = "https://files.pythonhosted.org/packages/a5/95/afeea4857e43f6d7276151e9c49cd0ffd2ee78765d1994d689e5a988d998/pyqasm-1.0.4-cp311-cp311-win_amd64.whl", hash = "sha256:52bfa135962f6a6f58607012a14975621bfac0c64b2bec13a8b21b20852037e7", size = 209040, upload-time = "2026-07-15T14:38:26.669Z" },
-    { url = "https://files.pythonhosted.org/packages/16/4c/0dd38e660feb46297047f3aa0dbbdcbd1555e5206a7252db135e2aadd9b1/pyqasm-1.0.4-cp312-cp312-macosx_10_13_x86_64.whl", hash = "sha256:6b4a1ffb74719768bd42adfa2348d6a26da6b446b9c5afdcbfeef65f4da4f7aa", size = 224259, upload-time = "2026-07-15T14:38:27.846Z" },
-    { url = "https://files.pythonhosted.org/packages/79/41/3ea7d3fc7e7dd9d2f6fe2be30430b95fda85ac30e624f3b653f7101b6bb9/pyqasm-1.0.4-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:101efb86d1263eef7d625c01ef4a89de5922529af5214e1f7edc71394ede7781", size = 213626, upload-time = "2026-07-15T14:38:28.786Z" },
-    { url = "https://files.pythonhosted.org/packages/b4/78/4c70152f8d8a15aab6eca26b45008353c8311f51a386e39b962e4f10fb5b/pyqasm-1.0.4-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:19b5155079af70cdf8adc41e5308c5d5353fe2441ebf55e14fc1c887a7326bc0", size = 752079, upload-time = "2026-07-15T14:38:29.983Z" },
-    { url = "https://files.pythonhosted.org/packages/26/f1/da4f3f21918b74102c8ac03d293b3b74afd426c8d954d92fbdeee96655fa/pyqasm-1.0.4-cp312-cp312-win_amd64.whl", hash = "sha256:1a28e7b57a1d7715dd9f3ecb698651d249cf3d14049fff561e73ed79876d3fe2", size = 209312, upload-time = "2026-07-15T14:38:30.934Z" },
-    { url = "https://files.pythonhosted.org/packages/1b/7e/d9111ed47dc9828278e2110de3f5dc10ba92b055c00004ab757985bd457f/pyqasm-1.0.4-cp313-cp313-macosx_10_13_x86_64.whl", hash = "sha256:73fa02346daebc2682673e98f2008b0bcb2b53ab55185f9344bcab5b99036ab7", size = 223619, upload-time = "2026-07-15T14:38:31.91Z" },
-    { url = "https://files.pythonhosted.org/packages/a4/fa/6ea1223980493e06e81dcdcfa781e5386d43231df6ef9e2a79bbf2c9401a/pyqasm-1.0.4-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:5cc3b044df8d4c9c1c9bee1e43e9de4fc19afd7b749d75d89da8b9c4eb588493", size = 213051, upload-time = "2026-07-15T14:38:33.031Z" },
-    { url = "https://files.pythonhosted.org/packages/d1/0d/9a1ebef8198f21978673f086cae80f794501f53e6d35756367cfbc990480/pyqasm-1.0.4-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:2f21969aefefdf18858508476a694df5de927f4512199c590b0031c3ec688bf5", size = 740463, upload-time = "2026-07-15T14:38:34.034Z" },
-    { url = "https://files.pythonhosted.org/packages/5a/35/52e511328a7eea251b9f0294646987757ca6612119e6bd1d2374aa6c72eb/pyqasm-1.0.4-cp313-cp313-win_amd64.whl", hash = "sha256:aa2cf3c25392f9b83c98fae73e3dc020e96ffaefbaa7952ed7027bfec97f2627", size = 209097, upload-time = "2026-07-15T14:38:35.198Z" },
-    { url = "https://files.pythonhosted.org/packages/c8/b0/86d5660fe278048eb2718aa080aa51273361599e7d874f3bff66515840b4/pyqasm-1.0.4-cp314-cp314-macosx_10_15_x86_64.whl", hash = "sha256:16e2df3efa00acea02405f4ff763013de21dfba5517911bfa19c4088c590b7a3", size = 223903, upload-time = "2026-07-15T14:38:36.125Z" },
-    { url = "https://files.pythonhosted.org/packages/92/0f/aeaa2161ca91b6d63020d8fa900820ac39c2804b76ba9a453aeab92c6d3f/pyqasm-1.0.4-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:3da719066bbb2f066b3ea7c1d23ad27db7bd5934f1c61828f320e91528c40ea0", size = 213307, upload-time = "2026-07-15T14:38:37.066Z" },
-    { url = "https://files.pythonhosted.org/packages/fb/ba/5b75940ab8bc08f19cb7701e844aee27d9a6cb82c6c1150bace06fe4d649/pyqasm-1.0.4-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:e58bc3afb64214b6fb142573ae07b11be1e2bec07b57905e6d5cafe2fe6ba1b2", size = 734659, upload-time = "2026-07-15T14:38:38.222Z" },
-    { url = "https://files.pythonhosted.org/packages/26/ac/77b905215b336b533ae01ac4870c5bb5512b9df22454b86265c34732bf64/pyqasm-1.0.4-cp314-cp314-win_amd64.whl", hash = "sha256:075299a575111d597754c5592b3e4fa5e7d24d53f9bbd73a748f2beb41dc62ef", size = 210817, upload-time = "2026-07-15T14:38:39.383Z" },
+    { url = "https://files.pythonhosted.org/packages/c6/59/ffc1e800ced387b4d36e98585c78f3ea04aa16440b6262718e845e1f634e/pyqasm-1.4.0-cp311-cp311-macosx_10_9_x86_64.whl", hash = "sha256:c3dde19629c5952ef87ac865e57c0ca11a7dde0bf89c2730ad820ef37714e03b", size = 253452, upload-time = "2026-11-19T06:46:31.469Z" },
+    { url = "https://files.pythonhosted.org/packages/01/fd/b951a7e200b68db81f149ab0b65c175c6439e94c2bc9e6a8003fc80283a3/pyqasm-1.4.0-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:77ff7975d7c84517996aa87b79cc8a334b61190da96db1282058c6e9f9be5437", size = 252671, upload-time = "2026-11-19T06:46:32.692Z" },
+    { url = "https://files.pythonhosted.org/packages/e3/e9/eb15b941d73448af03efb60e41af463224b4bf1f56f4830c99f10d6314d4/pyqasm-1.4.0-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:0f2de4215fa985bdd6aa8a99079f5e17a5f0e31f23259e1300894ce3decb9fa7", size = 816347, upload-time = "2026-11-19T06:46:33.901Z" },
+    { url = "https://files.pythonhosted.org/packages/28/39/4656cdeb91cc0f227f87c5f81ca1c7859c194e94f744bf73ae0b515d02b3/pyqasm-1.4.0-cp311-cp311-win_amd64.whl", hash = "sha256:49d524d56d7c071f26f460d0e1c2db88db832db35010a4f0149f824968d43d66", size = 238821, upload-time = "2026-11-19T06:46:35.198Z" },
+    { url = "https://files.pythonhosted.org/packages/4c/9b/982189f9a7f87f16f978b5a8dea87ee0026d74eb71a9f7de362894947d2d/pyqasm-1.4.0-cp312-cp312-macosx_10_13_x86_64.whl", hash = "sha256:11561ee520be16190f0f09ad6f1652ecd70c759c2137ae550467220176471318", size = 254612, upload-time = "2026-11-19T06:46:36.657Z" },
+    { url = "https://files.pythonhosted.org/packages/8e/d6/d62172cd86f0fd0164f0056b653a78e23426701897e75805720fe4825d08/pyqasm-1.4.0-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:f4fa8c96495b34ea55e217997cfff947f299b1992b4e654b6c391d3e8fef0884", size = 253587, upload-time = "2026-11-19T06:46:37.851Z" },
+    { url = "https://files.pythonhosted.org/packages/ca/1c/8ce16e562bf33c979cd8332b3d832e40d97e79a8609f4c9e7f43ffbbe9ee/pyqasm-1.4.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:412fccecec33ee756802f7819b1818a6bc3b563134fc62d719583273cad3f1a2", size = 806216, upload-time = "2026-11-19T06:46:39.017Z" },
+    { url = "https://files.pythonhosted.org/packages/27/43/8e0dc6b5c6e07f3182a1dc14fb3c7521b570a19b303aa9832258419d4f69/pyqasm-1.4.0-cp312-cp312-win_amd64.whl", hash = "sha256:b356e88200607664e8a8fdb3c929841d700df116323b860ed3804c6d0d7651e2", size = 238499, upload-time = "2026-11-19T06:46:40.217Z" },
+    { url = "https://files.pythonhosted.org/packages/b3/43/bd7a4849fbb4cbf401662d754372c6849d2dc9a4812a1795b84badf3802e/pyqasm-1.4.0-cp313-cp313-macosx_10_13_x86_64.whl", hash = "sha256:9426991fa0c782a9da88c8fcab446cf7ca063bee293f13350febaaf4919dde8f", size = 254378, upload-time = "2026-11-19T06:46:41.646Z" },
+    { url = "https://files.pythonhosted.org/packages/34/7a/ba1f1c6272285e39bd27ce8aad8dc87f7fe0e03d04df746b878868a1a29b/pyqasm-1.4.0-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:49ef0080e34f25a998c1e79a8904f7aca7ac38aae8e43350c92e742b64694768", size = 253397, upload-time = "2026-11-19T06:46:42.848Z" },
+    { url = "https://files.pythonhosted.org/packages/03/2a/49d001940ab7eb141c9654ab0842a4a26eb94401ffd623e4288fc42b47b7/pyqasm-1.4.0-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:53e39219b6ba5903ce4e327914e0ee84e77c7057dce365a548337f1e9c83de52", size = 795248, upload-time = "2026-11-19T06:46:44.103Z" },
+    { url = "https://files.pythonhosted.org/packages/0c/e8/aeabb288386ed64af4fccc2dabcc805a0bb101b26d62bba3a63152170c8d/pyqasm-1.4.0-cp313-cp313-win_amd64.whl", hash = "sha256:5626172c8cef316b6995da4b2af861ad4d3d2a7e2dfeb62a6d9197a0ac7f2a40", size = 238602, upload-time = "2026-11-19T06:46:45.625Z" },
+    { url = "https://files.pythonhosted.org/packages/62/8c/727ff1486082a275ba40b12ae8e0311819ddb54c210cdee797eb5e0c2996/pyqasm-1.4.0-cp314-cp314-macosx_10_15_x86_64.whl", hash = "sha256:c3e43b03b8f65638e42a85798e8d52fc3568e98bd7a3928bd433e6129b506420", size = 254262, upload-time = "2026-11-19T06:46:46.777Z" },
+    { url = "https://files.pythonhosted.org/packages/e8/63/c61a9e23d6308dac9ce3e98557104ed87bc8a12e4e7fb6531f09a98d6e50/pyqasm-1.4.0-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:bcdc7d87c51dfc4449712546528b2a8fef13ad1212883a2aadce353eceb0ee61", size = 253795, upload-time = "2026-11-19T06:46:48.18Z" },
+    { url = "https://files.pythonhosted.org/packages/be/fc/5fa8838030f3f1afd94dae345b9cb2aeee99550843d8bf9647bf0ed5cd44/pyqasm-1.4.0-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:d9c66d719b7a2afd62e15e3f57b5a3c14774b519cac1b5271a2cc92db8db741d", size = 787975, upload-time = "2026-11-19T06:46:49.446Z" },
+    { url = "https://files.pythonhosted.org/packages/ff/57/2026c12296b279fe36bc8b43f3dc5a2675804677fcb587a26bdd30844115/pyqasm-1.4.0-cp314-cp314-win_amd64.whl", hash = "sha256:47aa079c2188b6ea1819d936d8c145c825d1d689f937d4d8e96d5b0a743616c8", size = 240146, upload-time = "2026-11-19T06:46:50.863Z" },
 ]
 
 [[package]]
@@ -4704,6 +4704,7 @@ dependencies = [
     { name = "ommx", version = "2.9.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "protobuf" },
     { name = "pyqsp" },
+    { name = "typing-extensions" },
 ]
 
 [package.optional-dependencies]
@@ -4807,7 +4808,9 @@ docs = [
     { name = "jupyter-book" },
     { name = "jupytext" },
     { name = "kagglehub" },
+    { name = "markdown-it-py" },
     { name = "matplotlib" },
+    { name = "mdit-py-plugins" },
     { name = "networkx" },
     { name = "ommx-openjij-adapter", version = "2.9.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "ommx-openjij-adapter", version = "2.9.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
@@ -4865,14 +4868,14 @@ requires-dist = [
     { name = "cuda-quantum-cu13", marker = "sys_platform == 'linux' and extra == 'cudaq-cu13'", specifier = ">=0.14,<0.15" },
     { name = "guppylang", marker = "extra == 'guppy'", specifier = ">=0.21.16,<0.22" },
     { name = "hugr", marker = "extra == 'hugr'", specifier = ">=0.16,<0.17" },
-    { name = "ommx", specifier = ">=2.3.3" },
+    { name = "ommx", specifier = ">=2.3.3,<3" },
     { name = "packaging", marker = "extra == 'qbraid'", specifier = ">=20.0" },
     { name = "protobuf", specifier = ">=5.29,<6" },
     { name = "pyqir", marker = "extra == 'qir'", specifier = ">=0.12.8,<0.13" },
     { name = "pyqret", marker = "extra == 'quration'", specifier = ">=1.1,<1.2" },
     { name = "pyqsp", specifier = ">=0.2.0" },
     { name = "pytket", marker = "extra == 'hugr'", specifier = ">=2.18.5,<3" },
-    { name = "qbraid", marker = "extra == 'qbraid'", specifier = ">=0.12,<0.13" },
+    { name = "qbraid", marker = "extra == 'qbraid'", specifier = ">=0.13,<0.14" },
     { name = "qiskit", marker = "extra == 'qbraid'", specifier = ">=2.3.0,<3" },
     { name = "qiskit", marker = "extra == 'qiskit'", specifier = ">=2.3.0,<3" },
     { name = "qiskit-aer", marker = "extra == 'qiskit'", specifier = ">=0.17.2" },
@@ -4886,6 +4889,7 @@ requires-dist = [
     { name = "selene-hugr-qis-compiler", marker = "extra == 'hugr'", specifier = "==0.2.11" },
     { name = "selene-sim", marker = "extra == 'hugr'", specifier = "==0.2.17" },
     { name = "tket-exts", marker = "extra == 'hugr'", specifier = ">=0.12,<0.13" },
+    { name = "typing-extensions", specifier = ">=4.12" },
 ]
 provides-extras = ["qir", "visualization", "quration", "sparse", "qiskit", "cudaq-cu12", "cudaq-cu13", "quri-parts", "hugr", "guppy", "braket", "qbraid", "cirq"]
 
@@ -4935,7 +4939,9 @@ docs = [
     { name = "jupyter-book", specifier = ">=2.1.0" },
     { name = "jupytext", specifier = ">=1.18.1" },
     { name = "kagglehub", specifier = ">=1.0.2" },
+    { name = "markdown-it-py", specifier = ">=4" },
     { name = "matplotlib", specifier = ">=3.10.8" },
+    { name = "mdit-py-plugins", specifier = ">=0.5" },
     { name = "networkx", specifier = ">=3.0" },
     { name = "ommx-openjij-adapter", specifier = ">=2.3.0" },
     { name = "ommx-pyscipopt-adapter", specifier = ">=2.3.0" },
@@ -4977,7 +4983,7 @@ typecheck = [{ name = "zuban", specifier = ">=0.4.1" }]
 
 [[package]]
 name = "qbraid"
-version = "0.12.2"
+version = "0.13.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
@@ -4989,24 +4995,26 @@ dependencies = [
     { name = "rustworkx" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c1/75/67a70b5a4873d135ff4d9e458fa1e3492d041bf392d2931a601297b72026/qbraid-0.12.2.tar.gz", hash = "sha256:fc361be51405a3cf024f7046826329fcf19361ddaca7c7fe123f84dcfe8389d0", size = 695223, upload-time = "2026-07-11T14:02:59.705Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/df/e4/d5c247d1f8b6857c3724316541d66fd86bc81571a43138d0ef096b1d7aab/qbraid-0.13.1.tar.gz", hash = "sha256:cb2c6111d700fb2b2dcd77550d5630f7c15362d20b054f666da00b32a6fbde7d", size = 1142784, upload-time = "2026-11-25T02:20:16.3Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/5f/0c/67f3040f37c38fabfa22b6027adafe6e1326b17f4e4e0fc7ebd217178d3b/qbraid-0.12.2-py3-none-any.whl", hash = "sha256:58370d5654ada79b6648ca146e51336e085d2eb7a474c62e13a2587142104c7d", size = 360382, upload-time = "2026-07-11T14:02:58.1Z" },
+    { url = "https://files.pythonhosted.org/packages/d9/6f/5d61953f2887dfa0d842a142a43bf6338c97e57da13af8a9c28e8ad1cef8/qbraid-0.13.1-py3-none-any.whl", hash = "sha256:9ed2fc987727f5bbb5f83f744529770bb70820aa7067a9e7664a4c7fc1be2788", size = 485035, upload-time = "2026-11-25T02:20:14.383Z" },
 ]
 
 [[package]]
 name = "qbraid-core"
-version = "0.3.11"
+version = "0.6.63"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "packaging" },
+    { name = "psutil" },
     { name = "pydantic" },
     { name = "requests" },
+    { name = "tornado" },
     { name = "urllib3" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/df/af/b105bf6cb3a8966aac685004380b015181f1855865a32f50e13f1da37604/qbraid_core-0.3.11.tar.gz", hash = "sha256:92b46656fd5e420eaa1e5eed7c61c20ce59616fe889a85fcf8bfdd00b4cfe00e", size = 391554, upload-time = "2026-08-26T15:48:27.351Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/09/76/abc4a63647a3fa657567c5b18483085565dbf606b446e91e8a10e7cdf0f7/qbraid_core-0.6.63.tar.gz", hash = "sha256:946740d25a7864943430d35f9d84e7d488439debc67cfdc4146167682b470561", size = 1395950, upload-time = "2026-11-29T19:17:35.746Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/64/66/3a4b166debb1942fc160ec7c96efc8647504ef59a6574562464869f196c6/qbraid_core-0.3.11-py3-none-any.whl", hash = "sha256:6abcef9bc012a3219aeb1fa823ddbf479fb8599c3d4856103ff005c3f472f417", size = 269712, upload-time = "2026-08-26T15:48:25.792Z" },
+    { url = "https://files.pythonhosted.org/packages/20/0a/6b75b0dd2cbb9e7d402a3502f766d1f549aad791854093397dfa349bdad5/qbraid_core-0.6.63-py3-none-any.whl", hash = "sha256:d4c968898f602cedac126cbb22796960d8063c6fc40aa453730084032762f870", size = 1222337, upload-time = "2026-11-29T19:17:34.334Z" },
 ]
 
 [[package]]
@@ -5825,11 +5833,11 @@ wheels = [
 
 [[package]]
 name = "semver"
-version = "3.0.4"
+version = "3.1.3"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/72/d1/d3159231aec234a59dd7d601e9dd9fe96f3afff15efd33c1070019b26132/semver-3.0.4.tar.gz", hash = "sha256:afc7d8c584a5ed0a11033af086e8af226a9c0b206f313e0301f8dd7b6b589602", size = 269730, upload-time = "2025-01-24T13:19:27.617Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/15/53/9a5ad827127982b7d8e4a5b9d95fcc50c9eb5dec06a4990a9455c77236c8/semver-3.1.3.tar.gz", hash = "sha256:87c113ec65f76e40fa471cce41041382cecf8516240d97e0d8b29d866a0557d1", size = 294258, upload-time = "2026-11-26T09:59:26.013Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a6/24/4d91e05817e92e3a61c8a21e08fd0f390f5301f1c448b137c57c4bc6e543/semver-3.0.4-py3-none-any.whl", hash = "sha256:9c824d87ba7f7ab4a1890799cec8596f15c1241cb473404ea1cb0c55e4b04746", size = 17912, upload-time = "2025-01-24T13:19:24.949Z" },
+    { url = "https://files.pythonhosted.org/packages/6c/9b/62a54478970a9a56b08cef0fb95d8fd1ae22f4859565bcb3fea0395ed92d/semver-3.1.3-py3-none-any.whl", hash = "sha256:3d0612c1d1e7fd52371329f466b0de4a84ffb57fc082b546b9d90657ce77b835", size = 19835, upload-time = "2026-11-26T09:59:24.707Z" },
 ]
 
 [[package]]

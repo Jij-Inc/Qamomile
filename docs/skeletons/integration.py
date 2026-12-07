@@ -28,7 +28,11 @@
 
 # %%
 # Put every import used by the notebook here.
+import os
+
 # import qamomile as qm
+
+docs_test_mode = os.environ.get("QAMOMILE_DOCS_TEST") == "1"
 
 # %% [markdown]
 # ## Integration Target
@@ -53,8 +57,8 @@
 # %% [markdown]
 # ## Connect
 #
-# Show the integration-specific adapter, transpiler, executor, or conversion
-# step.
+# Show the integration-specific compilation target, execution endpoint,
+# adapter, or conversion step.
 
 # %%
 # Connect Qamomile to the integration target here.
@@ -68,6 +72,10 @@
 
 # %%
 # Execute or inspect here.
+
+# %% [markdown]
+# Explain which value in the result or field in the generated object shows
+# what the integration target received or produced.
 
 # %% [markdown]
 # ## Summary

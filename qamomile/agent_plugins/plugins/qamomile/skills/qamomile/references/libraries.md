@@ -59,82 +59,224 @@ def state(terms: qm.Const[qm.Vector[qm.Observable, 2]], time: qm.Param[qm.Real])
     return evolve(register, terms, time)
 ```
 
+Use `qdrift(hamiltonian, steps=..., num_circuits=..., seed=...)` to construct
+a tuple of independently sampled time-evolution kernels. `steps` is the number
+of term draws inside each circuit; `num_circuits` is the number of kernels
+returned, even when it is one. With the default `t=None`, each kernel accepts
+`(state, time)` and returns the evolved state; time remains a runtime `Param`
+on capable targets. Supplying a finite signed `t` captures that time, and each
+returned kernel accepts only `(state)`.
+
+For automatic step selection, supply `t` and a positive finite `epsilon`
+instead of `steps`. The factory chooses a count using Campbell's full bound,
+including its exponential factor. `epsilon` is an absolute diamond-distance
+tolerance on evolution averaged over all circuit choices, not the error of one
+circuit or finite-shot results. `epsilon` requires a fixed `t`, even if `steps`
+is also supplied. With both `steps` and `epsilon`, the factory emits a
+`UserWarning` and uses `steps`; `t` is still captured.
+
+The factory does not check circuit size. A circuit grows with its step count
+and with the distinct Pauli words it samples, and one that exceeds the
+compiler's QCore package limits is rejected by the compiler when it is
+specialized or compiled; reduce `steps` or increase `epsilon`.
+
+```python
+from qamomile.stdlib import qdrift
+
+qdrift_evolutions = qdrift(
+    qm.X(0) * qm.Y(1) * qm.Z(2),
+    t=qm.pi / 2,
+    epsilon=0.1,
+    num_circuits=2,
+    seed=42,
+)
+
+def qdrift_sampler(evolution: qm.QKernel) -> qm.QKernel:
+    @qm.qkernel
+    def sample() -> qm.Shot[qm.Bits[3]]:
+        state = evolution(qm.qubits(3))
+        return qm.measure(state)
+
+    return sample
+
+qdrift_samplers = tuple(qdrift_sampler(evolution) for evolution in qdrift_evolutions)
+qdrift_results = tuple(
+    qm.run(
+        sample,
+        on=qm.Reference(),
+        shots=8,
+        seed=7,
+    ).result
+    for sample in qdrift_samplers
+)
+```
+
+Both results contain only `(1, 1, 0)`: a single Pauli term makes every sampled
+circuit exact. For multiple terms, qDRIFT samples each nonidentity Pauli word
+with probability proportional to its coefficient magnitude; its sign enters
+the evolution angle. Independent draws may repeat terms or whole circuits.
+Constant identity terms retain their exact global phase.
+
+The factory's `seed` controls circuit construction, while `qm.run(..., seed=...)`
+controls local measurement sampling. The default `seed=None` draws a fresh
+ensemble on each factory call; pass an integer seed for reproducible construction.
+Changing `shots` does not resample a
+kernel's term sequence. A kernel created with `t=None` also reuses its sequence
+when executed at another time; use another construction seed when independent
+sequences are needed.
+Use `qm.adjoint` for an exact inverse of a sampled circuit, since negating time
+does not reverse the order of noncommuting factors. Treat the returned tuple
+on the Python side as above, rather than passing it as a collection argument
+to another qkernel. qDRIFT's usual approximation guarantee concerns the average
+over circuit randomizations, not every individual kernel. This factory samples
+individual Pauli words; fermionic grouping and the sample collection and
+classical diagonalization of a complete SqDRIFT workflow remain separate.
+
 Construct Hamiltonians/Pauli terms and dense decompositions on the host with
 `qm.X`, `qm.Z`, or `qm.linalg.HermitianMatrix`. Library contracts check commuting
 terms, normalization, particle sectors, and polynomial certificates where needed.
 
-For optimization, inspect `QAOAExperiment`, `FQAOAExperiment`, `GASExperiment`,
-`BinaryModel`, and `OMMXProblem` in `qamomile.optimization`. Host optimizers and
-model extraction surround the same compiled quantum program. Use model adapters
-for source-variable decoding and objective evaluation.
+## Optimization programs and decoding
 
-For threshold filtering, use `QSVTEigenstateFilterExperiment(model, mu, ...)`.
-The positive sign response retains energies below `mu`. The complete filter
-includes real-response extraction and projector signal qubits; its run reports
-both the full execution and successful decoded assignments. `samples` is `None`
-when no shot succeeds. Reuse a `synthesize_sign_filter(...)` certificate through
-`polynomial=` for several thresholds. Synthesis uses Qamomile's required
-`pyqsp` dependency, and Rust independently verifies the external phase candidate.
+Construct a method-specific converter with a `BinaryModel` or an
+`ommx.v1.Instance` from OMMX SDK 2. The constructor verifies the unmodified
+problem. Prepare unsupported constraints explicitly in OMMX and choose the
+penalty weights before constructing the converter. The caller chooses the
+endpoint, parameters, shots and classical iterations.
 
-This one-variable example has normalized shifted eigenvalues `-1` and `+1`,
-so the exact linear QSP response already separates them without synthesis:
+`QAOAConverter`, `FQAOAConverter` and `GASConverter` produce measured programs.
+Pass the full `RunRecord` to the same converter. A model returns a
+`DecodedSamples` distribution; an OMMX input returns an `ommx.v1.SampleSet`
+with observation counts represented by sample IDs. For a measured QAOA
+program, use the shot-weighted mean energy to train angles. A zero-layer
+QAOA program samples its uniform initial state with no angle arguments.
 
 ```python
-from qamomile.optimization import BinaryModel, QSVTEigenstateFilterExperiment
-from qamomile.stdlib import QSVTPhases
+from qamomile.optimization import BinaryModel, QAOAConverter
+
+initial = QAOAConverter(BinaryModel.from_hubo({(4,): -1.0}))
+initial_run = qm.run(initial.program(layers=0), on=qm.Reference(), shots=8, seed=7)
+initial_samples = initial.decode(initial_run)
+```
+
+`FQAOAConverter` keeps the number of ones fixed. Set that number with
+`particles`. For a `BinaryModel`, give each variable its `(site, orbital)` in
+`layout`; the coordinates form a dense rectangular grid of at least two modes.
+An OMMX instance supplies them as the two subscripts of each variable and can
+keep equality constraints that fix the total number of ones to `particles`.
+The program takes `hopping`, `gammas` and `betas` at run time.
+`variable_order` lists the variable ID at each measured position.
+
+```python
+from qamomile.optimization import BinaryModel, FQAOAConverter
+
+fermionic = FQAOAConverter(
+    BinaryModel.from_hubo({(4,): 1.0, (9,): -1.0, (4, 9): 0.5}),
+    particles=1,
+    layout={4: (0, 0), 9: (1, 0)},
+)
+fqaoa_run = qm.run(
+    fermionic.program(layers=1),
+    on=qm.Reference(),
+    shots=8,
+    seed=7,
+    parameters={"hopping": 1.0, "gammas": (0.3,), "betas": (0.2,)},
+)
+fqaoa_samples = fermionic.decode(fqaoa_run)
+assert all(sum(row.values.values()) == 1 for row in fqaoa_samples.samples)
+```
+
+For GAS, set the coefficient conversion policy on the converter. Set the
+threshold and number of amplification iterations on each program.
+`integer_encoding(threshold=...)` exposes the circuit-specific integer
+representation. Exact conversion preserves the binary64 coefficients.
+The default mode aligns and quantizes real coefficients in Rust. It uses a
+conservative cutoff so every marked assignment still satisfies the original
+strict inequality. Assignments near the cutoff can be missed. Set
+`quantization_parameter` from 1 through 54 bits to control the approximation.
+
+```python
+from qamomile.optimization import BinaryModel, GASConverter
+
+exact_gas = GASConverter(
+    BinaryModel.from_hubo({(4,): 0.25, (9,): 0.5}),
+    approximate_real_coefficients=False,
+)
+record = qm.run(exact_gas.program(threshold=0.2), on=qm.Reference(), shots=8, seed=7)
+gas_samples = exact_gas.decode(record)
+```
+
+The QSVT eigenstate filter returns a success flag and a decision register.
+Read the success probability from the original measurements. Decoding returns
+the successful candidates, or `None` when no shot passes.
+
+```python
+from qamomile.optimization import BinaryModel, QSVTEigenstateFilterConverter
+from qamomile.stdlib import QSVTPhases, estimate_success
 
 filter_model = BinaryModel.from_hubo({(0,): 1.0})
 filter_phases = QSVTPhases.from_qsp_wx((0.0, 0.0), odd=True)
-filter_experiment = QSVTEigenstateFilterExperiment(
-    filter_model, mu=0.5, phases=filter_phases
+conv = QSVTEigenstateFilterConverter(filter_model)
+filter_result = qm.run(
+    conv.program(mu=0.5, phases=filter_phases), on=qm.Reference(), shots=32, seed=7
 )
-filter_endpoint = qm.Reference()
-filter_compiled = filter_experiment.compile(to=filter_endpoint.target)
-filter_result = filter_compiled.run(on=filter_endpoint, shots=32, seed=7)
-assert filter_result.samples is not None
-assert filter_result.samples.lowest.energy == 0.0
+filter_success = estimate_success(filter_result.result)
+filtered_samples = conv.decode(filter_result)
+assert filtered_samples is not None
+assert filtered_samples.lowest.energy == 0.0
 ```
 
-For an existing Hermitian `BlockEncoding`, compose
-`qsvt_filter_projector(encoding, polynomial=...)` or sample the uniform input
-with `qsvt_filter_probe(encoding, polynomial=...)`. Explicit `phases=` are in
-projector convention; use `QSVTPhases.from_qsp_wx` to convert `Wx` coordinates.
-Raw phases carry no sign-approximation certificate. For OMMX models, filter
-`OMMXProblem.model`, then evaluate the successful assignments separately with
-the original problem adapter.
-`GASExperiment(..., approximate_real_coefficients=False)` preserves the original
-binary64 coefficients, including small nonzero values. Native exact arithmetic
-chooses a common power-of-two multiplier, derives the strict integer threshold,
-and computes a safe two's-complement register width. Inspect `effective_model`,
-`quantization_scale`, and `resolved_output_bits`; this path does not round
-coefficients or emit a quantization warning. Encodings above 54 objective bits
-or with nonfinite scaling fail before circuit construction. Decimal literals
-are interpreted as their binary64 values. The default approximation path and
-its explicit `quantization_parameter` remain available.
+`PCEConverter` and `QRAOConverter` prepare an unmeasured state. Use
+`qm.expectation` with each element of `conv.observables`, then pass the
+numeric estimates to `conv.decode` in that order. Sign rounding produces one
+assignment with one occurrence. For a `BinaryModel`, read the assignment
+from `decoded.lowest` in the returned `DecodedSamples`. For an OMMX instance,
+use `decoded.get(0)` on the returned `SampleSet`. To inspect the observable for a
+particular model variable ID, use `conv.observable_by_variable[id]`. A custom
+state preparation with the same qubit layout can use the same observables.
+For QRAO, choose the encoding with `variant=QRACVariant.QRAC31`.
+The standard state takes `thetas` with `2 * num_qubits * layers` angles. To
+train them, minimize `pce.relaxed_cost(values)` for PCE and the expectation
+of `qrao.hamiltonian` for QRAO.
 
 ```python
-from qamomile.optimization import BinaryModel, GASExperiment
-
-exact_gas = GASExperiment(
-    BinaryModel.from_hubo({(4,): 0.25, (9,): 0.5}),
-    threshold=0.2,
-    approximate_real_coefficients=False,
+from qamomile.optimization import (
+    BinaryModel,
+    PCEConverter,
+    QRACVariant,
+    QRAOConverter,
 )
-exact_gas_run = exact_gas.run(on=qm.Reference(), shots=8, seed=7)
+
+
+def estimate(conv, thetas):
+    state = conv.program(layers=1)
+    return [
+        qm.expectation(
+            state,
+            observable,
+            on=qm.Reference(),
+            parameters={"thetas": thetas},
+            shots=64,
+            seed=7,
+        ).value
+        for observable in conv.observables
+    ]
+
+
+spin_model = BinaryModel.from_ising({(4, 9): 1.0})
+pce = PCEConverter(spin_model, correlator_order=2)
+pce_samples = pce.decode(estimate(pce, (0.4,) * (2 * pce.num_qubits)))
+qrao = QRAOConverter(spin_model, variant=QRACVariant.QRAC31)
+qrao_samples = qrao.decode(estimate(qrao, (0.4,) * (2 * qrao.num_qubits)))
+assert pce_samples.total_occurrences == qrao_samples.total_occurrences == 1
+assert set(pce_samples.lowest.values) == set(qrao_samples.lowest.values) == {4, 9}
 ```
 
-Only assignment `((4, 0), (9, 0))` is below the threshold in this example;
-one Grover iteration returns it deterministically, with scale `4.0`.
-
-`QAOAExperiment(layers=0)` samples the uniform initial state. Supply empty angle
-sequences; its compiled program has no angle parameters. Negative layer counts
-are rejected, while positive layers keep one gamma and beta per layer.
-
-```python
-from qamomile.optimization import BinaryModel, QAOAExperiment
-
-initial = QAOAExperiment(BinaryModel.from_hubo({(4,): -1.0}), layers=0)
-initial_run = initial.run(
-    on=qm.Reference(), gammas=(), betas=(), shots=8, seed=7
-)
-```
+To write a circuit variant, keep the converter's measurement layout or
+observable order and reuse its `decode`. To add a method with a different
+readout, subclass `Converter`. Implement `verify(problem)` for the accepted
+input, `program(...)` to build the circuit using `self.model`, and
+`_decode_model(data)` to return `DecodedSamples` in the working model's
+variable order and domain. For one inferred assignment, include one
+`DecodedSample` with its model energy and `occurrences=1`. The inherited
+`decode` restores the original variables and evaluates OMMX results.

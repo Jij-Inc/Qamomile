@@ -14,6 +14,7 @@ project:
   bibliography:
     - ../assets/adapt-vqe.bib
     - ../assets/amazon-braket.bib
+    - ../assets/optimization-modeling.bib
     - ../assets/sdk-support.bib
   jupyter: true
   execute:
@@ -50,6 +51,7 @@ project:
     - title: リリースノート
       file: release_notes/index.md
       children:
+        - file: release_notes/v0_17_0.md
         - file: release_notes/v0_16_0.md
         - file: release_notes/v0_16_0_rc1.md
         - file: release_notes/v0_15_2.md
@@ -81,14 +83,14 @@ project:
         - file: api/measurement
         - file: api/optimization/index
           children:
+            - file: api/optimization/converter
             - file: api/optimization/fqaoa
             - file: api/optimization/gas
             - file: api/optimization/local_search
             - file: api/optimization/model
-            - file: api/optimization/ommx
             - file: api/optimization/pce
             - file: api/optimization/qaoa
-            - file: api/optimization/qrac
+            - file: api/optimization/qrao
             - file: api/optimization/qsvt_eigenstate_filter
         - file: api/qbraid
         - file: api/qir
@@ -122,6 +124,7 @@ project:
             - file: api/stdlib/periodic_shift
             - file: api/stdlib/phase_estimation
             - file: api/stdlib/product_formula
+            - file: api/stdlib/qdrift
             - file: api/stdlib/qsvt
             - file: api/stdlib/qsvt_eigenstate_filter
             - file: api/stdlib/qubits

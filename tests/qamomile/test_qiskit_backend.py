@@ -641,6 +641,41 @@ def test_qiskit_executes_product_formula_composition() -> None:
     exercise_product_formula_backend(endpoint=Aer(), seed=2)
 
 
+def test_qiskit_executes_qdrift_composition() -> None:
+    """Aer executes seeded qDRIFT through ordinary Pauli evolution."""
+    from qamomile.qiskit import Aer
+
+    from .test_qdrift import exercise_qdrift_backend
+
+    exercise_qdrift_backend(endpoint=Aer(), seed=2)
+
+
+def test_qiskit_emits_a_long_qdrift_order_as_sampled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every step of an order held in several integers reaches the circuit."""
+    from qamomile.qiskit import Qiskit, load_circuit
+
+    from .test_qdrift import long_order_witness
+
+    sample, expected = long_order_witness(monkeypatch)
+    emitted: list[tuple[str, float]] = []
+
+    def collect(circuit: object) -> None:
+        """List each Pauli evolution's letter and sign in circuit order."""
+
+        for instruction in circuit.data:  # type: ignore[attr-defined]
+            operation = instruction.operation
+            if operation.name == "PauliEvolution":
+                operator = operation.operator
+                emitted.append((operator.paulis[0].to_label(), operator.coeffs[0].real))
+            elif operation.definition is not None:
+                collect(operation.definition)
+
+    collect(load_circuit(qm.compile(sample, to=Qiskit())))
+    assert tuple(emitted) == expected
+
+
 def test_qiskit_executes_uniformly_controlled_rotation() -> None:
     """Aer executes the public function-composed Gray walk."""
 

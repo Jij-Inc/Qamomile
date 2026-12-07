@@ -14,15 +14,22 @@ use qamomile_compiler::{
     SparseLookupPlan as NativeSparseLookupPlan, XorLookupPlan as NativeXorLookupPlan,
     cyclic_gray_control_schedule as native_cyclic_gray_control_schedule,
     decompose_periodic_shift_matrix as decompose_native_periodic_shift_matrix,
+    gf2_monomial_supports as native_gf2_monomial_supports,
     grover_iteration_count as native_grover_iteration_count,
     modular_addition_residue as native_modular_addition_residue,
+    modular_multi_exponentiation_width as native_modular_multi_exponentiation_width,
     mottonen_amplitude_coordinates as native_mottonen_amplitude_coordinates,
     mottonen_rotation_schedule as native_mottonen_rotation_schedule,
     normalize_periodic_shift_terms as normalize_native_periodic_shift_terms,
     plan_ekera_hastad as plan_native_ekera_hastad,
     plan_lcu_coefficients as plan_native_lcu_coefficients,
     plan_modular_multiplication as plan_native_modular_multiplication,
-    plan_sparse_lookup as plan_native_sparse_lookup, plan_xor_lookup as plan_native_xor_lookup,
+    plan_regev as plan_native_regev,
+    plan_sparse_access_encoding as plan_native_sparse_access_encoding,
+    plan_sparse_lookup as plan_native_sparse_lookup,
+    plan_state_preparation_encoding as plan_native_state_preparation_encoding,
+    plan_xor_lookup as plan_native_xor_lookup, qdrift_schedules as native_qdrift_schedules,
+    qdrift_step_count as native_qdrift_step_count,
     suzuki_product_formula_schedule as native_suzuki_product_formula_schedule,
     uniformly_controlled_rotation_coordinates as native_uniformly_controlled_rotation_coordinates,
     wrapping_addition_offsets as native_wrapping_addition_offsets,
@@ -105,6 +112,48 @@ fn suzuki_product_formula_schedule(
 ) -> PyResult<Vec<(usize, f64)>> {
     py.detach(|| native_suzuki_product_formula_schedule(term_count, order))
         .map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
+/// Choose qDRIFT steps from the full error bound before building quantum kernels.
+#[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyfunction)]
+#[cfg_attr(not(feature = "stub-gen"), pyo3_stub_gen_derive::remove_gen_stub)]
+#[pyfunction]
+#[allow(clippy::needless_pass_by_value)]
+fn qdrift_step_count(
+    py: Python<'_>,
+    coefficients: Vec<f64>,
+    time: f64,
+    epsilon: f64,
+) -> PyResult<usize> {
+    py.detach(|| native_qdrift_step_count(&coefficients, time, epsilon))
+        .map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
+/// Compute qDRIFT coefficient schedules before Python builds quantum kernels.
+#[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyfunction)]
+#[cfg_attr(not(feature = "stub-gen"), pyo3_stub_gen_derive::remove_gen_stub)]
+#[pyfunction(signature = (coefficients, steps, num_circuits, seed=None))]
+#[allow(clippy::needless_pass_by_value)]
+fn qdrift_schedules(
+    py: Python<'_>,
+    coefficients: Vec<f64>,
+    steps: usize,
+    num_circuits: usize,
+    #[gen_stub(override_type(type_repr = "bytes | None"))] seed: Option<&[u8]>,
+) -> PyResult<Vec<Vec<(usize, f64)>>> {
+    let seed = seed.map(BigInt::from_signed_bytes_le);
+    let schedules = py
+        .detach(|| native_qdrift_schedules(&coefficients, steps, num_circuits, seed.as_ref()))
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    Ok(schedules
+        .into_iter()
+        .map(|schedule| {
+            schedule
+                .into_iter()
+                .map(|step| (step.term(), step.time_scale()))
+                .collect()
+        })
+        .collect())
 }
 
 /// One immutable native LCU coefficient and selector plan.
@@ -553,6 +602,145 @@ fn periodic_shift_projection(
         .collect()
 }
 
+type RegevPlanProjection = (Vec<u64>, usize, AmplitudeCoordinateProjection);
+
+/// Validate integer inputs and return the width of a modular target.
+#[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyfunction)]
+#[cfg_attr(not(feature = "stub-gen"), pyo3_stub_gen_derive::remove_gen_stub)]
+#[pyfunction]
+#[allow(clippy::needless_pass_by_value)]
+fn modular_multi_exponentiation_width(
+    py: Python<'_>,
+    bases: Vec<u64>,
+    modulus: u64,
+    coordinate_width: usize,
+    product_tree: bool,
+) -> PyResult<usize> {
+    py.detach(|| {
+        native_modular_multi_exponentiation_width(&bases, modulus, coordinate_width, product_tree)
+    })
+    .map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
+/// Derive squared bases, target width, and Gaussian preparation angles.
+#[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyfunction)]
+#[cfg_attr(not(feature = "stub-gen"), pyo3_stub_gen_derive::remove_gen_stub)]
+#[pyfunction]
+#[allow(clippy::needless_pass_by_value)]
+fn plan_regev(
+    py: Python<'_>,
+    bases: Vec<u64>,
+    modulus: u64,
+    coordinate_width: usize,
+    radius: f64,
+) -> PyResult<RegevPlanProjection> {
+    let plan = py
+        .detach(|| plan_native_regev(&bases, modulus, coordinate_width, radius))
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    Ok((
+        plan.squared_bases().to_vec(),
+        plan.target_width(),
+        amplitude_coordinate_projection(plan.angles()),
+    ))
+}
+
+type SparseMatrixInputRow = (usize, usize, f64, f64);
+type SparseAccessProjection = (
+    Vec<Vec<usize>>,
+    Vec<Vec<usize>>,
+    Vec<Vec<usize>>,
+    Vec<(f64, f64)>,
+    f64,
+    f64,
+);
+type StatePreparationProjection = (
+    Vec<AmplitudeCoordinateProjection>,
+    Vec<AmplitudeCoordinateProjection>,
+    f64,
+    f64,
+);
+
+/// Plan sparse reversible lookup tables, value rotations, and an error certificate.
+#[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyfunction)]
+#[cfg_attr(not(feature = "stub-gen"), pyo3_stub_gen_derive::remove_gen_stub)]
+#[pyfunction]
+fn plan_sparse_access_encoding(
+    py: Python<'_>,
+    dimension: usize,
+    entries: Vec<SparseMatrixInputRow>,
+    exact_integer: bool,
+    max_error: f64,
+) -> PyResult<SparseAccessProjection> {
+    let entries = sparse_matrix_projection_input(entries);
+    let plan = py
+        .detach(|| {
+            plan_native_sparse_access_encoding(dimension, &entries, exact_integer, max_error)
+        })
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let certificate = plan.certificate();
+    Ok((
+        plan.from_columns().to_vec(),
+        plan.from_values().to_vec(),
+        plan.to_columns().to_vec(),
+        plan.rotations().to_vec(),
+        certificate.normalization(),
+        certificate.error_bound(),
+    ))
+}
+
+/// Plan row and column state preparations and certify their reconstructed block.
+#[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyfunction)]
+#[cfg_attr(not(feature = "stub-gen"), pyo3_stub_gen_derive::remove_gen_stub)]
+#[pyfunction]
+fn plan_state_preparation_encoding(
+    py: Python<'_>,
+    dimension: usize,
+    entries: Vec<SparseMatrixInputRow>,
+    exact_integer: bool,
+    max_error: f64,
+) -> PyResult<StatePreparationProjection> {
+    let entries = sparse_matrix_projection_input(entries);
+    let plan = py
+        .detach(|| {
+            plan_native_state_preparation_encoding(dimension, &entries, exact_integer, max_error)
+        })
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let certificate = plan.certificate();
+    Ok((
+        plan.rows()
+            .iter()
+            .map(amplitude_coordinate_projection)
+            .collect(),
+        plan.columns()
+            .iter()
+            .map(amplitude_coordinate_projection)
+            .collect(),
+        certificate.normalization(),
+        certificate.error_bound(),
+    ))
+}
+
+fn sparse_matrix_projection_input(
+    entries: Vec<SparseMatrixInputRow>,
+) -> Vec<qamomile_compiler::SparseMatrixEntry> {
+    entries
+        .into_iter()
+        .map(|(row, column, real, imag)| (row, column, num_complex::Complex64::new(real, imag)))
+        .collect()
+}
+
+/// Plan reduced binary polynomial monomial supports.
+#[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyfunction)]
+#[cfg_attr(not(feature = "stub-gen"), pyo3_stub_gen_derive::remove_gen_stub)]
+#[pyfunction]
+fn gf2_monomial_supports(py: Python<'_>, width: usize, modulus: &str) -> PyResult<Vec<Vec<usize>>> {
+    let invalid = "modulus must be monic of degree width with a nonzero constant";
+    let modulus = BigUint::parse_bytes(modulus.as_bytes(), 16)
+        .ok_or_else(|| PyValueError::new_err(invalid))?;
+    py.detach(|| native_gf2_monomial_supports(width, &modulus))
+        .map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<LcuCoefficientPlan>()?;
     module.add_class::<XorLookupPlan>()?;
@@ -567,10 +755,20 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     module.add_function(wrap_pyfunction!(cyclic_gray_control_schedule, module)?)?;
     module.add_function(wrap_pyfunction!(suzuki_product_formula_schedule, module)?)?;
+    module.add_function(wrap_pyfunction!(qdrift_schedules, module)?)?;
+    module.add_function(wrap_pyfunction!(qdrift_step_count, module)?)?;
     module.add_function(wrap_pyfunction!(plan_lcu_coefficients, module)?)?;
     module.add_function(wrap_pyfunction!(plan_xor_lookup, module)?)?;
     module.add_function(wrap_pyfunction!(plan_sparse_lookup, module)?)?;
     module.add_function(wrap_pyfunction!(grover_iteration_count, module)?)?;
+    module.add_function(wrap_pyfunction!(gf2_monomial_supports, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        modular_multi_exponentiation_width,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(plan_regev, module)?)?;
+    module.add_function(wrap_pyfunction!(plan_sparse_access_encoding, module)?)?;
+    module.add_function(wrap_pyfunction!(plan_state_preparation_encoding, module)?)?;
     module.add_function(wrap_pyfunction!(wrapping_addition_offsets, module)?)?;
     module.add_function(wrap_pyfunction!(modular_addition_residue, module)?)?;
     module.add_function(wrap_pyfunction!(plan_modular_multiplication, module)?)?;

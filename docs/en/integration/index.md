@@ -4,7 +4,7 @@ slug: integration
 
 # Integration
 
-Notes on using Qamomile together with external libraries and quantum platforms.
+Each page shows how to use Qamomile with one external SDK, service, or package: how to pass a Qamomile program to it and how to convert or run the program there. The pages assume that you already know the external tool. They keep installation and credential setup to the minimum and link to its official documentation for the rest. Examples may use an algorithm such as QAOA, which is explained under [Algorithms](../algorithm/index.md).
 
 ::::{grid} 1 1 1 1
 
@@ -29,7 +29,7 @@ Simulate a circuit with Selene and see how to submit it to Quantinuum Helios.
 :::{card}
 :header: **OMMX Quantum Benchmarks with Qamomile**
 :link: ommx_quantum_benchmarks_qaoa
-Normalize a nine-qubit LABS instance immutably, run typed QAOA once, and compare it with the bundled reference solution.
+Run a 15-qubit QAOA circuit for LABS, decode its samples with OMMX, and compare them with SCIP and the reference optimum.
 :::
 
 :::{card}

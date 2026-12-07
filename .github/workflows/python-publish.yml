@@ -113,6 +113,9 @@ jobs:
           - name: linux-x86_64
             runner: ubuntu-latest
             build: cp311-manylinux_x86_64
+          - name: linux-aarch64
+            runner: ubuntu-24.04-arm
+            build: cp311-manylinux_aarch64
           - name: macos-arm64
             runner: macos-15
             build: cp311-macosx_arm64
@@ -127,6 +130,7 @@ jobs:
       EXPECTED_VERSION: ${{ needs.build-source.outputs.version }}
       CIBW_BUILD: ${{ matrix.build }}
       CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
+      CIBW_MANYLINUX_AARCH64_IMAGE: manylinux_2_28
       CIBW_BEFORE_ALL_LINUX: >-
         curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
         sh -s -- -y --profile minimal --default-toolchain 1.98.0

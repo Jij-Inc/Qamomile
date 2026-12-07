@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import hashlib
-import math
 
 import qamomile as qm
 from qamomile._native import compiler as native
@@ -14,10 +13,11 @@ from ._structure import compose_unary, lift_slice
 from .arithmetic import multiply_constant_modulo
 from .fourier import inverse_qft, qft
 from .phase_estimation import phase_estimation
-from .state_preparation import amplitude_encoding
-
-_MAX_REGEV_DIMENSIONS = 128
-_MAX_EXACT_GAUSSIAN_WIDTH = 20
+from .state_preparation import (
+    AmplitudeAngles,
+    _amplitude_angles_from_projection,
+    _amplitude_encoding_from_coordinates,
+)
 
 
 def modular_multi_exponentiation(
@@ -110,6 +110,7 @@ def product_tree_multi_exponentiation(
         bases=bases,
         modulus=modulus,
         coordinate_width=coordinate_width,
+        product_tree=True,
     )
     if len(bases) == 1:
         product = _regev_modular_power_step(
@@ -144,8 +145,6 @@ def product_tree_multi_exponentiation(
     padded_count = 1 << (len(bases) - 1).bit_length()
     leaf_width = max(1, max(base.bit_length() for base in bases))
     product_width = padded_count * leaf_width
-    if math.prod(bases) >= modulus:
-        raise ValueError("the complete selected-base product must be below modulus")
     if product_width > target_width:
         raise ValueError("the product-tree root must fit the modular register width")
     source = _compact_product_tree_multi_exponentiation_source(
@@ -544,15 +543,16 @@ def regev_factoring_state(
             ``D``--``R`` relation is invalid.
     """
 
-    squared_bases, target_width, coordinate_count = _validate_regev_configuration(
+    squared_bases, target_width, angles = _regev_preparation(
         bases=bases,
         modulus=modulus,
         coordinate_width=coordinate_width,
         radius=radius,
     )
+    coordinate_count = len(squared_bases)
     coordinate_total = coordinate_count * coordinate_width
     total_width = coordinate_total + target_width
-    window = _regev_gaussian_window(width=coordinate_width, radius=radius)
+    window = _amplitude_encoding_from_coordinates(angles)
     preparation = compose_unary(
         width=coordinate_total,
         steps=tuple(
@@ -628,19 +628,13 @@ def regev_factoring(
         ValueError: If the Regev configuration is invalid.
     """
 
-    _, _, coordinate_count = _validate_regev_configuration(
-        bases=bases,
-        modulus=modulus,
-        coordinate_width=coordinate_width,
-        radius=radius,
-    )
-    result_width = coordinate_count * coordinate_width
     state = regev_factoring_state(
         bases=bases,
         modulus=modulus,
         coordinate_width=coordinate_width,
         radius=radius,
     )
+    result_width = len(bases) * coordinate_width
 
     @qm.qkernel
     def sample() -> qm.Shot[qm.Bits[result_width]]:  # type: ignore[valid-type]
@@ -973,13 +967,15 @@ def _validate_multi_exponentiation_configuration(
     bases: tuple[int, ...],
     modulus: int,
     coordinate_width: int,
+    product_tree: bool = False,
 ) -> int:
-    """Validate one bounded modular multi-exponentiation configuration.
+    """Validate modular circuit inputs and obtain the common target width.
 
     Args:
         bases (tuple[int, ...]): Candidate modular units.
-        modulus (int): Candidate classical modulus.
-        coordinate_width (int): Candidate width of every coordinate.
+        modulus (int): Classical modulus.
+        coordinate_width (int): Width of one exponent register.
+        product_tree (bool): Whether the unreduced product must fit the modulus.
 
     Returns:
         int: Width of the modular target register.
@@ -988,127 +984,79 @@ def _validate_multi_exponentiation_configuration(
         TypeError: If a value has the wrong host type.
         ValueError: If a dimension, modulus, or base is invalid.
     """
+    _check_modular_arguments(bases, modulus, coordinate_width)
+    try:
+        return native.modular_multi_exponentiation_width(
+            bases, modulus, coordinate_width, product_tree
+        )
+    except OverflowError as error:
+        raise ValueError(
+            "base, modulus, or coordinate_width is outside its range"
+        ) from error
 
+
+def _check_modular_arguments(
+    bases: tuple[int, ...], modulus: int, coordinate_width: int
+) -> None:
+    """Reject host types that the native integer conversion would coerce.
+
+    Args:
+        bases (tuple[int, ...]): Candidate bases.
+        modulus (int): Candidate modulus.
+        coordinate_width (int): Candidate exponent-register width.
+
+    Raises:
+        TypeError: If a value is not an integer or bases is not a tuple.
+    """
     if not isinstance(bases, tuple):
         raise TypeError("bases must be a tuple of integers")
-    if not bases:
-        raise ValueError("bases must not be empty")
-    if len(bases) > _MAX_REGEV_DIMENSIONS:
-        raise ValueError(
-            f"multi-exponentiation exceeds the {_MAX_REGEV_DIMENSIONS}-coordinate budget"
-        )
+    if any(isinstance(base, bool) or not isinstance(base, int) for base in bases):
+        raise TypeError("each base must be an integer")
     if isinstance(modulus, bool) or not isinstance(modulus, int):
         raise TypeError("modulus must be an integer")
-    if modulus <= 2 or modulus.bit_length() >= 63:
-        raise ValueError(
-            "modulus must be greater than two and fit a signed 63-bit word"
-        )
     if isinstance(coordinate_width, bool) or not isinstance(coordinate_width, int):
         raise TypeError("coordinate_width must be an integer")
-    if coordinate_width <= 0:
-        raise ValueError("coordinate_width must be positive")
-    if len(bases) * coordinate_width > 4096:
-        raise ValueError("packed coordinates exceed the 4096-bit source budget")
-    for base in bases:
-        if isinstance(base, bool) or not isinstance(base, int):
-            raise TypeError("each base must be an integer")
-        if not 0 < base < modulus:
-            raise ValueError("each base must lie between zero and modulus")
-        if math.gcd(base, modulus) != 1:
-            raise ValueError("each base must be coprime to modulus")
-    return modulus.bit_length()
 
 
-def _validate_regev_configuration(
+def _regev_preparation(
     *,
     bases: tuple[int, ...],
     modulus: int,
     coordinate_width: int,
     radius: float,
-) -> tuple[tuple[int, ...], int, int]:
-    """Validate one bounded Regev sampling configuration.
+) -> tuple[tuple[int, ...], int, AmplitudeAngles]:
+    """Read the native discrete-Gaussian preparation and modular coordinates.
 
     Args:
         bases (tuple[int, ...]): Candidate small modular units.
-        modulus (int): Candidate modulus.
-        coordinate_width (int): Width of every coordinate register.
+        modulus (int): Classical modulus.
+        coordinate_width (int): Width of one coordinate register.
         radius (float): Discrete-Gaussian radius.
 
     Returns:
-        tuple[tuple[int, ...], int, int]: Squared modular bases, target width,
-        and coordinate count.
+        tuple[tuple[int, ...], int, AmplitudeAngles]: Squared bases, modular
+            target width, and fixed preparation angles.
 
     Raises:
         TypeError: If a value has the wrong host type.
-        ValueError: If a value, budget, or paper parameter relation is invalid.
+        ValueError: If the modular coordinates or Gaussian window are invalid.
     """
-
-    if not isinstance(bases, tuple):
-        raise TypeError("bases must be a tuple of integers")
-    if not bases:
-        raise ValueError("bases must not be empty")
-    if len(bases) > _MAX_REGEV_DIMENSIONS:
-        raise ValueError(
-            f"Regev coordinate count exceeds the {_MAX_REGEV_DIMENSIONS}-dimension budget"
-        )
-    if isinstance(modulus, bool) or not isinstance(modulus, int):
-        raise TypeError("modulus must be an integer")
-    if modulus <= 2:
-        raise ValueError("modulus must be greater than two")
-    if isinstance(coordinate_width, bool) or not isinstance(coordinate_width, int):
-        raise TypeError("coordinate_width must be an integer")
-    if coordinate_width <= 0:
-        raise ValueError("coordinate_width must be positive")
-    if coordinate_width > _MAX_EXACT_GAUSSIAN_WIDTH:
-        raise ValueError(
-            "exact Gaussian preparation exceeds the 1048576-entry amplitude budget"
-        )
+    _check_modular_arguments(bases, modulus, coordinate_width)
     if isinstance(radius, bool) or not isinstance(radius, (int, float)):
         raise TypeError("radius must be a real number")
-    radius = float(radius)
-    if not math.isfinite(radius) or radius <= 0.0:
-        raise ValueError("radius must be finite and positive")
-    for base in bases:
-        if isinstance(base, bool) or not isinstance(base, int):
-            raise TypeError("each base must be an integer")
-        if not 1 < base < modulus:
-            raise ValueError("each base must lie strictly between one and modulus")
-        if math.gcd(base, modulus) != 1:
-            raise ValueError("each base must be coprime to modulus")
-    dimension = len(bases)
-    domain_size = 1 << coordinate_width
-    scaled_radius = math.sqrt(dimension) * radius
-    if not 2.0 * scaled_radius <= domain_size < 4.0 * scaled_radius:
-        raise ValueError(
-            "coordinate_width and radius must satisfy "
-            "2 * sqrt(len(bases)) * radius <= 2**coordinate_width "
-            "< 4 * sqrt(len(bases)) * radius"
+    try:
+        squared_bases, target_width, coordinates = native.plan_regev(
+            bases, modulus, coordinate_width, radius
         )
+    except OverflowError as error:
+        raise ValueError(
+            "base, modulus, coordinate_width, or radius is outside its range"
+        ) from error
     return (
-        tuple(pow(base, 2, modulus) for base in bases),
-        modulus.bit_length(),
-        dimension,
+        tuple(squared_bases),
+        target_width,
+        _amplitude_angles_from_projection(coordinates),
     )
-
-
-def _regev_gaussian_window(*, width: int, radius: float) -> qm.QKernel:
-    """Construct one exact finite discrete-Gaussian amplitude window.
-
-    Args:
-        width (int): Positive coordinate width.
-        radius (float): Positive finite Gaussian radius.
-
-    Returns:
-        qm.QKernel: Unary state-preparation transform for one coordinate.
-    """
-
-    domain_size = 1 << width
-    midpoint = domain_size // 2
-    amplitudes = tuple(
-        math.exp(-math.pi * ((value - midpoint) / radius) ** 2)
-        for value in range(domain_size)
-    )
-    return amplitude_encoding(amplitudes)
 
 
 def _fixed_qft(width: int) -> qm.QKernel:

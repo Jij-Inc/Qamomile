@@ -84,8 +84,8 @@ pub(crate) use lowering::{
 };
 pub(crate) use math::{
     binary64, fqaoa, grover, lcu, local_search, lookup, number_theory, observable,
-    optimization_problem, pauli_correlation, periodic_shift, polynomial, product_formula, qrac,
-    qsvt, reciprocal_qsvt, state_preparation,
+    optimization_problem, pauli_correlation, periodic_shift, polynomial, product_formula, qdrift,
+    qrac, qsvt, reciprocal_qsvt, state_preparation,
 };
 pub(crate) use passes::{
     adjoint_lowering, cleanup, cleanup_synthesis, evaluation, reversible_regions,
@@ -204,6 +204,11 @@ pub use lowering::shot_execution::{
 pub use lowering::shot_template::{
     ShotCircuitPlan, ShotCircuitTemplate, ShotLaunchRows, ShotTemplateError,
 };
+pub use math::block_encoding::{
+    MatrixEncodingCertificate, MatrixEncodingError, SparseAccessEncoding, SparseMatrixEntry,
+    StatePreparationEncoding, plan_sparse_access_encoding, plan_state_preparation_encoding,
+};
+pub use math::regev::{RegevError, RegevPlan, modular_multi_exponentiation_width, plan_regev};
 pub use math::signal_algebra::{
     MAX_SIGNAL_BRANCHES, MAX_SIGNAL_DEPTH, MAX_SIGNAL_NODES, SignalContract, SignalError,
     signal_embedding, signal_product, signal_sum,
@@ -216,8 +221,8 @@ pub use math::signals::{MAX_SIGNAL_REGION_WIDTH, SignalRegion, SignalRegionError
 pub use number_theory::{
     EkeraHastadPlan, MAX_ARITHMETIC_WIDTH, MAX_MODULAR_MULTIPLICATION_WIDTH,
     MAX_ORDER_FINDING_PRECISION, ModularMultiplicationPlan, NumberTheoryError,
-    modular_addition_residue, plan_ekera_hastad, plan_modular_multiplication,
-    wrapping_addition_offsets,
+    gf2_monomial_supports, modular_addition_residue, plan_ekera_hastad,
+    plan_modular_multiplication, wrapping_addition_offsets,
 };
 pub use numeric_finiteness::{
     RealFinitenessOperand, RealOperationFacts, RealOperationFactsError, RealRuntimeGuard,
@@ -274,8 +279,8 @@ pub use planning::{
     TargetCapabilityPlan, TargetLoweringPlan, TargetLoweringRoute, TargetPlanningError,
 };
 pub use polynomial::{
-    CanonicalPolynomial, DecodedPolynomialSample, DecodedPolynomialSamples, ExactBinaryEncoding,
-    IntegerEncodingError, MAX_EXACT_GAS_BITS, MAX_POLYNOMIAL_COMPONENTS,
+    CanonicalPolynomial, DecodedPolynomialSample, DecodedPolynomialSamples, GasIntegerEncoding,
+    GasQuantization, IntegerEncodingError, MAX_EXACT_GAS_BITS, MAX_POLYNOMIAL_COMPONENTS,
     MAX_POLYNOMIAL_SAMPLE_VALUE_BITS, MAX_POLYNOMIAL_TERMS, MAX_POLYNOMIAL_TRANSFORM_DEGREE,
     MAX_POLYNOMIAL_VARIABLES, PolynomialDomain, PolynomialError, PolynomialHamiltonianError,
     PolynomialSampleError, PolynomialTerm, convert_polynomial, normalize_polynomial,
@@ -284,6 +289,7 @@ pub use polynomial::{
 pub use product_formula::{
     MAX_SUZUKI_SCHEDULE_ENTRIES, ProductFormulaError, suzuki_product_formula_schedule,
 };
+pub use qdrift::{QDriftError, QDriftStep, qdrift_schedules, qdrift_step_count};
 pub use qrac::{
     MAX_QRAC_DECODE_CELLS, MAX_QRAC_DECODE_ROWS, MAX_QRAC_GENERATED_TERMS, QracDecodedSample,
     QracError, QracPlan, QracVariant,

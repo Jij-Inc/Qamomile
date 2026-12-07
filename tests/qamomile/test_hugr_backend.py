@@ -55,6 +55,7 @@ from .test_documented_algorithms import (
     exercise_documented_reversible_indexing_backend,
     exercise_documented_reversible_trigonometry_backend,
     exercise_documented_windowed_qpe_backend,
+    exercise_standard_ansatz_backend,
     exercise_static_bit_flip_code_backend,
     exercise_static_classification_backend,
     exercise_static_hqnn_backend,
@@ -768,6 +769,14 @@ def test_hugr_executes_documented_pce() -> None:
     exercise_static_pce_backend(endpoint=Selene(timeout=30.0), seed=2)
 
 
+def test_hugr_executes_the_standard_converter_ansatz_at_two_launches() -> None:
+    """Selene binds the PCE and QRAO program angles at launch."""
+
+    from qamomile.hugr import Selene
+
+    exercise_standard_ansatz_backend(endpoint=Selene(timeout=30.0), seed=2)
+
+
 def test_hugr_executes_documented_qemcmc() -> None:
     """Selene executes the closed quantum-enhanced MCMC proposal."""
 
@@ -817,6 +826,15 @@ def test_hugr_executes_product_formula_composition() -> None:
     from qamomile.hugr import Selene
 
     exercise_static_product_formula_backend(endpoint=Selene(timeout=30.0), seed=2)
+
+
+def test_hugr_executes_qdrift_composition() -> None:
+    """Selene executes qDRIFT with launch-time and fixed evolution times."""
+    from qamomile.hugr import Selene
+
+    from .test_qdrift import exercise_qdrift_backend
+
+    exercise_qdrift_backend(endpoint=Selene(timeout=30.0), seed=2)
 
 
 def test_hugr_executes_abstract_pauli_evolution() -> None:

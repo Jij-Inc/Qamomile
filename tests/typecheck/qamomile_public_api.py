@@ -10,21 +10,16 @@ import numpy.typing as npt
 import ommx.v1
 
 import qamomile as qm
-from qamomile.compilation import ExecutionEndpoint
 from qamomile.optimization import (
     BinaryDomain,
     BinaryModel,
-    CompiledFQAOAExperiment,
-    CompiledQAOAExperiment,
     DecodedSamples,
-    FQAOAExperiment,
-    OMMXEvaluation,
-    OMMXProblem,
-    OptimizationRun,
-    PauliCorrelationEncoding,
-    QAOAExperiment,
+    FQAOAConverter,
+    PCEConverter,
+    QAOAConverter,
     QRACEncoding,
     QRACVariant,
+    QRAOConverter,
     SpinDomain,
 )
 from qamomile.stdlib import grover_iteration_count
@@ -80,7 +75,9 @@ def _check_qkernel_signature() -> None:
     )
 
 
-def _check_optimization_domain_types(result: qm.SampleResult) -> None:
+def _check_optimization_domain_types(
+    result: qm.SampleResult, record: qm.RunRecord, instance: ommx.v1.Instance
+) -> None:
     """Verify model construction and decoding retain the value domain."""
 
     binary = BinaryModel.from_hubo({(0, 1, 2): 1.0})
@@ -89,57 +86,26 @@ def _check_optimization_domain_types(result: qm.SampleResult) -> None:
     assert_type(spin, BinaryModel[SpinDomain])
     assert_type(binary.decode(result), DecodedSamples[BinaryDomain])
     assert_type(spin.decode(result), DecodedSamples[SpinDomain])
-    encoding = PauliCorrelationEncoding(binary, correlator_order=2)
-    assert_type(encoding, PauliCorrelationEncoding[BinaryDomain])
-    assert_type(encoding.decode((0.2, -0.1, 0.5)), DecodedSamples[BinaryDomain])
+    encoding = PCEConverter(binary, correlator_order=2)
+    expectations = (0.2, -0.1, 0.5)
+    assert_type(encoding.decode(expectations), DecodedSamples)
+    assert_type(QRAOConverter(binary).decode(expectations), DecodedSamples)
+    assert_type(PCEConverter(instance).decode(expectations), ommx.v1.SampleSet)
+    assert_type(QRAOConverter(instance).decode(expectations), ommx.v1.SampleSet)
+    assert_type(encoding.observables, tuple[qm.Hamiltonian, ...])
     qrac = QRACEncoding(binary, QRACVariant.QRAC31)
     assert_type(qrac, QRACEncoding[BinaryDomain])
     assert_type(qrac.decode((1, -1, 1)), DecodedSamples[BinaryDomain])
-    experiment = QAOAExperiment(binary, layers=2)
-    assert_type(experiment, QAOAExperiment[BinaryDomain])
-    compiled = experiment.compile(to=qm.Reference())
-    assert_type(compiled, CompiledQAOAExperiment[BinaryDomain])
-    assert_type(
-        compiled.run(
-            on=qm.Reference(),
-            gammas=(0.1, 0.2),
-            betas=(0.3, 0.4),
-            shots=10,
-        ),
-        OptimizationRun[BinaryDomain],
-    )
+    converter = QAOAConverter(binary)
+    assert_type(converter.program(layers=2), qm.Program)
+    assert_type(converter.decode(record), DecodedSamples)
 
 
-def _check_ommx_problem_types(
-    instance: ommx.v1.Instance,
-    result: qm.SampleResult,
-) -> None:
-    """Verify the OMMX adapter always produces a BINARY penalty model."""
-
-    problem = OMMXProblem.from_instance(instance)
-    assert_type(problem.model, BinaryModel[BinaryDomain])
-    assert_type(problem.evaluate(problem.model.decode(result)), OMMXEvaluation)
-
-
-def _check_fqaoa_types(
-    experiment: FQAOAExperiment,
-    endpoint: ExecutionEndpoint,
-) -> None:
-    """FQAOA execution retains the BINARY optimization domain."""
-
-    assert_type(
-        experiment.compile(to=endpoint.target),
-        CompiledFQAOAExperiment,
-    )
-    assert_type(
-        experiment.compile(to=endpoint.target).run(
-            on=endpoint,
-            gammas=(0.1,),
-            betas=(0.2,),
-            shots=10,
-        ),
-        OptimizationRun[BinaryDomain],
-    )
+def _check_fqaoa_types(instance: ommx.v1.Instance, record: qm.RunRecord) -> None:
+    """FQAOA from OMMX returns the original format through the shared decode."""
+    converter = FQAOAConverter(instance, particles=1)
+    assert_type(converter.program(), qm.Program)
+    assert_type(converter.decode(record), ommx.v1.SampleSet)
 
 
 def _check_program_lifecycle(source: str) -> None:

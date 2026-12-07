@@ -19,14 +19,14 @@
 #
 # # 組合せ多項式二値最適化のためのGrover適応探索
 #
-# このチュートリアルでは、Grover適応探索（Grover Adaptive Search、GAS）で小さな**ポートフォリオ選択**問題を解きます。9つの資産のそれぞれについて買うかどうかを決め、リスクと期待リターンを組み合わせたコストをできるだけ小さくします。コストは二値変数の多項式で、制約はありません。
+# このノートブックでは、Grover適応探索（Grover Adaptive Search、GAS）で小さな**ポートフォリオ選択**問題を解きます。9つの資産のそれぞれについて買うかどうかを決め、リスクと期待リターンを組み合わせたコストをできるだけ小さくします。コストは二値変数の多項式で、制約はありません。
 #
-# GASは、1つのステップを繰り返して、このようなコストの最小値を探します（[Gilliam, Woerner and Gonciulea, Quantum 5, 428 (2021)](https://doi.org/10.22331/q-2021-04-08-428)）。GASは閾値$y$を保持します。これは、それまでに見つかった最小のコストです。Groverの探索アルゴリズムを用いてどの割り当てによるコストが$y$より小さいかという問いを繰り返し投げます。測定でコストが$y$より小さい割り当てが得られると、そのコストが新しい閾値になります。古典的なループが、閾値が改善しなくなるまでこれを繰り返します。
+# GASは、1つのステップを繰り返して、このようなコストの最小値を探します{cite:p}`10.22331/q-2021-04-08-428`。GASは閾値$y$を保持します。これは、それまでに見つかった最小のコストです。Groverの探索アルゴリズムを用いてどの割り当てによるコストが$y$より小さいかという問いを繰り返し投げます。測定でコストが$y$より小さい割り当てが得られると、そのコストが新しい閾値になります。古典的なループが、閾値が改善しなくなるまでこれを繰り返します。
 #
-# このチュートリアルは次の手順で進みます。
+# このノートブックは次の手順で進みます。
 #
 # 1. コストを`BinaryModel`として書き、すべての割り当てを試して厳密な最小値を求めます。
-# 2. Qamomileの`GASExperiment`で、閾値を固定した1ラウンド分の回路を作ります。
+# 2. Qamomileの`GASConverter`で、閾値を固定した1ラウンド分の回路を作ります。
 # 3. 1ラウンドを実行し、そのサンプルをGroverのアルゴリズムの予測と比べます。
 # 4. 閾値を下げていく古典的なループを書き、その結果を厳密な最小値と比べます。
 #
@@ -48,7 +48,7 @@ import os
 import numpy as np
 
 import qamomile as qm
-from qamomile.optimization import BinaryModel, GASExperiment
+from qamomile.optimization import BinaryModel, GASConverter
 
 docs_test_mode = os.environ.get("QAMOMILE_DOCS_TEST") == "1"
 
@@ -148,7 +148,7 @@ if not docs_test_mode:
 # %% [markdown]
 # ### GASが使うGroverのアルゴリズムの要素
 #
-# $N = 2^n$通りの割り当てのうち、$M$個がある条件を満たすとします。Groverのアルゴリズムは、一様な重ね合わせから始めて、1回の*反復*を繰り返します。反復は、条件を満たすすべての割り当ての振幅の符号を変える*オラクル*と、それに続く開始状態についての反射からなります。$r$回の反復のあと、測定で条件を満たす割り当てが得られる確率は次のとおりです（[Boyer, Brassard, Høyer and Tapp, arXiv:quant-ph/9605034](https://doi.org/10.48550/arXiv.quant-ph/9605034)）。
+# $N = 2^n$通りの割り当てのうち、$M$個がある条件を満たすとします。Groverのアルゴリズムは、一様な重ね合わせから始めて、1回の*反復*を繰り返します。反復は、条件を満たすすべての割り当ての振幅の符号を変える*オラクル*と、それに続く開始状態についての反射からなります。$r$回の反復のあと、測定で条件を満たす割り当てが得られる確率は次のとおりです{cite:p}`10.48550/arXiv.quant-ph/9605034`。
 #
 # $$
 # P_r = \sin^2\big((2r+1)\,\theta\big), \qquad \sin^2\theta = M/N
@@ -159,7 +159,7 @@ if not docs_test_mode:
 # %% [markdown]
 # ### $f(\boldsymbol{x}) < y$のオラクル
 #
-# 回路には2つのレジスタがあります。割り当てを表す$n$個の*決定量子ビット*と、整数を2の補数で保持する*値レジスタ*です。準備の操作$A_y$は、決定量子ビットを一様な重ね合わせにし、値レジスタに$f(\boldsymbol{x}) - y$を書き込みます（[Gilliam, Woerner and Gonciulea, Quantum 5, 428 (2021)](https://doi.org/10.22331/q-2021-04-08-428)）。
+# 回路には2つのレジスタがあります。割り当てを表す$n$個の*決定量子ビット*と、整数を2の補数で保持する*値レジスタ*です。準備の操作$A_y$は、決定量子ビットを一様な重ね合わせにし、値レジスタに$f(\boldsymbol{x}) - y$を書き込みます{cite:p}`10.22331/q-2021-04-08-428`。
 #
 # $$
 # A_y\,|0\rangle = \frac{1}{\sqrt{N}} \sum_{\boldsymbol{x}} |\boldsymbol{x}\rangle\,|f(\boldsymbol{x}) - y\rangle
@@ -167,7 +167,7 @@ if not docs_test_mode:
 #
 # 2の補数では、値レジスタの最上位の量子ビットは、負の数のとき、つまり$f(\boldsymbol{x}) < y$のときに限って1になります。したがって、オラクルはこの量子ビットへの$Z$ゲート1つです。開始状態についての反射の代わりに、回路は$A_y D_0 A_y^\dagger$を適用します。ここで$D_0$は、すべての決定量子ビットが状態$|0\rangle$にあるとき振幅に$-1$を掛け、それ以外では何もしません。この積は因子$-1$を除いて反射に等しく、この因子は確率を変えません。
 #
-# 値レジスタには、すべての$f(\boldsymbol{x}) - y$を保持できる幅が必要です。幅が足りないと、値が折り返して符号が誤ります。`GASExperiment`は係数から幅を決めます。
+# 値レジスタには、すべての$f(\boldsymbol{x}) - y$を保持できる幅が必要です。幅が足りないと、値が折り返して符号が誤ります。`GASConverter`は係数から幅を決めます。
 
 # %% [markdown]
 # ### 適応ループ
@@ -186,18 +186,19 @@ if not docs_test_mode:
 #
 # ### 1ラウンドの構築
 #
-# `GASExperiment`は、モデル、閾値、反復回数から、1ラウンド分のプログラムを作ります。プログラムは、準備の操作$A_y$、`iterations`回のオラクルと反射、そして測定からなります。ここでは閾値を$y = 0$とし、反復を1回にします。何も買わないときのコストは$f(0, \dots, 0) = 0$なので、このラウンドは、何も買わないよりも良いポートフォリオを探します。
+# `GASConverter`は、モデル、閾値、反復回数から、1ラウンド分のプログラムを作ります。プログラムは、準備の操作$A_y$、`iterations`回のオラクルと反射、そして測定からなります。ここでは閾値を$y = 0$とし、反復を1回にします。何も買わないときのコストは$f(0, \dots, 0) = 0$なので、このラウンドは、何も買わないよりも良いポートフォリオを探します。
 
 # %%
 # 何も買わないときのコストです。
 threshold = 0.0
-experiment = GASExperiment(model, threshold=threshold, iterations=1)
+converter = GASConverter(model)
+program = converter.program(threshold=threshold, iterations=1)
 
 print(f"Decision qubits: {model.num_variables}")
-print(f"Value register qubits: {experiment.resolved_output_bits}")
+print(f"Value register qubits: {converter.integer_encoding(threshold=threshold).output_bits}")
 
 # プログラム全体の量子ビット数を、実行せずに数えます。
-study = qm.resources.logical(experiment.program)
+study = qm.resources.logical(program)
 num_qubits, _ = study.metric(qm.resources.LOGICAL_PEAK_QUBITS).numeric_enclosure()
 print(f"Qubits of one round: {num_qubits}")
 
@@ -205,7 +206,8 @@ print(f"Qubits of one round: {num_qubits}")
 # 1ラウンドは18個の量子ビットを使います。内訳は、決定量子ビットが9個、値レジスタの量子ビットが9個です。`qm.resources.logical`は、プログラムを実行せずにこの数を読み取ります（[リソース推定](../tutorial/04_resource_estimation.ipynb)を参照）。反復回数を変えても、この数は変わりません。
 #
 # :::{note}
-# ここでは係数が整数なので、値レジスタはすべての$f(\boldsymbol{x}) - y$を正確に保持します。係数が実数の場合、`GASExperiment`はモデルと閾値をまとめて量子化し、その結果を`effective_model`と`quantization_scale`として公開します。
+# ここでは係数が整数なので、値レジスタはすべての$f(\boldsymbol{x}) - y$を正確に保持します。係数が実数の場合、`GASConverter`はモデルと閾値をまとめて量子化し、その結果を`converter.integer_encoding(threshold=y)` で確認できます。返される `model` と `scale` は整数化したコストと倍率です。
+# OMMXの最大化問題では、閾値は `converter.model` の最小化エネルギーで指定します。元のスコアが10.5より大きい条件は、エネルギーが−10.5より小さい条件に対応します。
 # :::
 
 # %% [markdown]
@@ -216,16 +218,16 @@ print(f"Qubits of one round: {num_qubits}")
 # %%
 endpoint = qm.Reference()
 
-compiled = experiment.compile(to=endpoint.target)
-run = compiled.run(on=endpoint, shots=1, seed=7)
+compiled = qm.compile(program, to=endpoint.target)
+record = qm.run(compiled, on=endpoint, shots=1, seed=7)
 
-sample = run.samples.lowest
+sample = converter.decode(record).lowest
 bits = tuple(bit for _, bit in sample.assignment)
 print(f"Measured assignment: {bits}")
 print(f"Cost: {sample.energy}")
 
 # %% [markdown]
-# `run.samples`は、測定された割り当てを保持します。1ショットではサンプルは1つで、`run.samples.lowest`がそれを返します。サンプルの`assignment`は各変数とその値の組で、`energy`はその割り当てのコストです。
+# `converter.decode(record)`は、測定された割り当てを保持します。1ショットではサンプルは1つで、`converter.decode(record).lowest`がそれを返します。サンプルの`assignment`は各変数とその値の組で、`energy`はその割り当てのコストです。
 
 # %% [markdown]
 # ## 結果
@@ -241,14 +243,14 @@ NUM_ROUNDS = 4 if docs_test_mode else 256
 @functools.cache
 def compiled_round(threshold: float, iterations: int):
     """Compile the round for one threshold and one number of iterations."""
-    round_experiment = GASExperiment(model, threshold=threshold, iterations=iterations)
-    return round_experiment.compile(to=endpoint.target)
+    program = converter.program(threshold=threshold, iterations=iterations)
+    return qm.compile(program, to=endpoint.target)
 
 
 def run_round(threshold: float, iterations: int, seed: int):
     """Run one round with one shot and return the measured assignment and its cost."""
-    run = compiled_round(threshold, iterations).run(on=endpoint, shots=1, seed=seed)
-    sample = run.samples.lowest
+    record = qm.run(compiled_round(threshold, iterations), on=endpoint, shots=1, seed=seed)
+    sample = converter.decode(record).lowest
     return tuple(bit for _, bit in sample.assignment), sample.energy
 
 
@@ -320,8 +322,8 @@ if not docs_test_mode:
 # %% [markdown]
 # ## まとめ
 #
-# このチュートリアルでは、Grover適応探索でポートフォリオ選択問題を解きました。
+# このノートブックでは、Grover適応探索でポートフォリオ選択問題を解きました。
 #
 # 1. コストを`BinaryModel`として書き、すべての割り当てを試して厳密な最小値を求めました。
-# 2. `GASExperiment`で閾値を固定した1ラウンドを作り、閾値より下になるラウンドの割合が$\sin^2((2r+1)\,\theta)$に従うことを確かめました。
+# 2. `GASConverter`で閾値を固定した1ラウンドを作り、閾値より下になるラウンドの割合が$\sin^2((2r+1)\,\theta)$に従うことを確かめました。
 # 3. 適応ループを実行しました。ループは改善のたびに閾値を下げ、反復回数をランダムに選び、厳密な最小値に達しました。

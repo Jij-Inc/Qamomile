@@ -20,7 +20,7 @@
 #
 # # Quantum-enhanced Markov chain Monte Carlo (QeMCMC)
 #
-# このチュートリアルでは、Qamomileを使ってQuantum-enhanced Markov chain Monte Carlo (QeMCMC) {cite:p}`10.1038/s41586-023-06095-4`を実装する例を示します。
+# このノートブックでは、Qamomileを使ってQuantum-enhanced Markov chain Monte Carlo (QeMCMC) {cite:p}`10.1038/s41586-023-06095-4`を実装する例を示します。
 
 # %%
 # 最新のQamomileをpipからインストールします！

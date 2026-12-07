@@ -28,6 +28,12 @@ pub enum NumberTheoryError {
         "Q7638: modular arithmetic width must be below the {MAX_ARITHMETIC_WIDTH}-qubit budget"
     )]
     ModularWidthBudget,
+    /// A packed polynomial multiply-add exceeds the three-register budget.
+    #[error("GF(2^m) arithmetic exceeds the 512-qubit budget")]
+    BinaryPolynomialWidth,
+    /// The modulus is not monic of the declared degree with constant term one.
+    #[error("modulus must be monic of degree width with a nonzero constant")]
+    BinaryPolynomialModulus,
     /// A modular multiplier is not a unit.
     #[error("Q7633: value must be coprime to modulus")]
     NonUnit,
@@ -304,6 +310,40 @@ pub fn plan_ekera_hastad(
         parameter_width: selected,
         inverse_y,
     })
+}
+
+/// Derive the coefficient positions of each reduced binary monomial.
+///
+/// The rows for degrees 0 through `2 * width - 2` drive the ordinary Toffoli
+/// circuit for polynomial multiplication in a binary quotient ring.
+///
+/// # Errors
+///
+/// Rejects an invalid monic modulus or a width outside the three-register budget.
+pub fn gf2_monomial_supports(
+    width: usize,
+    modulus: &BigUint,
+) -> Result<Vec<Vec<usize>>, NumberTheoryError> {
+    if width == 0 || width > 512 / 3 {
+        return Err(NumberTheoryError::BinaryPolynomialWidth);
+    }
+    if modulus.bits() != (width + 1) as u64 || !modulus.bit(0) {
+        return Err(NumberTheoryError::BinaryPolynomialModulus);
+    }
+    let mut remainder = BigUint::one();
+    let mut supports = Vec::with_capacity(2 * width - 1);
+    for _ in 0..(2 * width - 1) {
+        supports.push(
+            (0..width)
+                .filter(|&index| remainder.bit(index as u64))
+                .collect(),
+        );
+        remainder <<= 1_usize;
+        if remainder.bit(width as u64) {
+            remainder ^= modulus;
+        }
+    }
+    Ok(supports)
 }
 
 fn validate_width(width: usize) -> Result<(), NumberTheoryError> {

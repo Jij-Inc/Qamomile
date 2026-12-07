@@ -146,39 +146,10 @@ pub(crate) fn fwht_integer_in_place(values: &mut [BigInt]) {
 }
 
 pub(crate) fn scaled_integer_to_f64(value: &BigInt, denominator_exponent: usize) -> Option<f64> {
-    let sign = match value.sign() {
-        Sign::NoSign => return Some(0.0),
-        Sign::Plus => 1.0,
-        Sign::Minus => -1.0,
-    };
-    let magnitude = value.magnitude();
-    let bits = usize::try_from(magnitude.bits()).ok()?;
-    let unbiased_exponent = i32::try_from(bits)
-        .ok()
-        .and_then(|bits| bits.checked_sub(1))
-        .and_then(|bits| {
-            i32::try_from(denominator_exponent)
-                .ok()
-                .and_then(|denominator| bits.checked_sub(denominator))
-        })?;
-    if unbiased_exponent < -1022 {
-        let shift = denominator_exponent.checked_sub(SUBNORMAL_EXPONENT)?;
-        let units = round_shift_right(magnitude, shift).to_u64()?;
-        return Some(sign * f64::from_bits(units));
-    }
-    let shift = bits.saturating_sub(53);
-    let significand = round_shift_right(magnitude, shift).to_u64()?;
-    let scale_exponent = i32::try_from(shift).ok().and_then(|shift| {
-        i32::try_from(denominator_exponent)
-            .ok()
-            .and_then(|denominator| shift.checked_sub(denominator))
-    })?;
-    let significand = significand.to_f64()?;
-    let result = sign * significand * 2.0_f64.powi(scale_exponent);
-    result.is_finite().then_some(result)
+    ratio_to_f64(value, &(BigUint::from(1_u8) << denominator_exponent))
 }
 
-fn round_shift_right(value: &BigUint, shift: usize) -> BigUint {
+pub(crate) fn round_shift_right(value: &BigUint, shift: usize) -> BigUint {
     if shift == 0 {
         return value.clone();
     }
@@ -239,6 +210,18 @@ mod tests {
                 Some(value)
             );
         }
+    }
+
+    #[test]
+    fn exact_sum_preserves_low_normal_values() {
+        for value in [f64::MIN_POSITIVE, 2.0_f64.powi(-1020), 2.0_f64.powi(-972)] {
+            assert_eq!(exact_sum([value]), Some(value));
+            assert_eq!(exact_sum([-value]), Some(-value));
+        }
+        assert_eq!(
+            scaled_integer_to_f64(&BigInt::from(1_u8), 1073),
+            Some(f64::from_bits(2))
+        );
     }
 
     #[test]

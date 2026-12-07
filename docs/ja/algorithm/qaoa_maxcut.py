@@ -20,9 +20,9 @@
 #
 # # 量子近似最適化アルゴリズム（QAOA）によるMaxCut
 #
-# このチュートリアルでは、小さな**MaxCut**問題をQAOAで解きます。グラフの頂点を2つのグループに分け、グループの間をつなぐ辺をできるだけ多くする問題です。QAOA回路はアダマールゲートと回転ゲートから自分で組み立てるので、アルゴリズムのすべての部分がコードに現れます。
+# このノートブックでは、小さな**MaxCut**問題をQAOAで解きます。グラフの頂点を2つのグループに分け、グループの間をつなぐ辺をできるだけ多くする問題です。QAOA回路はアダマールゲートと回転ゲートから自分で組み立てるので、アルゴリズムのすべての部分がコードに現れます。
 #
-# このチュートリアルは次の手順で進みます。
+# このノートブックは次の手順で進みます。
 #
 # 1. 小さなグラフのMaxCutを、スピン変数を使ったイジングモデルとして書き、すべての割り当てを試して厳密解を求めます。
 # 2. QAOA回路を`@qkernel`関数として、部品ごとに組み立てます。
@@ -30,7 +30,7 @@
 # 4. オプティマイザが返した角度で、回路をもう一度測定します。1回の測定は1つのカットを与えます。測定されたカットのうち最大のものを答えとし、その大きさを厳密解と比べます。そのあと、それぞれのカットが何回測定されたかを数えます。
 # 5. Qamomileの組み込み関数`qaoa_state`を使い、1回の呼び出しで同じ状態を作ります。
 #
-# **前提知識**: 量子ビット、量子ゲート、測定。未習の場合は[はじめての量子カーネル](../tutorial/01_your_first_quantum_kernel.ipynb)から始めてください。QAOAの知識は必要ありません。制約のある問題をQamomileのより高水準な`QAOAExperiment`で解く例は、[QAOAによるグラフ分割](qaoa_graph_partition)を参照してください。
+# **前提知識**: 量子ビット、量子ゲート、測定。未習の場合は[はじめての量子カーネル](../tutorial/01_your_first_quantum_kernel.ipynb)から始めてください。QAOAの知識は必要ありません。制約のある問題をQamomileのより高水準な`QAOAConverter`で解く例は、[QAOAによるグラフ分割](qaoa_graph_partition)を参照してください。
 
 # %% [markdown]
 # ## インストール
@@ -54,7 +54,7 @@ import numpy as np
 from scipy.optimize import minimize
 
 import qamomile as qm
-from qamomile.optimization import BinaryModel
+from qamomile.optimization import BinaryModel, QAOAConverter
 from qamomile.stdlib import qaoa_state
 
 # %% [markdown]
@@ -73,7 +73,7 @@ from qamomile.stdlib import qaoa_state
 #
 # です。目標は、$C(\boldsymbol{s})$を最大にするスピンの割り当て$\boldsymbol{s}$を見つけることです。その最大値を、グラフのMaxCut値と呼びます。
 #
-# MaxCutは、$s_i = 1 - 2x_i$によってバイナリ変数$x_i \in \{0, 1\}$で書き、Quadratic Unconstrained Binary Optimization（QUBO）問題として扱うこともできます。このとき、1つの辺の寄与は$(1 - s_i s_j)/2$の代わりに$x_i + x_j - 2x_i x_j$になります。このチュートリアルでは、一貫してスピン変数を使います。スピン変数では1つの辺が1つの積$s_i s_j$だけを与え、これが以下で使うイジングモデルの形だからです。
+# MaxCutは、$s_i = 1 - 2x_i$によってバイナリ変数$x_i \in \{0, 1\}$で書き、Quadratic Unconstrained Binary Optimization（QUBO）問題として扱うこともできます。このとき、1つの辺の寄与は$(1 - s_i s_j)/2$の代わりに$x_i + x_j - 2x_i x_j$になります。このノートブックでは、一貫してスピン変数を使います。スピン変数では1つの辺が1つの積$s_i s_j$だけを与え、これが以下で使うイジングモデルの形だからです。
 
 # %% [markdown]
 # ### 使用するインスタンス
@@ -105,7 +105,7 @@ plt.title(f"Graph: {num_nodes} vertices, {G.number_of_edges()} edges")
 plt.show()
 
 # %% [markdown]
-# 別のグラフを試すには、辺のリストを変更してください。頂点のラベルは、$0, 1, \dots, n-1$と欠番なしで付けてください。コードはこのラベルを、スピンの割り当ての中の位置として使うからです。このチュートリアルのassertにある数、たとえばここでの6辺や、厳密解でのカットの大きさ5は、このグラフでのみ成り立つので、あわせて更新してください。厳密解の計算は$2^n$通りのスピンの割り当てをすべて試すので、$n$が大きくなると急速に遅くなります。[結果](#qaoa-maxcut-result)の節では、実行結果をassertで厳密解と照らし合わせます。測定された最大のカットがグラフの最大カットであること、そして最も多く測定されたカットもグラフの最大カットであることの2つです。QAOAはどちらも保証しません。あなたのグラフでどちらかが成り立たないと、ノートブックはそこで`AssertionError`を出して止まります。これは、そのグラフではQAOAの結果が弱かったことを示していて、コードの誤りではありません。
+# 別のグラフを試すには、辺のリストを変更してください。頂点のラベルは、$0, 1, \dots, n-1$と欠番なしで付けてください。コードはこのラベルを、スピンの割り当ての中の位置として使うからです。このノートブックのassertにある数、たとえばここでの6辺や、厳密解でのカットの大きさ5は、このグラフでのみ成り立つので、あわせて更新してください。厳密解の計算は$2^n$通りのスピンの割り当てをすべて試すので、$n$が大きくなると急速に遅くなります。[結果](#qaoa-maxcut-result)の節では、実行結果をassertで厳密解と照らし合わせます。測定された最大のカットがグラフの最大カットであること、そして最も多く測定されたカットもグラフの最大カットであることの2つです。QAOAはどちらも保証しません。あなたのグラフでどちらかが成り立たないと、ノートブックはそこで`AssertionError`を出して止まります。これは、そのグラフではQAOAの結果が弱かったことを示していて、コードの誤りではありません。
 
 # %% [markdown]
 # ### イジング定式化
@@ -138,6 +138,7 @@ spin_model = BinaryModel.from_ising(
     {**ising_quad, **{(i,): value for i, value in ising_linear.items()}},
     variables=range(num_nodes),
 )
+converter = QAOAConverter(spin_model)
 # 係数をモデルから、モデル自身の順序で読み戻します。
 ising_quad = {
     indices: coefficient
@@ -207,7 +208,7 @@ assert all(
 # (qaoa-maxcut-algorithm)=
 # ## アルゴリズム
 #
-# 量子近似最適化アルゴリズム（Quantum Approximate Optimization Algorithm、QAOA）は、[Farhi, Goldstone and Gutmann, arXiv:1411.4028](https://doi.org/10.48550/arXiv.1411.4028)で提案されました。QAOAは、$H_C$と、1層あたり2個、合わせて$2p$個の角度から作った$p$層の回路で、量子状態を準備します。この状態を測定し、測定で大きなカットが得られやすくなるように、古典オプティマイザが角度を調整します。この節では、この状態、それがゲートになる仕組み、角度の調整の仕方、答えの読み出し方を説明します。
+# 量子近似最適化アルゴリズム（Quantum Approximate Optimization Algorithm、QAOA）は、{cite:t}`10.48550/arXiv.1411.4028`で提案されました。QAOAは、$H_C$と、1層あたり2個、合わせて$2p$個の角度から作った$p$層の回路で、量子状態を準備します。この状態を測定し、測定で大きなカットが得られやすくなるように、古典オプティマイザが角度を調整します。この節では、この状態、それがゲートになる仕組み、角度の調整の仕方、答えの読み出し方を説明します。
 #
 # ### QAOA状態
 #
@@ -318,13 +319,13 @@ assert all(
 #
 # ここでは、勾配を必要としないSciPyのConstrained Optimization BY Linear Approximation（COBYLA）法を使います。サンプルから推定したエネルギーで局所探索するため、大域的な最小値は保証されません。結果は、層の数、初期角度、オプティマイザ、ショット数に依存します。最適化のループは[結果](#qaoa-maxcut-result)の節で示します。
 #
-# **初期角度:** MaxCutでは、ランダムな初期角度からの最適化が、質の悪い局所解に収束する場合があります（[Sack and Serbyn, Quantum 5, 491 (2021)](https://doi.org/10.22331/q-2021-07-01-491)）。ここでは、量子アニーリングを参考に初期角度を選びます。量子アニーリングでは、ハミルトニアン
+# **初期角度:** MaxCutでは、ランダムな初期角度からの最適化が、質の悪い局所解に収束する場合があります{cite:p}`10.22331/q-2021-07-01-491`。ここでは、量子アニーリングを参考に初期角度を選びます。量子アニーリングでは、ハミルトニアン
 #
 # $$
 # H(s) = -(1 - s) \sum_i X_i + s\, H_C
 # $$
 #
-# を、$s = 0$から$s = 1$へゆっくり変化させます。エネルギーが最も低い状態を基底状態と呼びます。初めの基底状態は一様重ね合わせで、最後の基底状態は最大カットを表します。変化が十分にゆっくりで、関係するエネルギーギャップが開いたままなら、基底状態をたどれるという考え方は断熱定理に基づきます（[Albash and Lidar, Reviews of Modern Physics 90, 015002 (2018)](https://doi.org/10.1103/RevModPhys.90.015002)）。ここでは、すべてのスピンを反転してもハミルトニアンと初期状態が変わらないため、関係するのは同じ対称性を持つほかの状態とのギャップです。この条件は検証せず、アニーリングは初期角度を選ぶ指針としてだけ使います。
+# を、$s = 0$から$s = 1$へゆっくり変化させます。エネルギーが最も低い状態を基底状態と呼びます。初めの基底状態は一様重ね合わせで、最後の基底状態は最大カットを表します。変化が十分にゆっくりで、関係するエネルギーギャップが開いたままなら、基底状態をたどれるという考え方は断熱定理に基づきます{cite:p}`10.1103/RevModPhys.90.015002`。ここでは、すべてのスピンを反転してもハミルトニアンと初期状態が変わらないため、関係するのは同じ対称性を持つほかの状態とのギャップです。この条件は検証せず、アニーリングは初期角度を選ぶ指針としてだけ使います。
 #
 # 全体の時間を$T$とし、時間発展を長さ$\Delta t = T/p$の$p$ステップに分けます。各ステップ内の$s = t/T$を、その中央での値で近似します。
 #
@@ -360,7 +361,7 @@ assert all(
 #
 # 測定されたビット列$z$は、$s_i = 1 - 2z_i$によって有効なカットを表します。すべてのビットを反転すると2つのグループが入れ替わるだけなので、ビット列とその反転はまとめて数えます。各カットが何回現れたかを数えると、測定された頻度が得られます。
 #
-# 測定された各カットについて、カットをまたぐ辺を数え、最大のものを答えとします。これは、[Farhi, Goldstone and Gutmann, arXiv:1411.4028](https://doi.org/10.48550/arXiv.1411.4028)の第I節にある、測定とコスト評価を繰り返す手順に沿っています。測定された最大のカットはサンプルの平均以上ですが、グラフの最大カットであるとは限りません。[結果](#qaoa-maxcut-result)の節では厳密解と比較し、最大カットが最も多く測定されたかどうかも確認します。
+# 測定された各カットについて、カットをまたぐ辺を数え、最大のものを答えとします。これは、{cite:t}`10.48550/arXiv.1411.4028`の第I節にある、測定とコスト評価を繰り返す手順に沿っています。測定された最大のカットはサンプルの平均以上ですが、グラフの最大カットであるとは限りません。[結果](#qaoa-maxcut-result)の節では厳密解と比較し、最大カットが最も多く測定されたかどうかも確認します。
 
 # %% [markdown]
 # ## Qamomileによる実装
@@ -515,7 +516,7 @@ assert qm.resources.ResourceStudy.from_bytes(study.to_bytes()) == study
 #
 # ### 角度を最適化する
 #
-# `cost_fn`は、COBYLAが評価する関数です。呼び出されるたびに、与えられた角度で、コンパイル済みの回路を`sample_shots`ショット実行します。次に`spin_model.decode`が、測定されたビット列をそれぞれ$s_i = 1 - 2z_i$でスピンの割り当てに直し、そのエネルギーを計算します。`cost_fn`は、ショットについてのこれらのエネルギーの平均を返します。これが$F_p$の推定値です。`cost_fn`はこの値を`cost_history`にも追加するので、このリストには評価1回につき1つの値が入ります。`scipy.optimize.minimize`は、`cost_fn`と初期角度を受け取り、COBYLAが値を必要とするたびに`cost_fn`を呼びます。
+# `cost_fn`は、COBYLAが評価する関数です。呼び出されるたびに、与えられた角度で、コンパイル済みの回路を`sample_shots`ショット実行します。次に`converter.decode`が、測定されたビット列をそれぞれ$s_i = 1 - 2z_i$でスピンの割り当てに直し、そのエネルギーを計算します。`cost_fn`は、ショットについてのこれらのエネルギーの平均を返します。これが$F_p$の推定値です。`cost_fn`はこの値を`cost_history`にも追加するので、このリストには評価1回につき1つの値が入ります。`scipy.optimize.minimize`は、`cost_fn`と初期角度を受け取り、COBYLAが値を必要とするたびに`cost_fn`を呼びます。
 #
 # 初期角度は、[アルゴリズム](#qaoa-maxcut-algorithm)の節の線形ランプで、$\Delta t = 0.75$です。配列`initial_params`には、まず$\gamma$の$p$個の値が、続いて$\beta$の$p$個の値が入ります。これは、`cost_fn`が配列を分けるときの順序です。
 #
@@ -537,8 +538,8 @@ def cost_fn(params):
         shots=sample_shots,
         seed=SEED,
         parameters={"gammas": gammas, "betas": betas},
-    ).result
-    decoded = spin_model.decode(result)
+    )
+    decoded = converter.decode(result)
     energy = decoded.mean_energy
     cost_history.append(energy)
     return energy
@@ -592,9 +593,9 @@ final_result = qm.run(
     shots=sample_shots,
     seed=SEED,
     parameters={"gammas": final_gammas, "betas": final_betas},
-).result
+)
 
-decoded = spin_model.decode(final_result)
+decoded = converter.decode(final_result)
 print(f"Mean energy of the final batch: {decoded.mean_energy:.4f}")
 # 同じコンパイル済みオブジェクトが使われていて、固定したシードが、この角度での
 # 評価のサンプルを再現します。
@@ -702,7 +703,7 @@ plt.show()
 #
 # ### `qaoa_state`を使う
 #
-# ステップ1から4では、QAOA状態を手で組み立てました。`qamomile.stdlib.qaoa_state`は、これを1回の呼び出しで作ります。量子ビットの数、層の数、コストハミルトニアン、角度を受け取り、QAOA状態にある量子ビットを返します。ハミルトニアンはモデルから`spin_model.hamiltonian`として得られるので、辺や係数を1つずつ渡す必要はなくなります。
+# ステップ1から4では、QAOA状態を手で組み立てました。`qamomile.stdlib.qaoa_state`は、これを1回の呼び出しで作ります。量子ビットの数、層の数、コストハミルトニアン、角度を受け取り、QAOA状態にある量子ビットを返します。ハミルトニアンはモデルから`converter.hamiltonian`として得られるので、辺や係数を1つずつ渡す必要はなくなります。
 
 
 # %%
@@ -722,7 +723,7 @@ builtin_program = qm.specialize(
     qaoa_builtin,
     layers=p,
     size=num_nodes,
-    hamiltonian=spin_model.hamiltonian,
+    hamiltonian=converter.hamiltonian,
 )
 
 # %% [markdown]
@@ -737,17 +738,17 @@ result_manual = qm.run(
     shots=sample_shots,
     seed=SEED,
     parameters={"gammas": final_gammas, "betas": final_betas},
-).result
+)
 result_builtin = qm.run(
     exe_builtin,
     on=executor,
     shots=sample_shots,
     seed=SEED,
     parameters={"gammas": final_gammas, "betas": final_betas},
-).result
+)
 
-decoded_manual = spin_model.decode(result_manual)
-decoded_builtin = spin_model.decode(result_builtin)
+decoded_manual = converter.decode(result_manual)
+decoded_builtin = converter.decode(result_builtin)
 print(f"Hand-built mean energy: {decoded_manual.mean_energy:.4f}")
 print(f"Built-in mean energy:   {decoded_builtin.mean_energy:.4f}")
 # 組み込みのプログラムには明示的なR_Zゲートがありません。
@@ -756,13 +757,13 @@ rz_count = qm.resources.logical_operation_count("quantum.rz")
 assert rz_count.identifier not in builtin_study.values
 # 同じシードのとき、ここでは2つの回路が同じサンプルを与えるので、
 # 平均も同じになります。
-assert result_manual.counts == result_builtin.counts
+assert result_manual.result.counts == result_builtin.result.counts
 assert decoded_manual.mean_energy == decoded_builtin.mean_energy
 
 # %% [markdown]
 # ## まとめ
 #
-# このチュートリアルでは、次のことを行いました。
+# このノートブックでは、次のことを行いました。
 #
 # 1. 5頂点のグラフのMaxCutを、`BinaryModel.from_ising`でスピン変数のイジングモデルとして書き、すべての割り当てを試して、大きさ5の厳密な最大カットを求めました。
 # 2. QAOA回路を`@qkernel`関数から組み立てました。一様重ね合わせ、コスト層、ミキサー層、そして3層の回路全体です。
@@ -772,7 +773,7 @@ assert decoded_manual.mean_energy == decoded_builtin.mean_energy
 #
 # ステップ1から4のカーネルは、係数$h_i$と$J_{ij}$を入力として受け取ります。そのため、重み付きのMaxCutや、線形項のあるイジングモデルの回路も作れます。係数を`BinaryModel.from_ising`に渡し、同じカーネルを使ってください。ランプの時間ステップ$\Delta t$は、3-正則グラフのMaxCutから取ったもので、モデルによっては変える必要があるかもしれません。
 #
-# 制約のある問題をJijModelingで書き、より高水準な`QAOAExperiment`で解く例は、[QAOAによるグラフ分割](qaoa_graph_partition)を参照してください。
+# 制約のある問題をJijModelingで書き、より高水準な`QAOAConverter`で解く例は、[QAOAによるグラフ分割](qaoa_graph_partition)を参照してください。
 
 # %% [markdown]
 # (qaoa-maxcut-small-angle-analysis)=

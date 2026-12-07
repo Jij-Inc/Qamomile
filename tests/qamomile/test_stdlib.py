@@ -216,7 +216,7 @@ def nary_tensor_sample() -> qm.Shot[qm.Bits[3]]:
     return qm.measure(qm.concat(first, second, third))
 
 
-def exercise_nary_tensor_backend(*, endpoint: object, seed: int = 0) -> None:
+def exercise_nary_tensor_backend(*, endpoint: object, seed: int | None = 0) -> None:
     """Verify n-ary coherent tuple reassociation on one execution backend."""
 
     assert qm.run(
@@ -486,7 +486,7 @@ def static_product_formula_sample(
     return qm.measure(state)
 
 
-def exercise_variational_backend(*, endpoint: object, seed: int = 0) -> None:
+def exercise_variational_backend(*, endpoint: object, seed: int | None = 0) -> None:
     """Execute QAOA and FQAOA through one backend without target branches."""
 
     qaoa = qm.run(  # type: ignore[arg-type]
@@ -529,7 +529,7 @@ def exercise_static_variational_backend(*, endpoint: object, seed: int = 0) -> N
     assert result.values == {((0,), (1, 0)): 4}
 
 
-def exercise_product_formula_backend(*, endpoint: object, seed: int = 0) -> None:
+def exercise_product_formula_backend(*, endpoint: object, seed: int | None = 0) -> None:
     """Execute one product formula through an unchanged backend adapter."""
 
     result = qm.run(  # type: ignore[arg-type]
@@ -568,7 +568,9 @@ def exercise_static_product_formula_backend(*, endpoint: object, seed: int = 0) 
     assert result.counts == {(1,): 4}
 
 
-def exercise_modular_arithmetic_backend(*, endpoint: object, seed: int = 0) -> None:
+def exercise_modular_arithmetic_backend(
+    *, endpoint: object, seed: int | None = 0
+) -> None:
     """Execute one sample and expectation witness per arithmetic family."""
 
     assert qm.run(  # type: ignore[arg-type]
@@ -741,7 +743,7 @@ def test_first_class_multi_exponentiation_executes_on_reference() -> None:
     assert result.counts == {(1, 1): 1}
 
 
-def exercise_fixed_qpe_backend(*, endpoint: object, seed: int = 0) -> None:
+def exercise_fixed_qpe_backend(*, endpoint: object, seed: int | None = 0) -> None:
     """Execute typed fixed-point QPE sampling and state expectation."""
 
     record = qm.run(  # type: ignore[arg-type]
@@ -789,7 +791,7 @@ def exercise_fixed_qpe_hugr_backend(*, endpoint: object, seed: int = 0) -> None:
     assert expectation.value == -1.0
 
 
-def exercise_windowed_qpe_backend(*, endpoint: object, seed: int = 0) -> None:
+def exercise_windowed_qpe_backend(*, endpoint: object, seed: int | None = 0) -> None:
     """Execute one explicit-window QPE source through a backend endpoint."""
 
     result = qm.run(  # type: ignore[arg-type]
@@ -869,7 +871,7 @@ def exercise_uniformly_controlled_backend(
     ).result.counts == {(1, 0, 1): 4}
 
 
-def exercise_xor_lookup_backend(*, endpoint: object, seed: int = 0) -> None:
+def exercise_xor_lookup_backend(*, endpoint: object, seed: int | None = 0) -> None:
     """Execute coherent lookup through one backend unchanged."""
 
     assert qm.run(  # type: ignore[arg-type]
@@ -880,7 +882,7 @@ def exercise_xor_lookup_backend(*, endpoint: object, seed: int = 0) -> None:
     ).result.counts == {(0, 1, 1, 0): 4}
 
 
-def exercise_sparse_lookup_backend(*, endpoint: object, seed: int = 0) -> None:
+def exercise_sparse_lookup_backend(*, endpoint: object, seed: int | None = 0) -> None:
     """Execute type-safe sparse row/slot access through one backend unchanged."""
 
     assert qm.run(  # type: ignore[arg-type]
@@ -901,7 +903,7 @@ def exercise_sparse_lookup_backend(*, endpoint: object, seed: int = 0) -> None:
     )
 
 
-def exercise_runtime_matrix_backend(*, endpoint: object, seed: int = 0) -> None:
+def exercise_runtime_matrix_backend(*, endpoint: object, seed: int | None = 0) -> None:
     """Execute nested Matrix access through one runtime backend ABI."""
 
     assert qm.run(  # type: ignore[arg-type]
@@ -925,7 +927,7 @@ def exercise_static_matrix_backend(*, endpoint: object, seed: int = 0) -> None:
     ).result.counts == {(1,): 4}
 
 
-def exercise_runtime_qsvt_backend(*, endpoint: object, seed: int = 0) -> None:
+def exercise_runtime_qsvt_backend(*, endpoint: object, seed: int | None = 0) -> None:
     """Execute one compiled QSVT body with a runtime phase Vector."""
 
     assert qm.run(  # type: ignore[arg-type]
@@ -937,7 +939,7 @@ def exercise_runtime_qsvt_backend(*, endpoint: object, seed: int = 0) -> None:
     ).result.counts == {(0, 1): 4}
 
 
-def exercise_deferred_block_backend(*, endpoint: object, seed: int = 0) -> None:
+def exercise_deferred_block_backend(*, endpoint: object, seed: int | None = 0) -> None:
     """Compile one source with two later-selected blocks on each target."""
 
     for encoding, expected in (
@@ -1321,7 +1323,7 @@ def periodic_block_sample() -> qm.Shot[qm.Bits[4]]:
     return qm.measure(periodic_block_state())
 
 
-def exercise_pauli_block_backend(*, endpoint: object, seed: int = 0) -> None:
+def exercise_pauli_block_backend(*, endpoint: object, seed: int | None = 0) -> None:
     """Sample and estimate the functional Pauli producer on one backend."""
 
     assert qm.run(  # type: ignore[arg-type]
@@ -1343,7 +1345,7 @@ def exercise_pauli_block_backend(*, endpoint: object, seed: int = 0) -> None:
 def exercise_functional_block_producers_backend(
     *,
     endpoint: object,
-    seed: int = 0,
+    seed: int | None = 0,
 ) -> None:
     """Execute generic projected and periodic producers on one backend."""
 
@@ -1373,7 +1375,7 @@ def exercise_runtime_amplitude_backend(
     *,
     endpoint: object,
     target: object,
-    seed: int = 0,
+    seed: int | None = 0,
 ) -> None:
     """Compile once and exercise aggregate runtime coordinates on one backend."""
 
@@ -1869,15 +1871,13 @@ def _gf2_product(left: int, right: int, *, width: int, modulus: int) -> int:
 
 
 def register_modulus_case(
-    seed: int,
+    width: int,
+    modulus: int,
+    addend: int,
+    target: int,
 ) -> tuple[qm.QKernel, tuple[int, ...]]:
-    """Build one seeded register-modulus sample case."""
+    """Build a register-modulus sample case and its expected output bits."""
 
-    generator = random.Random(seed)
-    width = generator.choice((1, 2, 3))
-    modulus = generator.randrange(1, 1 << width)
-    addend = generator.randrange(modulus)
-    target = generator.randrange(modulus)
     transform = add_register_modulo(width=width)
     total = 3 * width + 3
     input_bits = (
@@ -1908,16 +1908,19 @@ def register_modulus_case(
     return sample, output_bits
 
 
-def exercise_register_modulus_backend(*, endpoint: object, seed: int = 0) -> None:
-    """Execute one retained-modulus sample witness."""
+def exercise_register_modulus_backend(
+    *, endpoint: object, seed: int | None = 0
+) -> None:
+    """Cover one- and two-bit sums and wraparound independently of simulator seeds."""
 
-    sample, expected = register_modulus_case(seed)
-    assert qm.run(  # type: ignore[arg-type]
-        sample,
-        on=endpoint,
-        shots=4,
-        seed=seed,
-    ).result.counts == {expected: 4}
+    for width, modulus, addend, target in ((1, 1, 0, 0), (2, 2, 0, 1), (2, 3, 2, 2)):
+        sample, expected = register_modulus_case(width, modulus, addend, target)
+        assert qm.run(  # type: ignore[arg-type]
+            sample,
+            on=endpoint,
+            shots=4,
+            seed=seed,
+        ).result.counts == {expected: 4}
 
 
 def test_imported_stdlib_functions_are_statically_linked() -> None:
@@ -2693,6 +2696,33 @@ def test_regev_factoring_validates_the_finite_gaussian_domain() -> None:
             coordinate_width=21,
             radius=float(1 << 19),
         )
+
+
+def test_native_regev_gaussian_matches_direct_amplitudes() -> None:
+    """The emitted preparation agrees with the direct four-entry Gaussian."""
+    from qamomile.stdlib.shor import _regev_preparation
+    from qamomile.stdlib.state_preparation import _amplitude_encoding_from_coordinates
+
+    radius = 1.25
+    squared, target_width, angles = _regev_preparation(
+        bases=(2,), modulus=5, coordinate_width=2, radius=radius
+    )
+    assert squared == (4,)
+    assert target_width == 3
+    window = _amplitude_encoding_from_coordinates(angles)
+    direct = amplitude_encoding(
+        tuple(math.exp(-math.pi * ((index - 2) / radius) ** 2) for index in range(4))
+    )
+
+    @qm.qkernel
+    def roundtrip() -> qm.Shot[qm.Bits[2]]:
+        """Apply the migrated Gaussian and invert an independent preparation."""
+        state = window(qm.qubits(2))
+        return qm.measure(qm.adjoint(direct, state))
+
+    assert qm.run(roundtrip, on=qm.Reference(), shots=4, seed=2).result.counts == {
+        (0, 0): 4,
+    }
 
 
 def test_shor_order_finding_retains_semantic_modular_power_in_symbolic_ir() -> None:

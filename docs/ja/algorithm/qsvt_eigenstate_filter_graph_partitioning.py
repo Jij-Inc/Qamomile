@@ -21,11 +21,11 @@
 #
 # # QSVT Filteringによるグラフ分割問題の求解
 #
-# 本チュートリアルでは、Quantum Singular Value Transform(QSVT)を使って、与えられたハミルトニアンの基底エネルギーを求め、グラフ分割問題を解く方法を説明します。
+# 本ノートブックでは、Quantum Singular Value Transform(QSVT)を使って、与えられたハミルトニアンの基底エネルギーを求め、グラフ分割問題を解く方法を説明します。
 #
 # Lin and Tongの基底エネルギーアルゴリズム{cite:p}`10.48550/arXiv.2002.12508`は、*フィルタリング*によってコストハミルトニアンの最小固有値を求めます。閾値パラメータ$\mu$を1つ決めると、Linear Combination of Unitaries(LCU)によって$H - \mu I$のブロックエンコーディングを構築できます。さらにsign関数のQSVT近似を用いて、閾値パラメータ$\mu$の片側にある固有空間へのprojectorを作ります。post-selectionを通過したショットの割合が、$\mu$をどちらへ動かせばよいかを古典的な二分探索に伝えます。
 #
-# 本チュートリアルでは、この手順をグラフ分割問題に適用し、ブロックエンコーディングの構築、単一の閾値での評価、二分探索による基底エネルギーの推定までを示します。
+# 本ノートブックでは、この手順をグラフ分割問題に適用し、ブロックエンコーディングの構築、単一の閾値での評価、二分探索による基底エネルギーの推定までを示します。
 
 # %%
 # Install the latest Qamomile through pip!
@@ -39,9 +39,10 @@ import matplotlib.pyplot as plt
 import networkx as nx
 import numpy as np
 
-from qamomile.optimization import OMMXProblem, QSVTEigenstateFilterExperiment
+import qamomile as qm
+from qamomile.optimization import QSVTEigenstateFilterConverter
 from qamomile.qiskit import Aer
-from qamomile.stdlib import synthesize_sign_filter
+from qamomile.stdlib import estimate_success, synthesize_sign_filter
 
 docs_test_mode = os.environ.get("QAMOMILE_DOCS_TEST") == "1"
 SEED = 42
@@ -49,7 +50,7 @@ SEED = 42
 # %% [markdown]
 # ## 問題設定
 #
-# グラフ分割は、頂点を同じ大きさの2つのグループへ分けながら、切断される辺の数をできるだけ少なくする問題です。ここでは等サイズ制約のもとで切断辺数を最小化します。この制約は`OMMXProblem.from_instance`がペナルティ項として目的関数に取り込みます。
+# グラフ分割は、頂点を同じ大きさの2つのグループへ分けながら、切断される辺の数をできるだけ少なくする問題です。ここでは等サイズ制約のもとで切断辺数を最小化します。この制約は、OMMXのペナルティ法を明示的に適用し、重み1で目的関数に加えます。
 #
 # グラフ分割問題そのものの詳細は[QAOAによるグラフ分割](qaoa_graph_partition)を参照してください。
 
@@ -139,15 +140,17 @@ instance = problem.eval(instance_data)
 # %% [markdown]
 # ## Qamomileによる実装
 #
-# Qamomileは、上で説明した固有状態フィルタリングのアルゴリズムを`qamomile.optimization.qsvt_eigenstate_filter`の`QSVTEigenstateFilterExperiment`として提供しています。`OMMXProblem.from_instance`で問題インスタンスをモデルに変換し、元の制約ペナルティを保持します。`synthesize_sign_filter`でフィルタを合成します。実験は問題ハミルトニアンのブロックエンコーディングの構築、probe回路の組み立て、そして測定サンプルのpost-selectionとデコードまでを行うため、手順全体を問題インスタンスから実行できます。以下ではまずこれを使って閾値を1つ試し、次に実験が組み立てる構成要素を順に見て、最後に二分探索を実行します。
+# OMMXで等サイズ制約に重み1のペナルティを付けてから、変換した問題を `QSVTEigenstateFilterConverter` に渡します。重みを1にすることで、この例で使うスペクトルが決まります。各閾値の回路を `conv.program` で取り出し、成功した測定を `conv.decode(record)` でOMMXの解集合へ戻します。ペナルティを含まないカット数は変換前の問題で評価します。
 #
 # ただし内部のパラメータの多くが解の品質を左右するため、以下ではそれぞれのパラメータと選び方を説明します。
 #
 # イジングハミルトニアンの定数項はブロックエンコーディングから除いてあります。この手法の性能は正規化定数$\alpha$に依存しており、恒等演算子の項はこの値を大きくしてしまうためです。一方で定数のオフセットはすべての固有値を等しくずらすだけなので、どの状態が最良かは変わりません。`normalization`($\alpha$)と`energy_offset`($c$)の2つが揃ってスペクトルの範囲を与え、閾値はこの区間のなかから選ぶことになります。
 
 # %%
-optimization_problem = OMMXProblem.from_instance(instance)
-model = optimization_problem.model
+parametric = instance.uniform_penalty_method()
+prepared = parametric.with_parameters({parametric.parameters[0].id: 1.0})
+conv = QSVTEigenstateFilterConverter(prepared)
+model = conv.model
 spin = model.to_ising()
 energy_offset = float(spin.constant)
 normalization = sum(abs(coeff) for coeff in spin.coefficients.values())
@@ -178,12 +181,14 @@ assert low <= energies.min() and energies.max() <= high
 # %% [markdown]
 # ### 閾値を1つ試す
 #
-# `QSVTEigenstateFilterExperiment`は$\mu$を回路に埋め込むため、閾値ごとに個別のコンパイルが必要です。正の`scale`で合成したフィルタは$\mu$より下の固有空間を残します。これは最小固有値(基底エネルギー)を探索したい場合に必要な向きです。
+# `QSVTEigenstateFilterConverter`は$\mu$を回路に埋め込むため、閾値ごとに個別のコンパイルが必要です。正の`scale`で合成したフィルタは$\mu$より下の固有空間を残します。これは最小固有値(基底エネルギー)を探索したい場合に必要な向きです。
+#
+# 閾値には、定数項を含めた `conv.model` の最小化エネルギーを指定します。例えばOMMXの元の目的が $10+x$ の最大化なら、回路で使うエネルギーは $-10-x$ です。元の目的関数値が $10.5$ を超える解を選ぶには `mu=-10.5` と指定します。
 #
 # `degree`と`delta`は対で決まります。`delta`は多項式の遷移領域の幅を定め、`degree`はChebyshev展開の次数で、その遷移を表現できるだけ大きくとる必要があります。
 #
 # :::{note}
-# 指定しない場合、`degree`と`delta`には実験がデフォルト値を設定します。
+# 指定しない場合、`degree`と`delta`には既定値を使います。
 # :::
 #
 # 分解能は次の式で与えられます。
@@ -213,10 +218,9 @@ print(
 
 def probe(mu, shots=SHOTS):
     """Estimate the fraction of the spectrum below `mu`."""
-    experiment = QSVTEigenstateFilterExperiment(
-        model, mu=mu, polynomial=probe_polynomial
-    )
-    return experiment.run(on=backend, shots=shots, seed=SEED).success_probability
+    program = conv.program(mu=mu, polynomial=probe_polynomial)
+    record = qm.run(program, on=backend, shots=shots, seed=SEED)
+    return estimate_success(record.result).probability
 
 
 # Two of the 64 states sit at the ground energy, so the predicate saturates at
@@ -235,12 +239,12 @@ if not docs_test_mode:
 # %% [markdown]
 # パラメータから定まる多項式近似に対応する位相因子の計算には、外部ライブラリの`pyqsp`を使っています。Rust側が位相列の応答を独立に計算し、実装される実多項式と目標多項式の誤差を検証します。この検証が保証するのは多項式の実装誤差であり、不連続なsign関数に対する近似誤差ではありません。
 #
-# 実験はprojectorの量子回路を構築します。その回路を`run`で実行し、結果の`success_probability`から成功確率を求めます。(上の厳密計算は精度を確認するための参照値です)
+# Converterが射影演算子の量子回路を構築します。その回路を`run`で実行し、結果の`estimate_success(record.result).probability`から成功確率を求めます。(上の厳密計算は精度を確認するための参照値です)
 
 # %% [markdown]
 # ### 構成要素
 #
-# 実験は3つの回路を入れ子に合成します。
+# Converterは3つの回路を入れ子に合成します。
 
 # %% [markdown]
 # #### 1. ブロックエンコーディング $U$
@@ -367,12 +371,10 @@ print(
     f"decode filter: degree={DECODE_DEGREE}, delta={DECODE_DELTA} -> {len(decode_polynomial.phases.phases)} phases"
 )
 
-decode_experiment = QSVTEigenstateFilterExperiment(
-    model, mu=x_upper, polynomial=decode_polynomial
-)
-run = decode_experiment.run(on=backend, shots=FINAL_SHOTS, seed=SEED)
-result = run.execution.result
-sampleset = run.samples
+program = conv.program(mu=x_upper, polynomial=decode_polynomial)
+record = qm.run(program, on=backend, shots=FINAL_SHOTS, seed=SEED)
+result = record.result
+sampleset = conv.decode(record)
 assert result.shots == FINAL_SHOTS
 assert sum(result.counts.values()) == FINAL_SHOTS
 best = None
@@ -380,27 +382,23 @@ if sampleset is None:
     assert docs_test_mode
     print("No accepted samples in the smoke run")
 else:
-    kept = sampleset.total_occurrences
-    optimal = sum(
-        sample.occurrences
-        for sample in sampleset.samples
-        if np.isclose(sample.energy, ground_energy)
-    )
+    summary = sampleset.summary
+    kept = len(summary)
+    optimal = np.isclose(summary["objective"], ground_energy).sum()
     print(
         f"kept {kept} of {result.shots} shots, {optimal / kept:.1%} at the ground energy"
     )
+    assert kept == estimate_success(result).successes
+    if any(sampleset.feasible.values()):
+        best = sampleset.best_feasible.decision_variables_df["value"].to_dict()
+        side = sorted(v for v, bit in best.items() if bit == 1)
+        cut = instance.evaluate(best).objective
+        print(f"best feasible partition: {side} | cut={cut}")
 
-    best = max(sampleset.samples, key=lambda sample: sample.occurrences).values
-    side = sorted(v for v, bit in best.items() if bit == 1)
-    cut = sum(1 for u, v in edge_list if best[u] != best[v])
-    print(f"most sampled partition: {side} | cut={cut}")
-
-    assert all(
-        sample.energy == model.energy(sample.values) for sample in sampleset.samples
-    )
     if not docs_test_mode:
         assert optimal / kept > 0.85
-        assert cut == 3 and len(side) == num_nodes // 2
+        assert best is not None and cut == 3 and len(side) == num_nodes // 2
+
 
 # %%
 # Draw the recovered partition on the same layout as the input graph: node
@@ -434,6 +432,6 @@ if best is not None:
 #
 # 本notebookでは次のことを行いました。
 #
-# - `QSVTEigenstateFilterExperiment`を使ってグラフ分割問題のインスタンスをend-to-endで解き、三角柱グラフの一意な最適分割を復元しました。
+# - `QSVTEigenstateFilterConverter`を使ってグラフ分割問題のインスタンスをend-to-endで解き、三角柱グラフの一意な最適分割を復元しました。
 # - このアルゴリズムが確率的である理由を確認しました。$P_\mu = (I - R)/2$はユニタリではないためHadamard testで実現され、すべてのショットをprobe、実部を取り出す量子ビット、元のsignalレジスタでpost-selectする必要があります。
 # - すべてのパラメータが、正規化されたギャップ$\Delta = \min_i |E_i - \mu| / \alpha'$という1つの数値に帰着することを見ました。イジングの定数項をブロックエンコーディングから除くことが重要なのも、`normalization`と`energy_offset`が対で報告されるのも、このためです。

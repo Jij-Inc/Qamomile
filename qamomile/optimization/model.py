@@ -30,7 +30,11 @@ _RealInput: TypeAlias = int | float
 
 @dataclass(frozen=True, slots=True)
 class DecodedSample:
-    """One unique decoded assignment and its observed multiplicity."""
+    """One decoded assignment, its model energy and its occurrence count.
+
+    A sampled assignment carries its measured count. An assignment inferred
+    from one vector of expectations has one occurrence.
+    """
 
     assignment: tuple[tuple[int, int], ...]
     energy: float

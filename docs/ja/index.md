@@ -124,7 +124,7 @@ Qamomileをインストールし、Qiskit、Cirq、QURI Parts、CUDA-Q、Braket�
 :::{card}
 :header: **チュートリアル**
 :link: tutorial/index.md
-型付き関数、関数型の量子値、パラメータ、リソース、実行、target向けトランスパイルを順に学べます。
+型付き関数、関数型の量子値、パラメータ、リソース、実行を学べます。
 :::
 
 :::{card}
@@ -150,7 +150,7 @@ QAOAやVQEなどの量子アルゴリズムを、Qamomileで実装して実行�
 :::{card}
 :header: **使い方**
 :link: usage/index.md
-`BinaryModel`など、個別モジュールの使い方を目的別に確認できます。
+`BinaryModel`など、個別の機能を詳しく解説するガイドです。
 :::
 
 :::{card}

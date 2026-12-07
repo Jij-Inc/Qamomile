@@ -20,7 +20,7 @@
 #
 # # Using OMMX Quantum Benchmarks: Implementing and Benchmarking Quantum Algorithms with Qamomile
 #
-# This tutorial shows how to run a Qamomile quantum algorithm on a problem
+# This notebook shows how to run a Qamomile quantum algorithm on a problem
 # from a public benchmark dataset and compare its solution quality with a
 # classical solver in the same workflow.
 #
@@ -29,12 +29,10 @@
 # [OMMX Quantum Benchmarks](https://jij-inc.github.io/OmmxQuantumBenchmarks/en/)
 # dataset, and compare the result with the classical SCIP solver
 # accessed through the [`ommx-pyscipopt-adapter`](https://ommx-en-book.readthedocs.io/en/latest/user_guide/supported_ommx_adapters.html).
-# Because both the QAOA path and the SCIP path consume the *same*
-# `ommx.v1.Instance`, the main difference is the algorithm itself. This
-# makes the comparison direct.
+# Both paths report the objective from the same OMMX benchmark problem.
 
 # %%
-# Install the additional packages used in this tutorial.
+# Install the additional packages used in this notebook.
 # # !pip install "qamomile[qiskit]" ommx-quantum-benchmarks ommx-pyscipopt-adapter matplotlib scipy
 
 # %%
@@ -62,7 +60,7 @@ from qiskit_aer.primitives import EstimatorV2
 from scipy.optimize import minimize
 
 import qamomile as qm
-from qamomile.optimization import BinaryModel
+from qamomile.optimization import QAOAConverter
 
 # %% [markdown]
 # ## What is OMMX Quantum Benchmarks?
@@ -144,6 +142,7 @@ print(f"OMMX variables:    {instance.num_variables}")
 print(f"OMMX constraints:  {instance.num_constraints}")
 print(f"Reference E(s):    {reference_solution.objective}")
 print(f"Reference feasible: {reference_solution.feasible}")
+assert instance.num_variables == 25
 
 # %% [markdown]
 # The bundled reference solution gives the known optimum
@@ -155,29 +154,28 @@ print(f"Reference feasible: {reference_solution.feasible}")
 #
 # We build the QAOA circuit from scratch with `@qm.qkernel`, following the recipe in
 # [QAOA for MaxCut: Building the Circuit from Scratch](../algorithm/qaoa_maxcut).
-# Refer to that tutorial for the gate-by-gate derivation; here we
+# Refer to that notebook for the gate-by-gate derivation; here we
 # focus on the implementation.
 
 
 # %% [markdown]
 # ### Spin model from the OMMX instance
 #
-# We extract the QUBO with `Instance.to_qubo()` and express each binary
-# variable as $x_i=(1-Z_i)/2$. To normalize the energy scale, we divide
-# the resulting spin coefficients and constant by the largest absolute
-# nonconstant coefficient (10,028 for `labs005`).
+# Ten declared variables are absent from the benchmark objective and constraints.
+# Fix them to zero in an OMMX copy so the circuit needs only 15 qubits.
+# `QAOAConverter` keeps those values for final decoding. We normalize its spin
+# model by the largest absolute nonconstant coefficient (10,028 for `labs005`).
 
 
 # %%
-# `Instance.to_qubo()` mutates the instance (it absorbs constraints into
-# the objective via the penalty method). Round-trip through bytes to keep
-# the caller's instance untouched.
-instance_for_qubo = ommx.v1.Instance.from_bytes(instance.to_bytes())
-qubo, qubo_constant = instance_for_qubo.to_qubo()
-binary_model = BinaryModel.from_hubo(qubo, qubo_constant)
-spin_model = binary_model.to_ising().normalize_by_abs_max()
+unused_ids = instance.decision_variable_analysis().irrelevant()
+prepared = instance.partial_evaluate(dict.fromkeys(unused_ids, 0))
+converter = QAOAConverter(prepared)
+spin_model = converter.model.to_ising().normalize_by_abs_max()
 num_qubits = spin_model.num_variables
 print(f"QAOA qubits: {num_qubits}")
+assert len(unused_ids) == 10
+assert num_qubits == 15
 
 # %% [markdown]
 # ### Cost Hamiltonian
@@ -377,31 +375,20 @@ plt.show()
 
 
 # %%
-def evaluate_with_ommx(
-    result: qm.SampleResult, model: BinaryModel, ommx_instance: ommx.v1.Instance
-) -> ommx.v1.SampleSet:
-    """Score each measured bitstring in the original OMMX variable order."""
-    samples = ommx.v1.Samples({})
-    next_id = 0
-    for row in model.decode(result).samples:
-        ids = list(range(next_id, next_id + row.occurrences))
-        samples.append(ids, ommx.v1.State(dict(row.assignment)))
-        next_id += row.occurrences
-    return ommx_instance.evaluate_samples(samples)
-
-
 final_shots = 1 if docs_test_mode else 4096
-final_result = qm.run(
+final_record = qm.run(
     sampling, on=endpoint, parameters=angles(res.x), shots=final_shots, seed=SEED
-).result
-qaoa_sample_set = evaluate_with_ommx(final_result, binary_model, instance)
+)
+qaoa_sample_set = converter.decode(final_record)
 
 qaoa_summary = qaoa_sample_set.summary
 qaoa_best = qaoa_sample_set.best_feasible
 qaoa_best_E = int(round(qaoa_best.objective))
 ref_E = int(reference_solution.objective)
 
+assert isinstance(qaoa_sample_set, ommx.v1.SampleSet)
 assert len(qaoa_summary) == final_shots
+assert instance.evaluate(qaoa_best.state).objective == qaoa_best.objective
 
 print(f"Shots:                {len(qaoa_summary)}")
 print(f"QAOA best objective:  {qaoa_best_E}")
@@ -504,13 +491,12 @@ print(
 # %% [markdown]
 # ## Summary
 #
-# In this tutorial we:
+# In this notebook we:
 #
 # 1. Loaded a LABS instance straight from the OMMX Quantum Benchmarks
 #    dataset as an `ommx.v1.Instance`.
-# 2. Extracted the QUBO with `Instance.to_qubo()`, normalized its spin
-#    coefficients, and ran a hand-written Qamomile QAOA circuit on local
-#    Qiskit Aer for both exact energy evaluation and final sampling.
+# 2. Prepared a 15-qubit spin model, ran a hand-written QAOA circuit on
+#    local Qiskit Aer, and decoded its measurements into an OMMX sample set.
 # 3. Compared the QAOA output (best shot, hit rate, sampling
 #    distribution) against SCIP via
 #    `ommx_pyscipopt_adapter.OMMXPySCIPOptAdapter.solve` on the same

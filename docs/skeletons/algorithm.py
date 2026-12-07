@@ -28,7 +28,11 @@
 
 # %%
 # Put every import used by the notebook here.
+import os
+
 # import qamomile as qm
+
+docs_test_mode = os.environ.get("QAMOMILE_DOCS_TEST") == "1"
 
 # %% [markdown]
 # ## Background
@@ -60,6 +64,9 @@
 # %%
 # Define the Qamomile implementation here.
 
+# %% [markdown]
+# Name the feature of the circuit the reader can check in the diagram.
+
 # %%
 # Draw or inspect the Qamomile circuit here when useful.
 
@@ -69,7 +76,11 @@
 # Optional. Compare the execution result with the reference behavior.
 
 # %%
-# Execute the implementation and assert the important result properties.
+# Run the example, display the result, and assert the expected properties.
+
+# %% [markdown]
+# Pick a value or trend in the output. Explain how it compares with the
+# expected behavior and what that tells the reader about this run.
 
 # %% [markdown]
 # ## Qamomile Built-ins

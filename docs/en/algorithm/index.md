@@ -4,7 +4,7 @@ slug: algorithm
 
 # Algorithms
 
-Quantum algorithms implemented with Qamomile, with checks for their results.
+Each page explains one quantum algorithm or one application of it: what it does, when it is useful, how accurate it is, and how to implement it with Qamomile. The pages assume that you have read the [Tutorials](../tutorial/index.md) and know the basics of the application domain, such as what an objective value is in optimization. Most derivations and detailed theory are left to the cited literature. Results are shown as examples of running the implementation.
 
 ::::{grid} 1 1 1 1
 
@@ -21,6 +21,12 @@ Simulate Rabi oscillations with a Suzuki product formula and compare the result 
 :::
 
 :::{card}
+:header: **qDRIFT: Randomized Time Evolution**
+:link: qdrift.ipynb
+Simulate Rabi oscillations with qDRIFT, choose steps from a target error, and compare measurements with ideal evolution as the step and circuit counts change. Compare the distance between the circuit-averaged measurement distribution and the ideal distribution with the original paper's bound.
+:::
+
+:::{card}
 :header: **Hybrid Quantum Neural Network**
 :link: hybrid_qnn
 Combine a quantum circuit with PyTorch and train it using parameter-shift gradients.
@@ -34,7 +40,7 @@ Prepare a quantum state from classical amplitudes and verify its measurement pro
 
 :::{card}
 :header: **Quantum Fourier Transform (QFT)**
-:link: qft
+:link: qft.ipynb
 Implement QFT from scratch and with the built-in `qft`, then compare their frequency estimates and examine the required gate count.
 :::
 
@@ -58,7 +64,7 @@ Encode a 20-variable MaxCut problem with three qubits and recover a partition fr
 
 :::{card}
 :header: **Portfolio Optimization with Pauli Correlation Encoding**
-:link: portfolio_PCE
+:link: portfolio_pce
 Recursively partition a correlation graph of 30 assets with PCE, select one asset per cluster, and compare the portfolio with an equal-weight baseline.
 :::
 
@@ -94,7 +100,7 @@ Sample trial states, construct their subspace Hamiltonian, and solve for a varia
 
 :::{card}
 :header: **Quantum Singular Value Transformation (QSVT)**
-:link: qsvt
+:link: qsvt.ipynb
 Block encode a non-Hermitian matrix, apply a degree-two singular-value polynomial, verify the projected matrix, and estimate logical resources.
 :::
 
@@ -132,6 +138,12 @@ Build a four-qubit molecular Hamiltonian, estimate energies with `Estimator`, an
 :header: **ADAPT-VQE**
 :link: adapt_vqe
 Improved version of VQE that constructs the ansatz by adaptively adding operators.
+:::
+
+:::{card}
+:header: **Warm-Starting QAOA**
+:link: warm_starting_qaoa.ipynb
+Prepare a relaxation-informed initial state and a matching mixer so QAOA can reach lower energies.
 :::
 
 ::::

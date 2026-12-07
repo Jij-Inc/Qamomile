@@ -1,12 +1,14 @@
-"""Quantum-agnostic optimization models and experiment boundaries.
+"""Quantum optimization converters for binary polynomials and OMMX SDK 2.
 
-This package consumes Qamomile's public observable and execution values. It
-does not participate in source compilation or backend lowering, so problem
-normalization and result decoding remain usable without an SDK backend.
+Construct a converter from a problem, obtain a program and run it with the
+usual Qamomile execution API. Decode its measurements or observable
+expectations with the same converter. The caller controls problem formulation,
+classical optimization and execution.
 """
 
-from .fqaoa import CompiledFQAOAExperiment, FQAOAExperiment
-from .gas import CompiledGASExperiment, GASExperiment
+from .converter import Converter
+from .fqaoa import FQAOAConverter
+from .gas import GASConverter
 from .local_search import LocalSearch, LocalSearchMethod
 from .model import (
     BinaryDomain,
@@ -16,44 +18,27 @@ from .model import (
     SpinDomain,
     VarType,
 )
-from .ommx import OMMXEvaluation, OMMXProblem
-from .pce import PauliCorrelationEncoding
-from .qaoa import (
-    CompiledQAOAExperiment,
-    OptimizationExperimentIdentity,
-    OptimizationRun,
-    QAOAExperiment,
-)
-from .qrac import QRACEncoding, QRACVariant
-from .qsvt_eigenstate_filter import (
-    CompiledQSVTEigenstateFilterExperiment,
-    QSVTEigenstateFilterExperiment,
-    QSVTFilterRun,
-)
+from .pce import PCEConverter
+from .qaoa import QAOAConverter
+from .qrao import QRACEncoding, QRACVariant, QRAOConverter
+from .qsvt_eigenstate_filter import QSVTEigenstateFilterConverter
 
 __all__ = [
     "BinaryDomain",
     "BinaryModel",
-    "CompiledFQAOAExperiment",
-    "CompiledGASExperiment",
-    "CompiledQAOAExperiment",
-    "CompiledQSVTEigenstateFilterExperiment",
+    "Converter",
     "DecodedSample",
     "DecodedSamples",
-    "FQAOAExperiment",
-    "GASExperiment",
+    "FQAOAConverter",
+    "GASConverter",
     "LocalSearch",
     "LocalSearchMethod",
-    "OptimizationExperimentIdentity",
-    "OptimizationRun",
-    "OMMXEvaluation",
-    "OMMXProblem",
-    "PauliCorrelationEncoding",
-    "QAOAExperiment",
+    "PCEConverter",
+    "QAOAConverter",
     "QRACEncoding",
     "QRACVariant",
-    "QSVTEigenstateFilterExperiment",
-    "QSVTFilterRun",
+    "QRAOConverter",
+    "QSVTEigenstateFilterConverter",
     "SpinDomain",
     "VarType",
 ]

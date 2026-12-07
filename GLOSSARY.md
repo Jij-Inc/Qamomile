@@ -53,3 +53,22 @@ _Avoid_: Shot count, launch parameter
 **Per-shot resource estimate**:
 The work required by one trial, possibly expressed as a function of its logical shot index. It does not automatically sum the work of every requested trial.
 _Avoid_: Total invocation resources
+
+## Optimization
+
+**Converter**
+Connects one problem to a method's quantum program and interprets observations
+from the program in that problem's variables. The caller chooses how to run it.
+
+**Active constraint**
+A condition the input asks the solver to enforce. OMMX can retain a condition
+for feasibility reporting after a user moves it into the objective as a penalty.
+
+**Candidate**
+One inferred assignment, such as the spins obtained from the signs of measured
+observable expectations.
+
+**Occurrence count**
+The number of times an assignment is represented in a decoded result.
+A sampled assignment counts once for every measurement that yields it. One **candidate**
+inferred from a vector of expectations counts once.

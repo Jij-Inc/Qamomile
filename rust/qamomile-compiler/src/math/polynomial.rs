@@ -1,7 +1,7 @@
 //! Canonical arbitrary-precision-variable BINARY and SPIN polynomials.
 
 mod integer;
-pub use integer::{ExactBinaryEncoding, IntegerEncodingError, MAX_EXACT_GAS_BITS};
+pub use integer::{GasIntegerEncoding, GasQuantization, IntegerEncodingError, MAX_EXACT_GAS_BITS};
 
 use std::collections::{BTreeMap, BTreeSet};
 

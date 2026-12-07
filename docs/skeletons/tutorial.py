@@ -29,7 +29,11 @@
 
 # %%
 # Put every import used by the notebook here.
+import os
+
 # import qamomile as qm
+
+docs_test_mode = os.environ.get("QAMOMILE_DOCS_TEST") == "1"
 
 # %% [markdown]
 # ## Goal
@@ -59,11 +63,15 @@
 # %% [markdown]
 # ## Run
 #
-# Execute the example with one supported engine or local executor. Keep the
+# Run the example on one local execution endpoint with `qm.run(...)`. Keep the
 # runtime small enough for docs tests.
 
 # %%
-# Transpile, execute, and assert the result shape or key values here.
+# Run the example with `qm.run(...)`, display the result, and assert its shape or key values.
+
+# %% [markdown]
+# Point to the part of the output that shows whether the example achieved
+# the goal stated at the start of the tutorial.
 
 # %% [markdown]
 # ## Summary

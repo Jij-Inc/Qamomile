@@ -399,14 +399,17 @@ def test_closed_plan_uses_existing_backend_transport(backend):
 
         endpoint = QurationLocal()
     source = program("independent")
-    record = qm.run(source, on=endpoint, shots=64)
+    seed = 7 if backend == "quration" else None
+    record = qm.run(source, on=endpoint, shots=64, seed=seed)
     assert set(record.result.values) == {(False, False), (True, True)}
     assert record.result.shots == 64
     assert (
         dict(record.result.execution_statistics.entries)["physical_segment_shots"]
         == 128
     )
-    branched = qm.run(program("branched_measurements"), on=endpoint, shots=64)
+    branched = qm.run(
+        program("branched_measurements"), on=endpoint, shots=64, seed=seed
+    )
     assert set(branched.result.values) == {(False, False), (True, True)}
     assert branched.result.shots == 64
     reference = qm.run(source, on=qm.Reference(), shots=64, seed=7)

@@ -27,9 +27,9 @@
 # | --- | --- | --- |
 # | 1. Formulate | Define variables, an objective function, and constraints | JijModeling's `problem` |
 # | 2. Instantiate | Supply the graph and number of colors | `problem.eval()` |
-# | 3. Conversion | Convert the problem into a QAOA circuit | `OMMXProblem`, `QAOAExperiment` |
+# | 3. Conversion | Convert the problem into a QAOA circuit | `uniform_penalty_method()`, `QAOAConverter` |
 # | 4. Solve | Compute expectation values and adjust parameters | `EstimatorV2`, `minimize()` |
-# | 5. Decode | Recover color assignments from measurement results | `OMMXProblem.evaluate()` |
+# | 5. Decode | Recover color assignments from measurement results | `QAOAConverter.decode()` |
 #
 # We then compare QAOA with classical solvers and benchmark them as the number of vertices increases.
 # QAOA expectation values and final measurements are simulated on a classical computer.
@@ -56,7 +56,7 @@ from qiskit_aer.primitives import EstimatorV2
 from scipy.optimize import minimize
 
 import qamomile as qm
-from qamomile.optimization import OMMXProblem, QAOAExperiment
+from qamomile.optimization import QAOAConverter
 from qamomile.qiskit import bind_circuit, load_circuit
 
 docs_test_mode = os.environ.get("QAMOMILE_DOCS_TEST") == "1"
@@ -170,7 +170,7 @@ assert len(instance.constraints) == graph.number_of_nodes()
 # ## 3. Convert the Problem into a QAOA Circuit
 #
 # **QUBO** (quadratic unconstrained binary optimization) minimizes a quadratic expression in binary variables without explicit constraints.
-# `OMMXProblem.from_instance()` adds penalties for constraint violations to the original objective and converts the problem into a QUBO. `to_ising()` then converts it into an Ising model. Our QUBO is
+# OMMX's `uniform_penalty_method()` adds penalties for constraint violations to the original objective. Setting the penalty weight gives a QUBO instance. Our QUBO is
 #
 # $$
 # F(x)=f(x)+A\sum_{v=0}^{N-1}\left(\sum_{c=0}^{K-1}x_{v,c}-1\right)^2.
@@ -183,21 +183,25 @@ assert len(instance.constraints) == graph.number_of_nodes()
 # The optimal solution of the QUBO therefore also satisfies the constraints.
 #
 # Substituting $x=(1-z)/2$ replaces binary variables with spin variables $z\in\{+1,-1\}$, giving an Ising model.
-# Using the corresponding cost Hamiltonian, `QAOAExperiment(..., layers=1).compile(...)` creates a single-layer QAOA circuit.
+# `QAOAConverter(qubo_instance)` reads the QUBO as a model of binary variables, and `to_ising()` performs this substitution.
+# Using the corresponding cost Hamiltonian, `QAOAConverter(spin_model).program(layers=1)` creates a single-layer QAOA circuit, and `qm.compile(...)` compiles it for the simulator.
 # This model needs no auxiliary variables, so the qubit count equals the number of binary variables: $NK=12$.
 #
 # `normalize_by_abs_max()` normalizes the coefficients by dividing them all by the same positive constant. This leaves the bit strings with minimum energy unchanged.
+# The normalized circuit keeps the same qubit order, so `converter` can still decode its measurements in Section 5.
 # `qm.qiskit.Aer()` sets up execution on the Qiskit Aer simulator.
 
 # %%
 penalty_weight = graph.number_of_edges() + 1
-optimization_problem = OMMXProblem.from_instance(
-    instance, uniform_penalty_weight=penalty_weight
+parametric = instance.uniform_penalty_method()
+qubo_instance = parametric.with_parameters(
+    {parametric.parameters[0].id: penalty_weight}
 )
-spin_model = optimization_problem.model.to_ising().normalize_by_abs_max()
+converter = QAOAConverter(qubo_instance)
+spin_model = converter.model.to_ising().normalize_by_abs_max()
 
 endpoint = qm.qiskit.Aer()
-qaoa = QAOAExperiment(spin_model, layers=1).compile(to=endpoint.target)
+qaoa = qm.compile(QAOAConverter(spin_model).program(layers=1), to=endpoint.target)
 
 print("penalty weight:", penalty_weight)
 print("QAOA qubits:", spin_model.num_variables)
@@ -234,7 +238,7 @@ def cost_operator(model):
     )
 
 
-state_circuit = load_circuit(qaoa.artifact).remove_final_measurements(inplace=False)
+state_circuit = load_circuit(qaoa).remove_final_measurements(inplace=False)
 state_circuit = transpile(state_circuit, AerSimulator(), optimization_level=0)
 hamiltonian = cost_operator(spin_model)
 estimator = EstimatorV2(
@@ -255,7 +259,7 @@ initial_params = np.random.default_rng(7).uniform(0.0, np.pi, 2)
 optimized = minimize(
     energy,
     initial_params,
-    args=(qaoa.artifact, state_circuit, hamiltonian),
+    args=(qaoa, state_circuit, hamiltonian),
     method="COBYLA",
     options={"maxiter": MAX_EVALS},
 )
@@ -264,8 +268,8 @@ print("optimized parameters:", optimized.x)
 # %% [markdown]
 # ## 5. Decode Measurements into Color Assignments
 #
-# Using the optimized parameters, we take `FINAL_SHOTS` measurement shots and decode each candidate back to the variables of the original OMMX instance.
-# We then use `OMMXProblem.evaluate()` to check whether it satisfies the one-hot constraints and to compute the original objective value $f(x)$.
+# Using the optimized parameters, we take `FINAL_SHOTS` measurement shots. `converter.decode()` maps each shot back to the variables of the OMMX instance and returns an OMMX `SampleSet`.
+# The sample set records whether each shot satisfies the one-hot constraints. A feasible shot has zero penalty, so its objective value equals the original $f(x)$.
 # Changing the simulator seed can change the measurement results.
 #
 # The expected energy minimized in the previous section includes penalties.
@@ -282,20 +286,8 @@ def best_feasible_or_none(samples):
     return samples.best_feasible
 
 
-def feasible_shot_rate(evaluation):
-    feasible = evaluation.feasible
-    return (
-        sum(
-            count
-            for sample_id, count in evaluation.occurrences.items()
-            if feasible[sample_id]
-        )
-        / evaluation.total_occurrences
-    )
-
-
-final_sample = qm.run(
-    qaoa.artifact,
+final_record = qm.run(
+    qaoa,
     on=endpoint,
     shots=FINAL_SHOTS,
     seed=7,
@@ -303,12 +295,10 @@ final_sample = qm.run(
         "gammas": [optimized.x[0]],
         "betas": [optimized.x[1]],
     },
-).result
-assert final_sample.shots == FINAL_SHOTS
-qaoa_evaluation = optimization_problem.evaluate(
-    optimization_problem.model.decode(final_sample)
 )
-qaoa_solution = best_feasible_or_none(qaoa_evaluation.sample_set)
+qaoa_samples = converter.decode(final_record)
+assert len(qaoa_samples.sample_ids) == FINAL_SHOTS
+qaoa_solution = best_feasible_or_none(qaoa_samples)
 
 if qaoa_solution is None:
     print("No one-hot-feasible sample. Try more shots or another seed.")
@@ -396,7 +386,7 @@ comparison = pd.DataFrame(
 )
 comparison["gap"] = comparison["best"] - scip_solution.objective
 comparison["feasible_rate"] = [
-    feasible_shot_rate(qaoa_evaluation),
+    qaoa_samples.summary["feasible"].mean(),
     openjij_samples.summary["feasible"].mean(),
     1.0,
 ]
@@ -427,10 +417,14 @@ problem_sizes = [3] if docs_test_mode else [3, 4, 5, 6]
 
 # %% tags=["hide-input"]
 def solve_with_qaoa(instance, penalty_weight, seed):
-    problem = OMMXProblem.from_instance(instance, uniform_penalty_weight=penalty_weight)
-    spin_model = problem.model.to_ising().normalize_by_abs_max()
-    qaoa = QAOAExperiment(spin_model, layers=1).compile(to=endpoint.target)
-    state_circuit = load_circuit(qaoa.artifact).remove_final_measurements(inplace=False)
+    parametric = instance.uniform_penalty_method()
+    qubo_instance = parametric.with_parameters(
+        {parametric.parameters[0].id: penalty_weight}
+    )
+    converter = QAOAConverter(qubo_instance)
+    spin_model = converter.model.to_ising().normalize_by_abs_max()
+    qaoa = qm.compile(QAOAConverter(spin_model).program(layers=1), to=endpoint.target)
+    state_circuit = load_circuit(qaoa).remove_final_measurements(inplace=False)
     state_circuit = transpile(state_circuit, AerSimulator(), optimization_level=0)
     hamiltonian = cost_operator(spin_model)
 
@@ -438,12 +432,12 @@ def solve_with_qaoa(instance, penalty_weight, seed):
     optimized = minimize(
         energy,
         initial,
-        args=(qaoa.artifact, state_circuit, hamiltonian),
+        args=(qaoa, state_circuit, hamiltonian),
         method="COBYLA",
         options={"maxiter": MAX_EVALS},
     )
-    sample = qm.run(
-        qaoa.artifact,
+    record = qm.run(
+        qaoa,
         on=endpoint,
         shots=FINAL_SHOTS,
         seed=seed,
@@ -451,10 +445,10 @@ def solve_with_qaoa(instance, penalty_weight, seed):
             "gammas": [optimized.x[0]],
             "betas": [optimized.x[1]],
         },
-    ).result
-    assert sample.shots == FINAL_SHOTS
-    evaluation = problem.evaluate(problem.model.decode(sample))
-    return best_feasible_or_none(evaluation.sample_set), feasible_shot_rate(evaluation)
+    )
+    samples = converter.decode(record)
+    assert len(samples.sample_ids) == FINAL_SHOTS
+    return best_feasible_or_none(samples), samples.summary["feasible"].mean()
 
 
 # %%
@@ -571,4 +565,4 @@ plt.show()
 # Passing the same instance to classical solvers let us **compare the objective values of feasible solutions and execution times on a common basis**.
 #
 # For API details, see the [JijModeling modeling guide](https://jij-inc-jijmodeling-tutorials-en.readthedocs-hosted.com/en/v2.6.0/basics/modeling.html) and
-# the [Qamomile QAOA experiment reference](../api/optimization/qaoa.md).
+# the [Qamomile QAOA converter reference](../api/optimization/qaoa.md).

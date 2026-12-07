@@ -20,17 +20,17 @@
 #
 # # Pauli Correlation Encoding
 #
-# In this tutorial we solve the MaxCut problem with Pauli Correlation
-# Encoding (PCE) using Qamomile's `PauliCorrelationEncoding`. PCE maps $N$ spin
+# In this notebook we solve the MaxCut problem with Pauli Correlation
+# Encoding (PCE) using Qamomile's `PCEConverter`. PCE maps $N$ spin
 # variables to expectation values of $k$-body Pauli correlators on a
 # register of $n = \mathcal{O}(N^{1/k})$ qubits. This reduces the qubit
 # count compared with a one-qubit-per-variable QAOA formulation.
 #
 # We solve a 20-vertex MaxCut instance on **3 qubits** with $k = 2$.
-# The workflow builds the encoding with `PauliCorrelationEncoding`, estimates each
+# The workflow builds the encoding with `PCEConverter`, estimates each
 # correlator expectation value with a hardware-efficient `@qkernel`
 # ansatz, optimizes the ansatz with `scipy.optimize.minimize`, decodes
-# the final expectations with `encoding.decode`, and compares the
+# the final expectations with `converter.decode`, and compares the
 # result with a brute-force baseline.
 
 # %%
@@ -48,7 +48,7 @@ from scipy.optimize import minimize
 
 import qamomile as qm
 from qamomile.measurement import Estimator
-from qamomile.optimization import BinaryModel, PauliCorrelationEncoding
+from qamomile.optimization import BinaryModel, PCEConverter
 from qamomile.qiskit import Aer
 from qamomile.stdlib import cx_entangling_layer, ry_layer, rz_layer
 
@@ -179,7 +179,7 @@ num_edges = G.number_of_edges()
 # The loss carries three hyperparameters: $\alpha$ (tanh sharpness),
 # $\beta$ (regularizer strength), and $\nu$ (overall scale). Their
 # values affect optimizer convergence and final solution quality. The
-# concrete values used in this tutorial follow the original paper and
+# concrete values used in this notebook follow the original paper and
 # are configured in [](#pce-optimize-variational-parameters).
 #
 # For MaxCut specifically, the spin model has $h_i = 0$ and
@@ -205,12 +205,12 @@ num_edges = G.number_of_edges()
 # ## Implementation
 
 # %% [markdown]
-# ### Build the `BinaryModel` and `PauliCorrelationEncoding`
+# ### Build the `BinaryModel` and `PCEConverter`
 #
 # We build the Ising form derived in [](#problem-settings) with
 # `BinaryModel.from_ising`: $h_i = 0$, $J_{ij} = 1/2$ on every edge, and
 # constant $-|E|/2$. Passing that spin model and correlator order
-# $k = 2$ to `PauliCorrelationEncoding` lets the encoding choose the required
+# $k = 2$ to `PCEConverter` lets the encoding choose the required
 # qubit count. With this scaling, the spin-model energy equals minus
 # the cut value. A higher cut has a lower energy.
 
@@ -221,34 +221,34 @@ ising_model = BinaryModel.from_ising(
     variables=range(num_nodes),
     constant=-num_edges / 2,
 )
-encoding = PauliCorrelationEncoding(ising_model, correlator_order=2)
+converter = PCEConverter(ising_model, correlator_order=2)
 
 print(f"Number of variables  : {ising_model.num_variables}")
-print(f"PCE qubit count      : {encoding.num_qubits}")
-print(f"Correlator order (k) : {encoding.correlator_order}")
-print(f"Compression ratio    : {ising_model.num_variables / encoding.num_qubits:.1f}x")
+print(f"PCE qubit count      : {converter.num_qubits}")
+print(f"Correlator order (k) : {converter.correlator_order}")
+print(f"Compression ratio    : {ising_model.num_variables / converter.num_qubits:.1f}x")
 
 assert ising_model.num_variables == 20
-assert encoding.num_qubits == 3
-assert encoding.correlator_order == 2
+assert converter.num_qubits == 3
+assert converter.correlator_order == 2
 
 # %% [markdown]
 # ### Inspect the Per-Variable Pauli Observables
 #
-# `encoding.observables` contains one Hamiltonian per variable, each
+# `converter.observables` contains one Hamiltonian per variable, each
 # containing exactly one $k$-body Pauli string with coefficient $1$.
 # These are the $P_i$ observables from [](#pce-algorithm). The optimizer
 # will estimate their expectation values from the state prepared by the
 # ansatz kernel.
 
 # %%
-observables = encoding.observables
+observables = converter.observables
 
 print(f"Total observables : {len(observables)}")
 assert len(observables) == ising_model.num_variables
 for i, observable in enumerate(observables):
     ((word, coefficient),) = observable.terms
-    assert len(word.factors) == encoding.correlator_order and coefficient == 1.0
+    assert len(word.factors) == converter.correlator_order and coefficient == 1.0
     factors = " ".join(f"{factor.pauli.value}{factor.index}" for factor in word.factors)
     print(f"  P_{i:2d}: {factors}")
 
@@ -295,7 +295,7 @@ def pce_ansatz(
 # ### Prepare an Estimator per Observable
 #
 # Fix the qubit count and depth with `pce_ansatz.specialize(n=n, depth=depth)`.
-# Create one Qamomile `Estimator` for each observable in `encoding.observables`.
+# Create one Qamomile `Estimator` for each observable in `converter.observables`.
 # At each loss evaluation, estimate each correlator on the local `Aer()` simulator
 # with 1,024 shots at the current rotation angles. We fix a seed for each
 # observable so repeated evaluations at the same angles give the same estimates.
@@ -303,12 +303,14 @@ def pce_ansatz(
 # %%
 docs_test_mode = os.environ.get("QAMOMILE_DOCS_TEST") == "1"
 
-n = encoding.num_qubits
+n = converter.num_qubits
 depth = 1 if docs_test_mode else 3
 num_thetas = 2 * n * depth
+# For the standard circuit, converter.program(layers=depth) takes a flat angle vector.
+# This custom circuit groups the same angles in a (depth, 2, n) tensor.
 program = pce_ansatz.specialize(n=n, depth=depth)
 
-estimators = [Estimator(program, observable) for observable in encoding.observables]
+estimators = [Estimator(program, observable) for observable in converter.observables]
 executor = Aer()
 training_shots = 1 if docs_test_mode else 1024
 
@@ -344,7 +346,7 @@ assert len(estimators) == ising_model.num_variables
 #   beta  = 1/2 (regularizer strength)
 #   nu    = |E| / 2 + (N - 1) / 4 (Edwards-Erdős MaxCut bound)
 N = ising_model.num_variables
-k = encoding.correlator_order
+k = converter.correlator_order
 alpha = float(N ** (k / 2))
 beta = 0.5
 nu = num_edges / 2 + (N - 1) / 4
@@ -366,12 +368,7 @@ def loss(params: np.ndarray) -> float:
     relaxed = [np.tanh(alpha * e) for e in expvals]
 
     # Data term: smooth surrogate of the spin objective.
-    L_data = 0.0
-    for indices, coefficient in coefficients.items():
-        term = coefficient
-        for i in indices:
-            term *= relaxed[i]
-        L_data += term
+    L_data = converter.relaxed_cost(relaxed) - ising_model.constant
 
     # Regularizer: beta * nu * [(1/N) sum tanh^2(alpha <P_i>)]^2.
     mean_sq = sum(r**2 for r in relaxed) / N
@@ -395,26 +392,24 @@ print(f"Final loss: {res.fun:+.4f}")
 # (pce-decode-optimized-expectations)=
 # ### Decode the Optimized Expectations
 #
-# `encoding.decode(expectations)` takes the per-variable expectation
-# values, sign-rounds each one to a spin, and returns a single-sample
-# `DecodedSamples` in the same vartype as the input model. Here the
-# vartype is SPIN because `ising_model` was built with
-# `BinaryModel.from_ising`. The reported energy follows the convention
-# from [](#problem-settings): energy = $-\,\text{cut}$. The decoded energy is
-# the negative of the cut value. We use 65,536 shots per observable for this
-# final estimate because sampling noise can change the sign of a value close to zero.
+# Pass the final expectation values to `converter.decode` in the order of `converter.observables`. The converter rounds each value by its sign and returns `DecodedSamples` containing one assignment with `occurrences == 1`. The count records one decoded assignment for the whole expectation vector. We use 65,536 shots per observable for the final estimate because sampling noise can change the sign of a value close to zero.
+#
+# Use `decoded.lowest` to read that assignment. The values are spins ($-1$ or $+1$) because we built the input model with `BinaryModel.from_ising`. The sample's energy is the negative of its cut value, as defined in [](#problem-settings).
 
 # %%
 final_shots = 1 if docs_test_mode else 65_536
 final_expectations = measure_expectations(res.x, shots=final_shots)
-sampleset = encoding.decode(final_expectations)
+decoded = converter.decode(final_expectations)
+assert decoded.vartype == ising_model.vartype
+assert len(decoded.samples) == 1
+sample = decoded.lowest
+assert sample.occurrences == 1
 
 print("Final per-variable expectations:")
 for i, e in enumerate(final_expectations):
     print(f"  <P_{i:2d}> = {e:+.4f}")
 print()
-print(f"Decoded vartype : {sampleset.vartype}")
-print(f"Decoded energy  : {sampleset.lowest.energy:+.4f}")
+print(f"Decoded energy  : {sample.energy:+.4f}")
 
 # %% [markdown]
 # (pce-result)=
@@ -462,8 +457,8 @@ assert best_cut == 26
 # [](#pce-decode-optimized-expectations).
 
 # %%
-sample = sampleset.lowest.values
-spins = [sample[i] for i in range(num_nodes)]
+values = sample.values
+spins = [values[i] for i in range(num_nodes)]
 pce_cut = sum(1 for i, j in G.edges() if spins[i] != spins[j])
 
 print(f"PCE spin assignment : {spins}")
@@ -471,12 +466,12 @@ print(f"PCE cut value       : {pce_cut}")
 print(f"Brute-force optimum : {best_cut}")
 print(f"Approximation ratio : {pce_cut / best_cut:.3f}")
 assert 0 <= pce_cut <= best_cut
-assert np.isclose(pce_cut, -sampleset.lowest.energy, rtol=0.0, atol=1e-12)
+assert np.isclose(pce_cut, -sample.energy, rtol=0.0, atol=1e-12)
 
 # %% [markdown]
 # ## Summary
 #
-# In this tutorial we encoded a 20-node 3-regular MaxCut problem with
+# In this notebook we encoded a 20-node 3-regular MaxCut problem with
 # Pauli Correlation Encoding (PCE) and ran the full Qamomile workflow,
 # from building the correlator encoding through to decoding the optimized
 # expectation values into a spin assignment.
@@ -488,14 +483,14 @@ assert np.isclose(pce_cut, -sampleset.lowest.energy, rtol=0.0, atol=1e-12)
 #   tanh-relaxed surrogate rather than an energy directly, and the
 #   decoded assignment cut 26 edges in this run, matching the brute-force optimum.
 #   We selected the initialization seed (93) after trying several on this graph.
-# - **End-to-end Qamomile path:** `PauliCorrelationEncoding` encoded the given
+# - **End-to-end Qamomile path:** `PCEConverter` encoded the given
 #   classical variables and exposed the corresponding observables through
-#   `encoding.observables`; a hardware-efficient `@qkernel` ansatz
+#   `converter.observables`; a hardware-efficient `@qkernel` ansatz
 #   prepared the state, `Estimator` estimated each correlator on `Aer()`, the optimizer tuned the parameters,
-#   and `encoding.decode` sign-rounded the expectations obtained with
+#   and `converter.decode` sign-rounded the expectations obtained with
 #   those tuned parameters back into the corresponding classical variables.
 #
-# This `PauliCorrelationEncoding` workflow applies to any QUBO / Ising
+# This `PCEConverter` workflow applies to any QUBO / Ising
 # combinatorial problem where qubit count is the bottleneck: swap in your
 # own `BinaryModel` and reuse the encoding, circuit preparation, and decoding steps
 # shown above.

@@ -20,12 +20,12 @@
 #
 # # OMMX Quantum Benchmarksの活用: Qamomileによる量子アルゴリズムの実装とベンチマーク
 #
-# 本チュートリアルでは、公開ベンチマークデータセットの問題にQamomileの量子アルゴリズムを適用し、その解の品質を同じワークフロー上で古典ソルバーと比較する方法を示します。
+# 本ノートブックでは、公開ベンチマークデータセットの問題にQamomileの量子アルゴリズムを適用し、その解の品質を同じワークフロー上で古典ソルバーと比較する方法を示します。
 #
-# **目標:** QamomileでQAOAソルバーを構築し、[OMMX Quantum Benchmarks](https://jij-inc.github.io/OmmxQuantumBenchmarks/ja/)データセットからロードしたLow Autocorrelation Binary Sequences (LABS)インスタンスに対して実行し、[`ommx-pyscipopt-adapter`](https://ommx-ja-book.readthedocs.io/ja/latest/user_guide/supported_ommx_adapters.html)経由で利用できる古典ソルバーSCIPと結果を比較します。QAOA側とSCIP側はどちらも*同じ*`ommx.v1.Instance`を入力とするため、主な違いはアルゴリズムそのものです。そのため直接比較できます。
+# **目標:** QamomileでQAOAソルバーを構築し、[OMMX Quantum Benchmarks](https://jij-inc.github.io/OmmxQuantumBenchmarks/ja/)データセットからロードしたLow Autocorrelation Binary Sequences (LABS)インスタンスに対して実行し、[`ommx-pyscipopt-adapter`](https://ommx-ja-book.readthedocs.io/ja/latest/user_guide/supported_ommx_adapters.html)経由で利用できる古典ソルバーSCIPと結果を比較します。QAOAとSCIPの両方で同じベンチマーク問題の目的関数値を報告するため、結果を直接比較できます。
 
 # %%
-# 本チュートリアルで追加で必要なパッケージのインストール
+# 本ノートブックで追加で必要なパッケージのインストール
 # # !pip install "qamomile[qiskit]" ommx-quantum-benchmarks ommx-pyscipopt-adapter matplotlib scipy
 
 # %%
@@ -53,7 +53,7 @@ from qiskit_aer.primitives import EstimatorV2
 from scipy.optimize import minimize
 
 import qamomile as qm
-from qamomile.optimization import BinaryModel
+from qamomile.optimization import QAOAConverter
 
 # %% [markdown]
 # ## OMMX Quantum Benchmarksとは?
@@ -85,7 +85,7 @@ from qamomile.optimization import BinaryModel
 #
 # ### LABSインスタンスのロード
 #
-# `Labs`は2つのモデルを公開しています。一つは`"integer"`($c_k$を整数決定変数として導入し、それらを$\boldsymbol{s}$と結びつける制約を加える形式)、もう一つは`"quadratic_unconstrained"`(積$x_i x_{i+k+1}$を表す補助バイナリ変数$z_{i,k}$を2次のペナルティで導入した制約なし二次バイナリ最適化（QUBO）の定式化)です。QAOAにはQUBO形式が自然に対応するため、本チュートリアルでは後者を使用します。
+# `Labs`は2つのモデルを公開しています。一つは`"integer"`($c_k$を整数決定変数として導入し、それらを$\boldsymbol{s}$と結びつける制約を加える形式)、もう一つは`"quadratic_unconstrained"`(積$x_i x_{i+k+1}$を表す補助バイナリ変数$z_{i,k}$を2次のペナルティで導入した制約なし二次バイナリ最適化（QUBO）の定式化)です。QAOAにはQUBO形式が自然に対応するため、本ノートブックでは後者を使用します。
 
 # %%
 dataset = Labs()
@@ -106,6 +106,7 @@ print(f"OMMX variables:    {instance.num_variables}")
 print(f"OMMX constraints:  {instance.num_constraints}")
 print(f"Reference E(s):    {reference_solution.objective}")
 print(f"Reference feasible: {reference_solution.feasible}")
+assert instance.num_variables == 25
 
 # %% [markdown]
 # 同梱の参照解から、$n=5$における既知の最適値が$E^\star = 2$であることが分かります。QAOAとSCIPの結果はこの値と比較していきます。
@@ -113,24 +114,24 @@ print(f"Reference feasible: {reference_solution.feasible}")
 # %% [markdown]
 # ## アルゴリズム: QAOA
 #
-# ここでは[QAOA for MaxCut: Building the Circuit from Scratch](../algorithm/qaoa_maxcut)と同じ手順で、`@qm.qkernel`を使ってQAOA回路を一から構築します。各ゲートの導出はそちらのチュートリアルに任せ、ここでは実装に焦点を当てます。
+# ここでは[QAOA for MaxCut: Building the Circuit from Scratch](../algorithm/qaoa_maxcut)と同じ手順で、`@qm.qkernel`を使ってQAOA回路を一から構築します。各ゲートの導出はそちらのノートブックに任せ、ここでは実装に焦点を当てます。
 
 
 # %% [markdown]
 # ### OMMXインスタンスからスピンモデルを作る
 #
-# `Instance.to_qubo()`でQUBOを取り出し、各バイナリ変数をスピンで$x_i=(1-Z_i)/2$と表します。エネルギーの尺度を揃えるため、スピンの係数と定数項を、定数項以外で絶対値が最大の係数（`labs005`では10,028）で割ります。
+# この問題には目的関数にも制約にも登場しない変数が10個あります。OMMXでそれらを0に固定したコピーを作ると、必要な量子ビットは15個になります。`QAOAConverter`は解を復元するときに固定値を補います。回路ではスピンモデルの係数と定数項を、定数項以外で絶対値が最大の係数（`labs005`では10,028）で割って使います。
 
 
 # %%
-# `Instance.to_qubo()`はインスタンスをmutateする(ペナルティ法で制約を目的関数に畳み込む)。
-# 呼び出し元のインスタンスを保つために、bytes経由でラウンドトリップさせる。
-instance_for_qubo = ommx.v1.Instance.from_bytes(instance.to_bytes())
-qubo, qubo_constant = instance_for_qubo.to_qubo()
-binary_model = BinaryModel.from_hubo(qubo, qubo_constant)
-spin_model = binary_model.to_ising().normalize_by_abs_max()
+unused_ids = instance.decision_variable_analysis().irrelevant()
+prepared = instance.partial_evaluate(dict.fromkeys(unused_ids, 0))
+converter = QAOAConverter(prepared)
+spin_model = converter.model.to_ising().normalize_by_abs_max()
 num_qubits = spin_model.num_variables
 print(f"QAOA qubits: {num_qubits}")
+assert len(unused_ids) == 10
+assert num_qubits == 15
 
 # %% [markdown]
 # ### コストハミルトニアン
@@ -307,31 +308,20 @@ plt.show()
 
 
 # %%
-def evaluate_with_ommx(
-    result: qm.SampleResult, model: BinaryModel, ommx_instance: ommx.v1.Instance
-) -> ommx.v1.SampleSet:
-    """Score each measured bitstring in the original OMMX variable order."""
-    samples = ommx.v1.Samples({})
-    next_id = 0
-    for row in model.decode(result).samples:
-        ids = list(range(next_id, next_id + row.occurrences))
-        samples.append(ids, ommx.v1.State(dict(row.assignment)))
-        next_id += row.occurrences
-    return ommx_instance.evaluate_samples(samples)
-
-
 final_shots = 1 if docs_test_mode else 4096
-final_result = qm.run(
+final_record = qm.run(
     sampling, on=endpoint, parameters=angles(res.x), shots=final_shots, seed=SEED
-).result
-qaoa_sample_set = evaluate_with_ommx(final_result, binary_model, instance)
+)
+qaoa_sample_set = converter.decode(final_record)
 
 qaoa_summary = qaoa_sample_set.summary
 qaoa_best = qaoa_sample_set.best_feasible
 qaoa_best_E = int(round(qaoa_best.objective))
 ref_E = int(reference_solution.objective)
 
+assert isinstance(qaoa_sample_set, ommx.v1.SampleSet)
 assert len(qaoa_summary) == final_shots
+assert instance.evaluate(qaoa_best.state).objective == qaoa_best.objective
 
 print(f"Shots:                {len(qaoa_summary)}")
 print(f"QAOA best objective:  {qaoa_best_E}")
@@ -409,10 +399,10 @@ print(
 # %% [markdown]
 # ## まとめ
 #
-# 本チュートリアルでは次のことを行いました。
+# 本ノートブックでは次のことを行いました。
 #
 # 1. OMMX Quantum BenchmarksデータセットからLABSインスタンスをそのまま`ommx.v1.Instance`として読み込みました。
-# 2. `Instance.to_qubo()`でQUBOを取り出し、スピンの係数を正規化しました。Qamomileで組んだQAOA回路をローカルのQiskit Aerで実行し、厳密な期待値の計算と最終測定を行いました。
+# 2. 15量子ビットのスピンモデルを準備し、Qamomileで組んだQAOA回路をローカルのQiskit Aerで実行しました。最後に測定結果をOMMXの解集合に復元しました。
 # 3. QAOAの出力(ベストショット、ヒット率、サンプリング分布)を、同じインスタンスに対する`ommx_pyscipopt_adapter.OMMXPySCIPOptAdapter.solve`の結果、およびベンチマークに同梱された参照最適値と比較しました。
 #
 # QUBOで配布された他のQOBLIBモデルにも同じ回路を使えます。整数変数や制約を含むモデルでは、先にQUBOへの変換が必要な場合があります。必要な量子ビット数は目的関数に現れるバイナリ変数の数で決まります。

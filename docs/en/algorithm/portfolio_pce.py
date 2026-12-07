@@ -20,7 +20,7 @@
 #
 # # Portfolio Optimization with Pauli Correlation Encoding
 #
-# This tutorial shows how to solve a portfolio-selection problem using Pauli correlation encoding (PCE). Following the workflow of {cite:t}`10.48550/arXiv.2511.21305`, we recursively partition a market graph with PCE and select one asset from each cluster. We implement the algorithm with Qamomile and emulate its quantum circuits with `qm.Reference()`, using `PauliCorrelationEncoding`, a `@qm.qkernel` ansatz, and sampled `Estimator` expectations. The example uses 30 S&P 500 tickers from 2013–2018 with a 4:1 chronological split.
+# This notebook shows how to solve a portfolio-selection problem using Pauli correlation encoding (PCE). Following the workflow of {cite:t}`10.48550/arXiv.2511.21305`, we recursively partition a market graph with PCE and select one asset from each cluster. We implement the algorithm with Qamomile and emulate its quantum circuits with `qm.Reference()`, using `PCEConverter`, a `@qm.qkernel` ansatz, and sampled `Estimator` expectations. The example uses 30 S&P 500 tickers from 2013–2018 with a 4:1 chronological split.
 
 # %%
 # Install the latest Qamomile through pip!
@@ -43,7 +43,7 @@ from scipy.optimize import minimize
 
 import qamomile as qm
 from qamomile.measurement import Estimator
-from qamomile.optimization import BinaryModel, PauliCorrelationEncoding
+from qamomile.optimization import BinaryModel, PCEConverter
 from qamomile.stdlib import cx_entangling_layer
 
 docs_test_mode = os.environ.get("QAMOMILE_DOCS_TEST") == "1"
@@ -53,12 +53,12 @@ docs_test_mode = os.environ.get("QAMOMILE_DOCS_TEST") == "1"
 #
 # Portfolio selection balances expected return against fluctuations in value. Portfolio variance depends on both individual return variances and the covariances between assets. Selecting assets that move less closely together can therefore reduce risk. Here, grouping related assets and choosing the highest-return representative of each group is a diversification heuristic; it does not directly solve a mean-variance optimization problem.
 #
-# One motivation for applying quantum algorithms to portfolio selection is the possibility of speeding up combinatorial optimization. Standard QAOA and VQE encodings typically use one qubit per binary selection variable, limiting the number of assets that fit on a small device. Pauli correlation encoding (PCE), introduced by {cite:t}`10.1038/s41467-024-55346-z`, represents $m$ binary variables by the signs of $m$ $k$-body Pauli expectation values on $n = \mathcal{O}(m^{1/k})$ qubits for fixed $k$. See the [PCE MaxCut tutorial](pce_maxcut.ipynb) for the basics of PCE (encoding, loss function, and decoding). Here we focus on applying one PCE cut repeatedly to a market graph.
+# One motivation for applying quantum algorithms to portfolio selection is the possibility of speeding up combinatorial optimization. Standard QAOA and VQE encodings typically use one qubit per binary selection variable, limiting the number of assets that fit on a small device. Pauli correlation encoding (PCE), introduced by {cite:t}`10.1038/s41467-024-55346-z`, represents $m$ binary variables by the signs of $m$ $k$-body Pauli expectation values on $n = \mathcal{O}(m^{1/k})$ qubits for fixed $k$. See the [PCE MaxCut notebook](pce_maxcut.ipynb) for the basics of PCE (encoding, loss function, and decoding). Here we focus on applying one PCE cut repeatedly to a market graph.
 
 # %% [markdown]
 # ## Problem Settings
 #
-# This tutorial uses version 4 of Kaggle's `camnugent/sandp500` dataset. It contains 619,040 daily records for 505 S&P 500 tickers from February 8, 2013 through February 7, 2018, with open, high, low, and close prices and trading volume. Of these tickers, 470 have closing prices for every trading date in the dataset.
+# This notebook uses version 4 of Kaggle's `camnugent/sandp500` dataset. It contains 619,040 daily records for 505 S&P 500 tickers from February 8, 2013 through February 7, 2018, with open, high, low, and close prices and trading volume. Of these tickers, 470 have closing prices for every trading date in the dataset.
 #
 # Keep tickers with a complete closing-price history, then take the first `M = 30` in alphabetical order. Compute daily percentage returns and split them chronologically in a 4:1 ratio: the first 80% is used for graph construction and representative selection, and the final 20% for evaluation. These are the dataset's closing prices, without an additional adjustment for splits or dividends, so the result is an illustrative comparison rather than a total-return backtest.
 
@@ -109,7 +109,7 @@ n_splits = 1 if docs_test_mode else 6
 # \nu=\frac W2+\frac{\bar w(m_a-1)}4.
 # ```
 #
-# Here $W=\sum_{(i,j)\in E}w_{ij}$ and $\bar w=W/|E|$. The [PCE tutorial](pce_maxcut.ipynb) explains the relaxation and regularizer. Our data term uses $w_{ij}$ rather than the Ising coefficient $w_{ij}/2$; this scale matters relative to the regularizer. Use correlator order $k=2$, $\beta=0.5$, and the paper's tuning rule $\alpha=n^{\lfloor k/2\rfloor}$. This is not a proven optimal value of $\alpha$; `ALPHA = None` applies the rule for each cut, and an explicit number overrides it. After optimizing the circuit parameters, decode positive expectations as $+1$ and nonpositive expectations as $-1$. Isolated nodes do not affect the cut and are assigned separately.
+# Here $W=\sum_{(i,j)\in E}w_{ij}$ and $\bar w=W/|E|$. The [PCE notebook](pce_maxcut.ipynb) explains the relaxation and regularizer. Our data term uses $w_{ij}$ rather than the Ising coefficient $w_{ij}/2$; this scale matters relative to the regularizer. Use correlator order $k=2$, $\beta=0.5$, and the paper's tuning rule $\alpha=n^{\lfloor k/2\rfloor}$. This is not a proven optimal value of $\alpha$; `ALPHA = None` applies the rule for each cut, and an explicit number overrides it. After optimizing the circuit parameters, this portfolio variant assigns positive expectations to $+1$ and all others to $-1$. The default `PCEConverter.decode` assigns an exact zero to $+1$, so we apply the portfolio rule to the measured values below. Isolated nodes do not affect the cut and are assigned separately.
 #
 # :::{note}
 # Qamomile's encoding includes mixed Pauli strings such as $X_iY_j$, whereas the portfolio paper uses strings with only $X$, only $Y$, or only $Z$ on the non-identity positions. The variable-to-operator mapping therefore differs, and the required qubit count can also change. We adapt the paper's portfolio workflow using Qamomile's encoding.
@@ -257,7 +257,7 @@ MEASUREMENT_SEED = 100
 # %% [markdown]
 # ### Encoding and Sampled Expectations
 #
-# Remove isolated nodes and map the remaining node identifiers to consecutive indices. `BinaryModel.from_ising` receives couplings $J_{ij}=w_{ij}/2$ and offset $-W/2$, making its energy exactly minus Equation {eq}`eq-portfolio-cut`. `PauliCorrelationEncoding` then supplies one observable per active variable.
+# Remove isolated nodes and map the remaining node identifiers to consecutive indices. `BinaryModel.from_ising` receives couplings $J_{ij}=w_{ij}/2$ and offset $-W/2$, making its energy exactly minus Equation {eq}`eq-portfolio-cut`. `PCEConverter` then supplies one observable per active variable.
 #
 # `qm.specialize` fixes the HEA dimensions for this cut. One reusable `Estimator` per observable binds each trial parameter vector and estimates its expectation with `qm.Reference()`, using 1,024 measurements per observable. Fixed, distinct nonzero seeds make repeated evaluations reproducible. These estimates contain sampling noise, so the optimized partition can differ from one obtained with exact expectations.
 
@@ -271,25 +271,25 @@ def encode_subgraph(sub, active):
         for u, v, data in sub.edges(data=True)
     }
     total_weight = sum(data["weight"] for _, _, data in sub.edges(data=True))
-    encoding = PauliCorrelationEncoding(
+    converter = PCEConverter(
         BinaryModel.from_ising(couplings, constant=-total_weight / 2.0),
         correlator_order=K,
     )
-    n_var, nq = len(active), encoding.num_qubits
-    assert len(encoding.observables) == n_var
+    n_var, nq = len(active), converter.num_qubits
+    assert len(converter.observables) == n_var
     assert comb(nq, K) * 3**K >= n_var
     assert nq == K or comb(nq - 1, K) * 3**K < n_var
-    return encoding, index, total_weight
+    return converter, index, total_weight
 
 
-def sampled_expectations(encoding, n_var):
+def sampled_expectations(converter, n_var):
     """Create a sampled expectation evaluator for a specialized HEA."""
-    nq = encoding.num_qubits
+    nq = converter.num_qubits
     layers = DEPTH if DEPTH is not None else max(1, n_var // nq)
     count = 2 * nq * layers
     program = qm.specialize(hea, width=nq, layers=layers, count=count)
     estimators = tuple(
-        Estimator(program, observable) for observable in encoding.observables
+        Estimator(program, observable) for observable in converter.observables
     )
 
     def expectations(theta):
@@ -310,7 +310,7 @@ def sampled_expectations(encoding, n_var):
 # %% [markdown]
 # ### Optimizing the Loss and Decoding the Result
 #
-# `encoding.model` exposes the encoded Ising model. This MaxCut construction has no linear terms. Compute the data term from the graph weights to retain the normalization in Equation {eq}`eq-portfolio-loss`. The regularizer uses the active-node count and the current subgraph's weight scale.
+# `converter.model` exposes the encoded Ising model. This MaxCut construction has no linear terms. Compute the data term from the graph weights to retain the normalization in Equation {eq}`eq-portfolio-loss`. The regularizer uses the active-node count and the current subgraph's weight scale.
 #
 # COBYLA optimizes the circuit parameters without gradients. Use `MAXITER = 200` as the evaluation budget and `SEED = 42` for the initial parameters. After minimizing the loss, use the signs of the sampled expectations to assign the two groups.
 
@@ -347,10 +347,10 @@ def bipartition(sub):
     if len(active) < 2:
         return {v: (1 if i < len(nodes) // 2 else -1) for i, v in enumerate(nodes)}
 
-    encoding, index, total_weight = encode_subgraph(sub, active)
-    n_var, nq = len(active), encoding.num_qubits
-    assert all(len(indices) == 2 for indices in encoding.model.coefficients)
-    expectations, count = sampled_expectations(encoding, n_var)
+    converter, index, total_weight = encode_subgraph(sub, active)
+    n_var, nq = len(active), converter.num_qubits
+    assert all(len(indices) == 2 for indices in converter.model.coefficients)
+    expectations, count = sampled_expectations(converter, n_var)
     alpha = float(nq ** (K // 2)) if ALPHA is None else float(ALPHA)
     mean_weight = total_weight / sub.number_of_edges()
     nu = total_weight / 2.0 + mean_weight * (n_var - 1) / 4.0
@@ -520,12 +520,12 @@ plt.title("Out-of-sample performance")
 plt.show()
 
 # %% [markdown]
-# With the settings used in this tutorial, the selected portfolio ends above the all-asset baseline and has a higher Sharpe ratio. However, its mean training-period absolute correlation is higher, so this run does not demonstrate improved diversification by that measure. These are results for one chronological split and one optimizer seed, not evidence of generally better returns or quantum advantage. We do not compare against a classical portfolio optimizer or reproduce the paper's 250-asset study.
+# With the settings used in this notebook, the selected portfolio ends above the all-asset baseline and has a higher Sharpe ratio. However, its mean training-period absolute correlation is higher, so this run does not demonstrate improved diversification by that measure. These are results for one chronological split and one optimizer seed, not evidence of generally better returns or quantum advantage. We do not compare against a classical portfolio optimizer or reproduce the paper's 250-asset study.
 
 # %% [markdown]
 # ## Summary
 #
-# - `PauliCorrelationEncoding` maps the first 30-variable cut to four qubits; subsequent cuts use two or three qubits in this example.
+# - `PCEConverter` maps the first 30-variable cut to four qubits; subsequent cuts use two or three qubits in this example.
 # - A Qamomile HEA and sampled reference expectations drive the PCE loss, followed by recursive graph partitioning and training-only representative selection.
 # - This example's seven-asset portfolio exceeds the equal-weight baseline in final value and Sharpe ratio, but not in the correlation diagnostic.
 # - The experiment is a small simulation with one split and seed. The qubit reduction alone establishes neither runtime advantage nor investment value.

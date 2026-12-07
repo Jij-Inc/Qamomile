@@ -20,9 +20,9 @@
 #
 # # Pauli Correlation Encoding
 #
-# このチュートリアルでは、Qamomileの`PauliCorrelationEncoding`を用いて、Pauli Correlation Encoding(PCE)でMaxCut問題を解いてみます。PCEは$N$個のスピン変数を、$n = \mathcal{O}(N^{1/k})$量子ビットのレジスタ上の$k$体Pauli相関演算子の期待値に写像します。これにより、変数1つあたり1量子ビットを使うQAOA定式化よりも必要な量子ビット数を減らします。
+# このノートブックでは、Qamomileの`PCEConverter`を用いて、Pauli Correlation Encoding(PCE)でMaxCut問題を解いてみます。PCEは$N$個のスピン変数を、$n = \mathcal{O}(N^{1/k})$量子ビットのレジスタ上の$k$体Pauli相関演算子の期待値に写像します。これにより、変数1つあたり1量子ビットを使うQAOA定式化よりも必要な量子ビット数を減らします。
 #
-# 本チュートリアルでは、20頂点のMaxCutインスタンスを$k = 2$で**3量子ビット**に符号化します。`PauliCorrelationEncoding`で符号化を構築し、ハードウェア効率の良い`@qkernel`アンザッツを使って各相関演算子の期待値を計算します。次に`scipy.optimize.minimize`でアンザッツを最適化し、最後に`encoding.decode`で最終的な期待値をデコードして、全探索によるベースラインと比較します。
+# 本ノートブックでは、20頂点のMaxCutインスタンスを$k = 2$で**3量子ビット**に符号化します。`PCEConverter`で符号化を構築し、ハードウェア効率の良い`@qkernel`アンザッツを使って各相関演算子の期待値を計算します。次に`scipy.optimize.minimize`でアンザッツを最適化し、最後に`converter.decode`で最終的な期待値をデコードして、全探索によるベースラインと比較します。
 
 # %%
 # 最新のQamomileをpipからインストールします！
@@ -39,7 +39,7 @@ from scipy.optimize import minimize
 
 import qamomile as qm
 from qamomile.measurement import Estimator
-from qamomile.optimization import BinaryModel, PauliCorrelationEncoding
+from qamomile.optimization import BinaryModel, PCEConverter
 from qamomile.qiskit import Aer
 from qamomile.stdlib import cx_entangling_layer, ry_layer, rz_layer
 
@@ -123,7 +123,7 @@ num_edges = G.number_of_edges()
 #
 # データ項は接続された各ペアで$\sigma_i$と$\sigma_j$を逆符号へ引き寄せます。つまり$J_{ij} \sigma_i \sigma_j$が負になる方向へ働きます。正則化項は大きな緩和値にペナルティーを与えてこの圧力と釣り合いを取ります。これにより、オプティマイザを領域の滑らかな内部に保ち、劣ったビット列への早期収束を抑えます。
 #
-# この損失には3つのハイパーパラメータ$\alpha$（tanhの鋭さ）、$\beta$（正則化項の強さ）、$\nu$（全体スケール）が含まれます。これらの値はオプティマイザの収束と最終的なビット列の品質に影響します。本チュートリアルで用いる具体的な値は元論文に従い、[](#pce-optimize-variational-parameters)で設定します。
+# この損失には3つのハイパーパラメータ$\alpha$（tanhの鋭さ）、$\beta$（正則化項の強さ）、$\nu$（全体スケール）が含まれます。これらの値はオプティマイザの収束と最終的なビット列の品質に影響します。本ノートブックで用いる具体的な値は元論文に従い、[](#pce-optimize-variational-parameters)で設定します。
 #
 # MaxCutに限れば、スピンモデルは$h_i = 0$、各辺で$J_{ij} = +\tfrac{1}{2}$なので、データ項は隣接する$\sigma_i, \sigma_j$が逆符号となるとき最小になります。
 
@@ -143,9 +143,9 @@ num_edges = G.number_of_edges()
 # ## Qamomileでの実装
 
 # %% [markdown]
-# ### `BinaryModel`と`PauliCorrelationEncoding`の構築
+# ### `BinaryModel`と`PCEConverter`の構築
 #
-# [](#problem-settings)で導出したIsing形式を`BinaryModel.from_ising`で構築します。係数は$h_i = 0$、各辺で$J_{ij} = 1/2$、定数項$-|E|/2$です。得られたスピンモデルと相関演算子の次数$k = 2$を`PauliCorrelationEncoding`に渡すと、必要な量子ビット数が決まります。このスケーリングではスピンモデルのエネルギーがカット値の符号反転に等しくなります。カットが大きいほどエネルギーが低くなります。
+# [](#problem-settings)で導出したIsing形式を`BinaryModel.from_ising`で構築します。係数は$h_i = 0$、各辺で$J_{ij} = 1/2$、定数項$-|E|/2$です。得られたスピンモデルと相関演算子の次数$k = 2$を`PCEConverter`に渡すと、必要な量子ビット数が決まります。このスケーリングではスピンモデルのエネルギーがカット値の符号反転に等しくなります。カットが大きいほどエネルギーが低くなります。
 
 # %%
 coefficients = {(i, j): 0.5 for i, j in G.edges()}
@@ -154,37 +154,37 @@ ising_model = BinaryModel.from_ising(
     variables=range(num_nodes),
     constant=-num_edges / 2,
 )
-encoding = PauliCorrelationEncoding(ising_model, correlator_order=2)
+converter = PCEConverter(ising_model, correlator_order=2)
 
 print(f"Number of variables  : {ising_model.num_variables}")
-print(f"PCE qubit count      : {encoding.num_qubits}")
-print(f"Correlator order (k) : {encoding.correlator_order}")
-print(f"Compression ratio    : {ising_model.num_variables / encoding.num_qubits:.1f}x")
+print(f"PCE qubit count      : {converter.num_qubits}")
+print(f"Correlator order (k) : {converter.correlator_order}")
+print(f"Compression ratio    : {ising_model.num_variables / converter.num_qubits:.1f}x")
 
 assert ising_model.num_variables == 20
-assert encoding.num_qubits == 3
-assert encoding.correlator_order == 2
+assert converter.num_qubits == 3
+assert converter.correlator_order == 2
 
 # %% [markdown]
 # ### 変数ごとのPauliオブザーバブルを確認する
 #
-# `encoding.observables`は変数ごとに1つのHamiltonianを返します。各Hamiltonianは係数1の$k$体Pauli文字列をちょうど1つ含みます。これらが[](#pce-algorithm)で言及した$P_i$オブザーバブルです。最適化ループでは、アンザッツが準備した状態から、それらの期待値を計算します。
+# `converter.observables`は変数ごとに1つのHamiltonianを返します。各Hamiltonianは係数1の$k$体Pauli文字列をちょうど1つ含みます。これらが[](#pce-algorithm)で言及した$P_i$オブザーバブルです。最適化ループでは、アンザッツが準備した状態から、それらの期待値を計算します。
 
 # %%
-observables = encoding.observables
+observables = converter.observables
 
 print(f"Total observables : {len(observables)}")
 assert len(observables) == ising_model.num_variables
 for i, observable in enumerate(observables):
     ((word, coefficient),) = observable.terms
-    assert len(word.factors) == encoding.correlator_order and coefficient == 1.0
+    assert len(word.factors) == converter.correlator_order and coefficient == 1.0
     factors = " ".join(f"{factor.pauli.value}{factor.index}" for factor in word.factors)
     print(f"  P_{i:2d}: {factors}")
 
 # %% [markdown]
 # ### アンザッツの定義
 #
-# PCEでは回路を自由に選べます。原論文では**Hardware-efficient ansatz**を使います。これは単一量子ビット回転と2量子ビットのエンタングルゲートを交互に積み重ねる構成です。本チュートリアルでは`qamomile.stdlib`が提供する事前定義のレイヤ（`ry_layer`、`rz_layer`、`cx_entangling_layer`）を`depth`回スタックして使い、合計で$2 \cdot n \cdot \text{depth}$個の変分角度を持たせます。量子カーネルはアンザッツが準備した量子状態を返します。
+# PCEでは回路を自由に選べます。原論文では**Hardware-efficient ansatz**を使います。これは単一量子ビット回転と2量子ビットのエンタングルゲートを交互に積み重ねる構成です。本ノートブックでは`qamomile.stdlib`が提供する事前定義のレイヤ（`ry_layer`、`rz_layer`、`cx_entangling_layer`）を`depth`回スタックして使い、合計で$2 \cdot n \cdot \text{depth}$個の変分角度を持たせます。量子カーネルはアンザッツが準備した量子状態を返します。
 #
 # :::{note}
 # Qamomileの回転ゲートは標準的な$1/2$係数を持ちます: $\text{RY}(\theta) = e^{-i \theta Y / 2}$、$\text{RZ}(\theta) = e^{-i \theta Z / 2}$。オプティマイザに渡すベクトルの各要素は変分パラメータです。Python側でこのベクトルを「層、回転の種類（RY、RZ）、量子ビット」の順に並べ直して`thetas`に渡します。オプティマイザがスケールできるため、この定数倍は最適な`thetas`値に吸収されます。したがって明示的に$2$を掛けず、各角度をそのまま回転ゲートに渡しています。
@@ -210,17 +210,19 @@ def pce_ansatz(
 # %% [markdown]
 # ### オブザーバブルごとにEstimatorを用意する
 #
-# `pce_ansatz.specialize(n=n, depth=depth)`で量子ビット数とレイヤー数を固定し、`encoding.observables`の各要素に対してQamomileの`Estimator`を1つずつ作ります。損失を評価するたびに、そのときの回転角を使い、ローカルの`Aer()`で各相関演算子の期待値をそれぞれ1,024回の測定から推定します。同じ角度で同じ推定値が得られるように、オブザーバブルごとに乱数シードを固定します。
+# `pce_ansatz.specialize(n=n, depth=depth)`で量子ビット数とレイヤー数を固定し、`converter.observables`の各要素に対してQamomileの`Estimator`を1つずつ作ります。損失を評価するたびに、そのときの回転角を使い、ローカルの`Aer()`で各相関演算子の期待値をそれぞれ1,024回の測定から推定します。同じ角度で同じ推定値が得られるように、オブザーバブルごとに乱数シードを固定します。
 
 # %%
 docs_test_mode = os.environ.get("QAMOMILE_DOCS_TEST") == "1"
 
-n = encoding.num_qubits
+n = converter.num_qubits
 depth = 1 if docs_test_mode else 3
 num_thetas = 2 * n * depth
+# 標準回路 converter.program(layers=depth) は平坦な角度列を受け取ります。
+# この自作回路では同じ角度を (depth, 2, n) の配列にまとめます。
 program = pce_ansatz.specialize(n=n, depth=depth)
 
-estimators = [Estimator(program, observable) for observable in encoding.observables]
+estimators = [Estimator(program, observable) for observable in converter.observables]
 executor = Aer()
 training_shots = 1 if docs_test_mode else 1024
 
@@ -237,7 +239,7 @@ assert len(estimators) == ising_model.num_variables
 #
 # 損失の3つのハイパーパラメータは元論文に従って次のように設定します。
 #
-# - $\alpha$（tanhの鋭さ）: $\alpha = N^{k/2}$と設定します。$N$はグラフのノード数、$k$は相関演算子の次数で、本チュートリアル（20ノード、$k = 2$）では$\alpha = 20$となります。
+# - $\alpha$（tanhの鋭さ）: $\alpha = N^{k/2}$と設定します。$N$はグラフのノード数、$k$は相関演算子の次数で、本ノートブック（20ノード、$k = 2$）では$\alpha = 20$となります。
 # - $\beta$（正則化項の強さ）: 論文においてチューニング済みの固定値$1/2$を使います。
 # - $\nu$（全体スケール）: Edwards-ErdősのMaxCut下界$\nu = |E|/2 + (N - 1)/4$を使用します。
 
@@ -247,7 +249,7 @@ assert len(estimators) == ising_model.num_variables
 #   beta  = 1/2 (正則化項の強さ)
 #   nu    = |E| / 2 + (N - 1) / 4 (MaxCutに対するEdwards-Erdős下界)
 N = ising_model.num_variables
-k = encoding.correlator_order
+k = converter.correlator_order
 alpha = float(N ** (k / 2))
 beta = 0.5
 nu = num_edges / 2 + (N - 1) / 4
@@ -269,12 +271,7 @@ def loss(params: np.ndarray) -> float:
     relaxed = [np.tanh(alpha * e) for e in expvals]
 
     # データ項: スピン目的関数の滑らかな代理損失関数。
-    L_data = 0.0
-    for indices, coefficient in coefficients.items():
-        term = coefficient
-        for i in indices:
-            term *= relaxed[i]
-        L_data += term
+    L_data = converter.relaxed_cost(relaxed) - ising_model.constant
 
     # 正則化項: beta * nu * [(1/N) sum tanh^2(alpha <P_i>)]^2.
     mean_sq = sum(r**2 for r in relaxed) / N
@@ -298,19 +295,24 @@ print(f"Final loss: {res.fun:+.4f}")
 # (pce-decode-optimized-expectations)=
 # ### 最適化済みの期待値をデコードする
 #
-# `encoding.decode(expectations)`は変数ごとの期待値を受け取り、それぞれを符号丸めしてスピンに変換し、入力モデルと同じvartypeで1サンプルの`DecodedSamples`を返します。ここでは`ising_model`を`BinaryModel.from_ising`で構築したため、vartypeはSPINです。出力されるエネルギーは[](#problem-settings)で設定した規約（エネルギー＝$-\,\text{cut}$）に従うので、デコード後のエネルギーはカット値の負の値です。ゼロに近い期待値は測定のばらつきで符号が変わりやすいため、最後は各オブザーバブルを65,536回ずつ測定します。
+# 最終的な期待値を`converter.observables`と同じ順に`converter.decode`へ渡します。コンバーターは各期待値を符号で丸め、`occurrences == 1`の割り当てを1件含む`DecodedSamples`を返します。この件数は期待値の列全体から得られた割り当て1件を表します。ゼロに近い期待値は測定のばらつきで符号が変わりやすいため、最後は各オブザーバブルを65,536回ずつ測定します。
+#
+# `decoded.lowest`でその割り当てを取り出します。入力モデルを`BinaryModel.from_ising`で作ったので、値はスピン（$-1$または$+1$）です。割り当てのエネルギーは、[](#problem-settings)で定義したとおりカット値の符号を反転した値です。
 
 # %%
 final_shots = 1 if docs_test_mode else 65_536
 final_expectations = measure_expectations(res.x, shots=final_shots)
-sampleset = encoding.decode(final_expectations)
+decoded = converter.decode(final_expectations)
+assert decoded.vartype == ising_model.vartype
+assert len(decoded.samples) == 1
+sample = decoded.lowest
+assert sample.occurrences == 1
 
 print("Final per-variable expectations:")
 for i, e in enumerate(final_expectations):
     print(f"  <P_{i:2d}> = {e:+.4f}")
 print()
-print(f"Decoded vartype : {sampleset.vartype}")
-print(f"Decoded energy  : {sampleset.lowest.energy:+.4f}")
+print(f"Decoded energy  : {sample.energy:+.4f}")
 
 # %% [markdown]
 # (pce-result)=
@@ -347,8 +349,8 @@ assert best_cut == 26
 # デコードされたスピン割り当てをグラフ分割に変換し、[](#pce-classical-baseline)の全探索による厳密解と比較します。整合性チェックとして、カット値は[](#pce-decode-optimized-expectations)で出力したスピンエネルギーの$-1$倍と一致するはずです。
 
 # %%
-sample = sampleset.lowest.values
-spins = [sample[i] for i in range(num_nodes)]
+values = sample.values
+spins = [values[i] for i in range(num_nodes)]
 pce_cut = sum(1 for i, j in G.edges() if spins[i] != spins[j])
 
 print(f"PCE spin assignment : {spins}")
@@ -356,15 +358,15 @@ print(f"PCE cut value       : {pce_cut}")
 print(f"Brute-force optimum : {best_cut}")
 print(f"Approximation ratio : {pce_cut / best_cut:.3f}")
 assert 0 <= pce_cut <= best_cut
-assert np.isclose(pce_cut, -sampleset.lowest.energy, rtol=0.0, atol=1e-12)
+assert np.isclose(pce_cut, -sample.energy, rtol=0.0, atol=1e-12)
 
 # %% [markdown]
 # ## まとめ
 #
-# 本チュートリアルでは、20ノードの3-正則グラフ上のMaxCut問題をPauli Correlation Encoding（PCE）でエンコードし、相関演算子の符号化からデコードによるスピン割り当ての復元までを行う、Qamomileのワークフロー全体を扱いました。
+# 本ノートブックでは、20ノードの3-正則グラフ上のMaxCut問題をPauli Correlation Encoding（PCE）でエンコードし、相関演算子の符号化からデコードによるスピン割り当ての復元までを行う、Qamomileのワークフロー全体を扱いました。
 #
 # - **量子ビットのリソース効率:** PCEは20個のスピン変数を、2体のPauli相関演算子によってわずか3量子ビットで表現しました。変数あたり1量子ビットを使うQAOA符号化と比べて約7倍の削減です。
 # - **代理損失関数による最適化:** 変分ループでは、エネルギーを直接最小化するのではなく、tanh緩和による代理損失関数を最小化しました。この実行で得たカット値は26で、全探索の最適値と一致しました。初期角度の乱数シード93は、このグラフで複数の初期値を試して選んだものです。
-# - **Qamomileによるエンドツーエンドの流れ:** `PauliCorrelationEncoding`が与えられた古典変数を符号化し、対応するオブザーバブルを`encoding.observables`で取得しました。`@qkernel`で実装されたHardware-efficient ansatzが準備した状態を使い、`Estimator`と`Aer()`で各相関演算子の期待値を推定しながら、オプティマイザを使ってパラメータを調整しました。最後に`encoding.decode`を用いて調整後のパラメータを使って得られた期待値を符号丸めして対応する古典変数を取り出しました。
+# - **Qamomileによるエンドツーエンドの流れ:** `PCEConverter`が与えられた古典変数を符号化し、対応するオブザーバブルを`converter.observables`で取得しました。`@qkernel`で実装されたHardware-efficient ansatzが準備した状態を使い、`Estimator`と`Aer()`で各相関演算子の期待値を推定しながら、オプティマイザを使ってパラメータを調整しました。最後に`converter.decode`を用いて調整後のパラメータを使って得られた期待値を符号丸めして対応する古典変数を取り出しました。
 #
-# 今回の`PauliCorrelationEncoding`のワークフローは、量子ビット数がボトルネックになる任意のQUBO/Ising組合せ最適化問題に応用できます。自分の`BinaryModel`を差し替えれば、上記の符号化・回路準備・デコードの手順をそのまま再利用できます。
+# 今回の`PCEConverter`のワークフローは、量子ビット数がボトルネックになる任意のQUBO/Ising組合せ最適化問題に応用できます。自分の`BinaryModel`を差し替えれば、上記の符号化・回路準備・デコードの手順をそのまま再利用できます。

@@ -7,7 +7,7 @@ import math
 
 import qamomile as qm
 from qamomile.compilation import ExecutionEndpoint, SampleResult
-from qamomile.optimization import BinaryModel, PauliCorrelationEncoding
+from qamomile.optimization import BinaryModel, PCEConverter, QRAOConverter
 from qamomile.stdlib import (
     add_registers,
     amplitude_angles,
@@ -103,8 +103,25 @@ _PCE_MODEL = BinaryModel.from_ising(
     constant=-2.0,
     variables=range(4),
 )
-_PCE_ENCODING = PauliCorrelationEncoding(_PCE_MODEL, correlator_order=2)
+_PCE_ENCODING = PCEConverter(_PCE_MODEL, correlator_order=2)
 _PCE_ANGLES = (math.pi / 2.0, -math.pi / 4.0, math.pi / 4.0, -math.pi / 4.0)
+_QRAO_ENCODING = QRAOConverter(BinaryModel.from_ising({(0, 1): 1.0}))
+# Each launch gives Y angles then Z angles for two qubits, and the stabilizers
+# of the state they prepare. The ansatz starts from |++> and ends with CX(0, 1).
+_STANDARD_ANSATZ_LAUNCHES = (
+    # Opposite Y rotations prepare |10> before the CX chain and |11> after it.
+    (
+        (math.pi / 2, -math.pi / 2, 0.0, 0.0),
+        ((qm.Z(0) * qm.Z(1), 1.0),),
+    ),
+    # Opposite Z rotations prepare the Y eigenstates |+i> and |-i>. The CX
+    # chain maps their stabilizers to Y0 X1 = +1 and Z0 Y1 = -1. Exchanging
+    # the two Z angles flips both signs.
+    (
+        (0.0, 0.0, math.pi / 2, -math.pi / 2),
+        ((qm.Y(0) * qm.X(1), 1.0), (qm.Z(0) * qm.Y(1), -1.0)),
+    ),
+)
 _PCE_EXPECTATIONS = (
     math.sqrt(2.0) / 4.0,
     -math.sqrt(2.0) / 4.0,
@@ -2639,6 +2656,36 @@ def exercise_pce_backend(
         for index, observable in enumerate(_PCE_ENCODING.observables)
     )
     _assert_pce_results(estimates, endpoint)
+    exercise_standard_ansatz_backend(endpoint=endpoint, seed=seed)
+
+
+def exercise_standard_ansatz_backend(
+    *,
+    endpoint: ExecutionEndpoint,
+    seed: int | None = None,
+) -> None:
+    """Estimate the PCE and QRAO converter programs at two launch values.
+
+    Args:
+        endpoint (ExecutionEndpoint): Backend endpoint under test.
+        seed (int | None): Explicit sampling seed or endpoint-default randomness.
+    """
+
+    assert _PCE_ENCODING.num_qubits == _QRAO_ENCODING.num_qubits == 2
+    for converter in (_PCE_ENCODING, _QRAO_ENCODING):
+        program = converter.program(layers=1)
+        for thetas, stabilizers in _STANDARD_ANSATZ_LAUNCHES:
+            for observable, expected in stabilizers:
+                estimate = qm.expectation(
+                    program,
+                    observable,
+                    on=endpoint,
+                    parameters={"thetas": thetas},
+                    shots=16,
+                    seed=seed,
+                )
+                assert estimate.backend == endpoint.name
+                assert math.isclose(estimate.value, expected, abs_tol=1e-10)
 
 
 def exercise_static_pce_backend(
@@ -2686,7 +2733,8 @@ def _assert_pce_results(
         assert math.copysign(1.0, estimate.value) == math.copysign(1.0, expected)
 
     decoded = _PCE_ENCODING.decode(tuple(estimate.value for estimate in estimates))
-    assert decoded.lowest.assignment == ((0, 1), (1, -1), (2, 1), (3, -1))
+    assert decoded.total_occurrences == 1
+    assert decoded.lowest.values == {0: 1, 1: -1, 2: 1, 3: -1}
     assert decoded.lowest.energy == -4.0
 
 

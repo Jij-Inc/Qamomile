@@ -20,7 +20,7 @@
 #
 # # Quantum Kernel Classification
 #
-# This tutorial implements a binary classifier using a quantum kernel with Qamomile. A two-qubit feature-map circuit estimates the similarity between data points. We use these similarities to train scikit-learn's `SVC`, a classifier based on a support vector machine.
+# This notebook implements a binary classifier using a quantum kernel with Qamomile. A two-qubit feature-map circuit estimates the similarity between data points. We use these similarities to train scikit-learn's `SVC`, a classifier based on a support vector machine.
 #
 # We proceed as follows:
 #
@@ -74,7 +74,7 @@ docs_test_mode = os.environ.get("QAMOMILE_DOCS_TEST") == "1"
 #
 # The ideal kernel satisfies $0\leq k(x,x')\leq1$ and $k(x,x)=1$. Its kernel matrix is positive semidefinite (PSD). Indeed, writing $\rho(x)=|\phi(x)\rangle\langle\phi(x)|$ gives $k(x,x')=\operatorname{Tr}[\rho(x)\rho(x')]$.
 #
-# However, a matrix whose entries are estimated separately with a finite number of shots need not be PSD because of statistical error. This motivates the correction to the training matrix later in the tutorial.
+# However, a matrix whose entries are estimated separately with a finite number of shots need not be PSD because of statistical error. This motivates the correction to the training matrix later in the notebook.
 
 # %% [markdown]
 # ## Problem Settings
@@ -509,7 +509,7 @@ plt.show()
 # %% [markdown]
 # ## Summary
 #
-# - Quantum kernel methods encode classical data into quantum states and use the fidelity between those states as a measure of similarity between data points. This tutorial constructs a kernel matrix using a two-qubit feature map.
+# - Quantum kernel methods encode classical data into quantum states and use the fidelity between those states as a measure of similarity between data points. This notebook constructs a kernel matrix using a two-qubit feature map.
 # - Qamomile's `@qkernel` and `qm.adjoint` let us implement the feature map and its inverse concisely. We can also reuse a compiled quantum circuit and change its input parameters to evaluate the kernel for different pairs of data points.
-# - Finite-shot measurement error can cause an estimated kernel matrix to lose its theoretical PSD property. This tutorial applies a numerical correction to the training kernel matrix before using it for classification with a classical support vector classifier (SVC).
+# - Finite-shot measurement error can cause an estimated kernel matrix to lose its theoretical PSD property. This notebook applies a numerical correction to the training kernel matrix before using it for classification with a classical support vector classifier (SVC).
 # - Combining a quantum kernel with classical machine learning lets us implement nonlinear binary classification. These results alone do not establish an advantage for the quantum kernel; performance evaluation requires varying data splits and shot counts and making fair comparisons with classical models.

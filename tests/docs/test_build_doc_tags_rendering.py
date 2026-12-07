@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
+import re
 import sys
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 
 import pytest
 
@@ -42,13 +46,14 @@ def _article(
     )
 
 
-def test_section_card_tags_are_clickable() -> None:
+@pytest.mark.parametrize("link", ["qaoa_maxcut", "qaoa_maxcut.ipynb"])
+def test_section_card_tags_are_clickable(link: str) -> None:
     """Section cards should link their title and keep tag chips clickable."""
     mod = _load_build_doc_tags()
     article = _article(mod)
-    card = """:::{card}
+    card = f""":::{{card}}
 :header: **QAOA for MaxCut**
-:link: qaoa_maxcut
+:link: {link}
 Build a QAOA circuit with `qaoa_state`.
 :::
 """
@@ -59,7 +64,7 @@ Build a QAOA circuit with `qaoa_state`.
     )
 
     assert ":link:" not in rendered
-    assert ":header: [**QAOA for MaxCut**](qaoa_maxcut)" in rendered
+    assert f":header: [**QAOA for MaxCut**]({link})" in rendered
     assert '<a class="tag-chip" href="../tags/algorithm.md">algorithm</a>' in rendered
     assert (
         '<a class="tag-chip" href="../tags/optimization.md">optimization</a>'
@@ -98,16 +103,19 @@ def test_tag_page_results_are_cards() -> None:
     assert "tag-chip-static" not in rendered
 
 
-def test_section_card_body_extraction_reuses_handwritten_summary(tmp_path) -> None:
+@pytest.mark.parametrize("link", ["qaoa_maxcut", "qaoa_maxcut.ipynb"])
+def test_section_card_body_extraction_reuses_handwritten_summary(
+    tmp_path: Path, link: str
+) -> None:
     """Section card body extraction should map card summaries by article slug."""
     mod = _load_build_doc_tags()
     index = tmp_path / "index.md"
     index.write_text(
-        """::::{grid} 1 1 1 1
+        f"""::::{{grid}} 1 1 1 1
 
-:::{card}
+:::{{card}}
 :header: **QAOA for MaxCut**
-:link: qaoa_maxcut
+:link: {link}
 Build a QAOA circuit with `qaoa_state`.
 :::
 
@@ -121,6 +129,92 @@ Build a QAOA circuit with `qaoa_state`.
     assert bodies == {
         "qaoa_maxcut": "Build a QAOA circuit with <code>qaoa_state</code>."
     }
+
+
+@pytest.fixture(scope="module", params=("en", "ja"))
+def built_book(request):
+    """Read page URLs from a local HTML build, including custom MyST slugs."""
+    override = os.environ.get("QAMOMILE_BUILT_DOCS")
+    docs = Path(override) if override else PROJECT_ROOT / "docs"
+    language = docs / request.param
+    html = language / "_build" / "html"
+    if not html.exists() and override is None:
+        pytest.skip(f"Build the {request.param} HTML book to check card destinations")
+    assert html.is_dir(), f"Missing HTML build: {html}"
+    references = json.loads((html / "myst.xref.json").read_text())["references"]
+    routes = {}
+    for ref in references:
+        if ref["kind"] == "page":
+            page = json.loads((html / ref["data"].lstrip("/")).read_text())
+            routes[page["location"]] = ref["url"]
+    return language, html, routes
+
+
+def _wrong_card_destinations(
+    source_index: str, rendered_index: str, section: str, routes: dict[str, str]
+) -> list[str]:
+    from bs4 import BeautifulSoup
+
+    mod = _load_build_doc_tags()
+    # MyST's static HTML includes the deployment prefix, while its page URLs omit it.
+    base = re.search(r'"BASE_URL":\s*"([^"]*)"', rendered_index)
+    prefix = base[1].rstrip("/") if base else ""
+    index_url = prefix + routes[f"/{section}/index.md"]
+    soup = BeautifulSoup(rendered_index, "html.parser")
+    cards = soup.select("article .myst-card")
+    sources = list(mod.CARD_DIRECTIVE_RE.finditer(source_index))
+    assert sources and len(cards) == len(sources), section
+    wrong_destinations = []
+    for source, card in zip(sources, cards, strict=True):
+        link = mod._extract_card_link(source["body"])
+        assert link, source.group(0)
+        target = Path(urlsplit(link).path)
+        if not target.suffix:
+            target = target.with_suffix(".ipynb")
+        expected = prefix + routes[f"/{section}/{target}"]
+        anchors = card.select(".myst-card-header a[href]")
+        assert len(anchors) == 1, (section, link)
+        href = anchors[0]["href"]
+        assert isinstance(href, str), (section, link)
+        actual = urljoin(index_url + "/", href)
+        if actual != expected:
+            wrong_destinations.append(f"{link}: expected {expected}, got {actual}")
+    return wrong_destinations
+
+
+@pytest.mark.parametrize("section", _load_build_doc_tags().SECTIONS)
+def test_rendered_section_cards_open_article_tops(built_book, section: str) -> None:
+    """Each rendered card must take the reader to the intended sibling article."""
+    language, html, routes = built_book
+    index = language / section / "index.md"
+    page = html / routes[f"/{section}/index.md"].strip("/") / "index.html"
+    errors = _wrong_card_destinations(
+        index.read_text(encoding="utf-8"),
+        page.read_text(encoding="utf-8"),
+        section,
+        routes,
+    )
+    assert not errors, "\n".join(errors)
+
+
+@pytest.mark.parametrize(
+    ("link", "href", "valid"),
+    [
+        ("qdrift", "/algorithm/qdrift", True),
+        ("qdrift.ipynb", "/algorithm/qdrift", True),
+        ("qdrift", "/api/stdlib/qdrift#qdrift", False),
+        ("qdrift", "/algorithm/qdrift#qdrift", False),
+    ],
+)
+def test_card_destination_check(link: str, href: str, valid: bool) -> None:
+    source = f":::{{card}}\n:header: qDRIFT\n:link: {link}\n:::\n"
+    rendered = f"""<article><div class="myst-card"><div class="myst-card-header">
+    <a href="{href}">qDRIFT</a></div></div></article>"""
+    target = "/algorithm/qdrift"
+    routes = {"/algorithm/index.md": "/algorithm", "/algorithm/qdrift.ipynb": target}
+    assert _wrong_card_destinations(source, rendered, "algorithm", routes) == (
+        [] if valid else [f"{link}: expected {target}, got {href}"]
+    )
 
 
 @pytest.mark.parametrize(

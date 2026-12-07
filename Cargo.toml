@@ -22,6 +22,7 @@ prost-build = "0.14.3"
 protoc-bin-vendored = "3.2.0"
 pyo3 = { version = "0.29.1", features = ["abi3-py311"] }
 qamomile-compiler = { path = "rust/qamomile-compiler" }
+rand = "0.8.8"
 sha2 = "0.10.9"
 thiserror = "2.0.17"
 

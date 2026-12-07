@@ -21,7 +21,7 @@
 #
 # # QSVT Filtering to solve Graph Partitioning
 #
-# This tutorial explains how to use the Quantum Singular Value Transform (QSVT)
+# This notebook explains how to use the Quantum Singular Value Transform (QSVT)
 # to find the ground energy of a given Hamiltonian and solve the Graph
 # Partitioning problem.
 #
@@ -35,7 +35,7 @@
 #
 # This notebook runs that whole loop on a graph-partitioning instance and
 # demonstrates how to use the Qamomile library through the
-# `QSVTEigenstateFilterExperiment`: build the block encoding, probe one
+# `QSVTEigenstateFilterConverter`: build the block encoding, probe one
 # threshold, then let the binary search locate the ground energy on its own.
 
 # %%
@@ -50,9 +50,10 @@ import matplotlib.pyplot as plt
 import networkx as nx
 import numpy as np
 
-from qamomile.optimization import OMMXProblem, QSVTEigenstateFilterExperiment
+import qamomile as qm
+from qamomile.optimization import QSVTEigenstateFilterConverter
 from qamomile.qiskit import Aer
-from qamomile.stdlib import synthesize_sign_filter
+from qamomile.stdlib import estimate_success, synthesize_sign_filter
 
 docs_test_mode = os.environ.get("QAMOMILE_DOCS_TEST") == "1"
 SEED = 42
@@ -62,7 +63,7 @@ SEED = 42
 #
 # Graph partitioning splits the vertices into two equal halves while cutting as
 # few edges as possible. We minimise the number of cut edges subject to an
-# equal-size constraint, which `to_hubo` absorbs into the objective as a penalty.
+# equal-size constraint, which we add to the objective as a penalty with weight 1.
 #
 # See [QAOA for Graph Partitioning](qaoa_graph_partition) for more details about
 # the Graph Partitioning problem itself.
@@ -189,14 +190,12 @@ instance = problem.eval(instance_data)
 # ## Implementation with Qamomile
 #
 # Qamomile provides the eigenstate-filtering algorithm described above as
-# `QSVTEigenstateFilterExperiment` in `qamomile.optimization.qsvt_eigenstate_filter`.
-# `OMMXProblem.from_instance` converts the modeled problem into a binary model,
-# retaining the default constraint penalties. The experiment builds the block
-# encoding of the problem Hamiltonian, synthesizes
-# the filter phases, assembles the probe circuit, and post-selects and decodes the
-# measured samples, so the whole procedure runs directly from the problem
-# instance. Below, we first use it to test one threshold, then open up the
-# building blocks it assembles, and finally drive the binary search with it.
+# `QSVTEigenstateFilterConverter` in `qamomile.optimization.qsvt_eigenstate_filter`.
+# We explicitly penalize the equality in OMMX, then pass the resulting instance
+# to the converter. The weight of 1 fixes the spectrum used in this example.
+# The converter builds the probe circuit for each threshold and decodes
+# successful measurements into an OMMX SampleSet. We use the original instance
+# to read the cut size without the penalty.
 #
 # Several internal parameters decide the solution quality, and we explain each of
 # them below, as well as how to choose them.
@@ -209,8 +208,10 @@ instance = problem.eval(instance_data)
 # threshold gets chosen against.
 
 # %%
-optimization_problem = OMMXProblem.from_instance(instance)
-model = optimization_problem.model
+parametric = instance.uniform_penalty_method()
+prepared = parametric.with_parameters({parametric.parameters[0].id: 1.0})
+conv = QSVTEigenstateFilterConverter(prepared)
+model = conv.model
 spin = model.to_ising()
 energy_offset = float(spin.constant)
 normalization = sum(abs(coeff) for coeff in spin.coefficients.values())
@@ -241,9 +242,13 @@ assert low <= energies.min() and energies.max() <= high
 # %% [markdown]
 # ### One threshold
 #
-# The experiment bakes $\mu$ into the circuit, so each threshold needs its own
+# The converter bakes $\mu$ into the circuit, so each threshold needs its own
 # compilation. The filter keeps the eigenspace below $\mu$ by default, which is
 # what a search for the minimum eigenvalue (ground energy) wants.
+#
+# Use the minimization energy of `conv.model`, including the constant. For
+# an OMMX problem maximizing $10+x$, selecting scores above $10.5$ corresponds
+# to filtering energies of $-10-x$ below `mu=-10.5`.
 #
 # `degree` and `delta` are paired: `delta` sets the width of the polynomial's
 # transition and `degree` is the degree of the Chebyshev expansion, which must be
@@ -251,7 +256,7 @@ assert low <= energies.min() and energies.max() <= high
 #
 # :::{note}
 # If not chosen, `degree` and `delta` are set to a default value by the
-# experiment.
+# converter.
 # :::
 #
 # The resolution is given by
@@ -295,10 +300,9 @@ print(
 
 def probe(mu, shots=SHOTS):
     """Estimate the fraction of the spectrum below `mu`."""
-    experiment = QSVTEigenstateFilterExperiment(
-        model, mu=mu, polynomial=probe_polynomial
-    )
-    return experiment.run(on=backend, shots=shots, seed=SEED).success_probability
+    program = conv.program(mu=mu, polynomial=probe_polynomial)
+    record = qm.run(program, on=backend, shots=shots, seed=SEED)
+    return estimate_success(record.result).probability
 
 
 # Two of the 64 states sit at the ground energy, so the predicate saturates at
@@ -320,15 +324,15 @@ if not docs_test_mode:
 # asks Rust to independently verify the real polynomial and its phase response
 # before accepting the candidate.
 #
-# The experiment builds the quantum circuit of the projector. The circuit is run
+# The converter builds the quantum circuit of the projector. The circuit is run
 # and we compute the success probability from the sample counts with the
-# returned `success_probability` value. (The exact computation above is only a reference
+# `estimate_success(record.result).probability` value. (The exact computation above is only a reference
 # used to check the precision.)
 
 # %% [markdown]
 # ### Building blocks
 #
-# The experiment composes three circuits, each wrapping the previous one.
+# The converter composes three circuits, each wrapping the previous one.
 
 # %% [markdown]
 # #### 1. The block encoding $U$
@@ -490,12 +494,10 @@ print(
     f"decode filter: degree={DECODE_DEGREE}, delta={DECODE_DELTA} -> {len(decode_polynomial.phases.phases)} phases"
 )
 
-decode_experiment = QSVTEigenstateFilterExperiment(
-    model, mu=x_upper, polynomial=decode_polynomial
-)
-run = decode_experiment.run(on=backend, shots=FINAL_SHOTS, seed=SEED)
-result = run.execution.result
-sampleset = run.samples
+program = conv.program(mu=x_upper, polynomial=decode_polynomial)
+record = qm.run(program, on=backend, shots=FINAL_SHOTS, seed=SEED)
+result = record.result
+sampleset = conv.decode(record)
 assert result.shots == FINAL_SHOTS
 assert sum(result.counts.values()) == FINAL_SHOTS
 best = None
@@ -503,27 +505,23 @@ if sampleset is None:
     assert docs_test_mode
     print("No accepted samples in the smoke run")
 else:
-    kept = sampleset.total_occurrences
-    optimal = sum(
-        sample.occurrences
-        for sample in sampleset.samples
-        if np.isclose(sample.energy, ground_energy)
-    )
+    summary = sampleset.summary
+    kept = len(summary)
+    optimal = np.isclose(summary["objective"], ground_energy).sum()
     print(
         f"kept {kept} of {result.shots} shots, {optimal / kept:.1%} at the ground energy"
     )
+    assert kept == estimate_success(result).successes
+    if any(sampleset.feasible.values()):
+        best = sampleset.best_feasible.decision_variables_df["value"].to_dict()
+        side = sorted(v for v, bit in best.items() if bit == 1)
+        cut = instance.evaluate(best).objective
+        print(f"best feasible partition: {side} | cut={cut}")
 
-    best = max(sampleset.samples, key=lambda sample: sample.occurrences).values
-    side = sorted(v for v, bit in best.items() if bit == 1)
-    cut = sum(1 for u, v in edge_list if best[u] != best[v])
-    print(f"most sampled partition: {side} | cut={cut}")
-
-    assert all(
-        sample.energy == model.energy(sample.values) for sample in sampleset.samples
-    )
     if not docs_test_mode:
         assert optimal / kept > 0.85
-        assert cut == 3 and len(side) == num_nodes // 2
+        assert best is not None and cut == 3 and len(side) == num_nodes // 2
+
 
 # %%
 # Draw the recovered partition on the same layout as the input graph: node
@@ -560,7 +558,7 @@ if best is not None:
 # In this notebook, we:
 #
 # - Solved a graph-partitioning instance end to end with
-#   `QSVTEigenstateFilterExperiment`, recovering the unique optimal split of the
+#   `QSVTEigenstateFilterConverter`, recovering the unique optimal split of the
 #   triangular prism.
 # - Saw why the algorithm is probabilistic: $P_\mu = (I - R)/2$ is not unitary,
 #   so a Hadamard test realises it and every shot must be post-selected on the

@@ -225,6 +225,44 @@ def test_sparse_access_canonicalizes_duplicate_coordinates() -> None:
     np.testing.assert_allclose(state[[0, 32]], (0, 0.5), atol=1e-14)
 
 
+@pytest.mark.parametrize(
+    ("factory", "scale"),
+    ((sparse_access_block_encoding, 2.0), (state_preparation_block_encoding, 1.0)),
+)
+def test_sparse_duplicate_integer_entries_keep_their_exact_sum(factory, scale) -> None:
+    """Source integer widths cannot overflow or bypass the exact-range check."""
+    summed = scipy_sparse.coo_array(
+        (np.array([100, 100], dtype=np.int8), ([0, 0], [0, 0])), shape=(2, 2)
+    )
+    assert factory(summed).normalization == 200.0 * scale
+
+    out_of_range = scipy_sparse.coo_array(
+        (np.array([2**53, 1], dtype=np.int64), ([0, 0], [0, 0])), shape=(2, 2)
+    )
+    with pytest.raises(ValueError, match="exact binary64 range"):
+        factory(out_of_range)
+
+
+def test_sparse_access_certificate_includes_duplicate_consolidation_error() -> None:
+    """Matrix entries may require one binary64 rounding after consolidation."""
+    exact = scipy_sparse.coo_array(
+        (np.array([2**24, 1], dtype=np.float32), ([0, 0], [0, 0])), shape=(2, 2)
+    )
+    assert sparse_access_block_encoding(exact, max_error=0).normalization == 2 * (
+        2**24 + 1
+    )
+    rounded = scipy_sparse.coo_array(
+        (np.array([2**53, 1], dtype=np.float64), ([0, 0], [0, 0])), shape=(2, 2)
+    )
+    with pytest.raises(ValueError, match="certified error bound"):
+        sparse_access_block_encoding(rounded, max_error=0)
+    assert sparse_access_block_encoding(rounded, max_error=1.0).error_bound == 1.0
+    canonical = scipy_sparse.csr_array([[float(2**53), 0.0], [0.0, 0.0]])
+    projected = state_preparation_block_encoding(canonical, max_error=10.0)
+    consolidated = state_preparation_block_encoding(rounded, max_error=10.0)
+    assert consolidated.error_bound - projected.error_bound == pytest.approx(1.0)
+
+
 def test_sparse_access_multibit_row_and_column_indices() -> None:
     """Two-bit row and column lookups preserve the matrix index order."""
 
@@ -279,7 +317,7 @@ def test_sparse_access_executes_on_supported_backends(
     module = importlib.import_module(module_name)
     endpoint = getattr(module, endpoint_name)()
     target = getattr(module, target_name)()
-    seed = 0 if endpoint_name == "BraketLocal" else 2
+    seed = None if endpoint_name == "BraketLocal" else 2
     block = sparse_access_block_encoding(scipy_sparse.csr_array([[0, 1], [1, 0]]))
     artifact = qm.compile(sparse_access_sample, to=target, block=block)
     counts = qm.run(artifact, on=endpoint, shots=256, seed=seed).result.values

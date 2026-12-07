@@ -39,7 +39,8 @@ def test_deferred_block_executes_on_sdk_targets(
     pytest.importorskip(dependency)
     package = importlib.import_module(module_name)
     endpoint = getattr(package, endpoint_name)()
-    exercise_deferred_block_backend(endpoint=endpoint)
+    seed = None if endpoint_name == "BraketLocal" else 0
+    exercise_deferred_block_backend(endpoint=endpoint, seed=seed)
 
 
 @pytest.mark.hugr

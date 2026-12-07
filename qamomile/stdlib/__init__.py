@@ -34,6 +34,7 @@ from .periodic_shift import (
 )
 from .phase_estimation import phase_estimation, windowed_phase_estimation
 from .product_formula import suzuki_trotter
+from .qdrift import qdrift
 from .qsvt import (
     CertifiedQSVTPolynomial,
     CertifiedReciprocalSVT,
@@ -199,6 +200,7 @@ __all__ = [
     "subtract_register_modulo",
     "subtract_registers",
     "suzuki_trotter",
+    "qdrift",
     "rx_layer",
     "ry_layer",
     "rz_layer",

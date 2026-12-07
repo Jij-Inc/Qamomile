@@ -263,7 +263,7 @@ def exercise_basic_param_real_cast_backend(endpoint, *, seed=29):
             "qamomile.braket",
             "BraketLocal",
             "braket.circuits",
-            0,
+            None,
             marks=pytest.mark.braket,
             id="braket",
         ),

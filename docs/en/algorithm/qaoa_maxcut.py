@@ -20,12 +20,12 @@
 #
 # # Quantum Approximate Optimization Algorithm (QAOA) for MaxCut
 #
-# In this tutorial, we solve a small **MaxCut** problem with QAOA: split the
+# In this notebook, we solve a small **MaxCut** problem with QAOA: split the
 # vertices of a graph into two groups so that as many edges as possible run
 # between the two groups. We build the QAOA circuit ourselves from Hadamard and
 # rotation gates, so that every part of the algorithm appears in the code.
 #
-# The tutorial follows these steps:
+# The notebook follows these steps:
 #
 # 1. Write MaxCut for a small graph as an Ising model on spin variables, and
 #    find the exact answer by trying every assignment.
@@ -41,7 +41,7 @@
 # these, start with
 # [Your First Quantum Kernel](../tutorial/01_your_first_quantum_kernel.ipynb).
 # No prior knowledge of QAOA is needed. For a problem with a constraint, solved
-# with Qamomile's higher-level `QAOAExperiment`, see
+# with Qamomile's higher-level `QAOAConverter`, see
 # [QAOA for Graph Partitioning](qaoa_graph_partition).
 
 # %% [markdown]
@@ -66,7 +66,7 @@ import numpy as np
 from scipy.optimize import minimize
 
 import qamomile as qm
-from qamomile.optimization import BinaryModel
+from qamomile.optimization import BinaryModel, QAOAConverter
 from qamomile.stdlib import qaoa_state
 
 # %% [markdown]
@@ -101,7 +101,7 @@ from qamomile.stdlib import qaoa_state
 # MaxCut can also be written with binary variables $x_i \in \{0, 1\}$, through
 # $s_i = 1 - 2x_i$, as a Quadratic Unconstrained Binary Optimization (QUBO)
 # problem. An edge then contributes $x_i + x_j - 2x_i x_j$ instead of
-# $(1 - s_i s_j)/2$. We use spin variables throughout this tutorial: each edge
+# $(1 - s_i s_j)/2$. We use spin variables throughout this notebook: each edge
 # then gives a single product $s_i s_j$, which is the form of the Ising model
 # used below.
 
@@ -140,7 +140,7 @@ plt.show()
 # %% [markdown]
 # To try another graph, change the edge list. Label the vertices
 # $0, 1, \dots, n-1$ without gaps, because the code uses these labels as
-# positions in the spin assignments. Counts in the assertions in this tutorial,
+# positions in the spin assignments. Counts in the assertions in this notebook,
 # such as the 6 edges here and the cut size 5 in the exact solution, hold for
 # this graph only, so update them too. The exact solution tries all $2^n$ spin
 # assignments, so it slows down quickly as $n$ grows. The
@@ -194,6 +194,7 @@ spin_model = BinaryModel.from_ising(
     {**ising_quad, **{(i,): value for i, value in ising_linear.items()}},
     variables=range(num_nodes),
 )
+converter = QAOAConverter(spin_model)
 # Read the coefficients back from the model, in the model's own order.
 ising_quad = {
     indices: coefficient
@@ -273,7 +274,7 @@ assert all(
 # ## Algorithm
 #
 # The Quantum Approximate Optimization Algorithm was introduced by
-# [Farhi, Goldstone and Gutmann, arXiv:1411.4028](https://doi.org/10.48550/arXiv.1411.4028).
+# {cite:t}`10.48550/arXiv.1411.4028`.
 # It prepares a quantum state with a circuit of $p$ layers, built from $H_C$
 # and $2p$ angles, two per layer. The state is measured, and a classical
 # optimizer tunes the angles so that the measurements are likely to give a
@@ -437,7 +438,7 @@ assert all(
 # [Result](#qaoa-maxcut-result) section shows the optimization loop.
 #
 # **Starting angles.** Random starting angles can lead to poor local minima
-# in MaxCut ([Sack and Serbyn, Quantum 5, 491 (2021)](https://doi.org/10.22331/q-2021-07-01-491)).
+# in MaxCut {cite:p}`10.22331/q-2021-07-01-491`.
 # We use angles motivated by quantum annealing, which slowly changes the
 # Hamiltonian
 #
@@ -450,7 +451,7 @@ assert all(
 # maximum cuts. The adiabatic theorem motivates following the ground state
 # when the change is
 # slow enough and the relevant energy gap remains open
-# ([Albash and Lidar, Reviews of Modern Physics 90, 015002 (2018)](https://doi.org/10.1103/RevModPhys.90.015002)).
+# {cite:p}`10.1103/RevModPhys.90.015002`.
 # Here the Hamiltonian and initial state are unchanged by flipping all spins,
 # so the relevant gap is to other states with the same symmetry. We do not
 # verify this gap condition; annealing only guides our choice of starting
@@ -510,7 +511,7 @@ assert all(
 #
 # For each measured cut, we count the crossing edges and take the largest
 # cut as the answer. This follows the sampling-and-evaluation procedure in
-# [Farhi, Goldstone and Gutmann, arXiv:1411.4028](https://doi.org/10.48550/arXiv.1411.4028),
+# {cite:t}`10.48550/arXiv.1411.4028`,
 # Sec. I. The largest measured cut is at least as large as the sample
 # average, but it need not be the graph's maximum cut. The
 # [Result](#qaoa-maxcut-result) section compares it with the exact solution
@@ -717,7 +718,7 @@ assert qm.resources.ResourceStudy.from_bytes(study.to_bytes()) == study
 # ### Optimize the Angles
 #
 # `cost_fn` is the function that COBYLA evaluates. Each call runs the compiled
-# circuit with `sample_shots` shots at the given angles. `spin_model.decode`
+# circuit with `sample_shots` shots at the given angles. `converter.decode`
 # then converts every measured bitstring into a spin assignment by
 # $s_i = 1 - 2z_i$ and computes its energy, and `cost_fn` returns the mean of
 # these energies over the shots, which is the estimate of $F_p$. It also
@@ -751,8 +752,8 @@ def cost_fn(params):
         shots=sample_shots,
         seed=SEED,
         parameters={"gammas": gammas, "betas": betas},
-    ).result
-    decoded = spin_model.decode(result)
+    )
+    decoded = converter.decode(result)
     energy = decoded.mean_energy
     cost_history.append(energy)
     return energy
@@ -818,9 +819,9 @@ final_result = qm.run(
     shots=sample_shots,
     seed=SEED,
     parameters={"gammas": final_gammas, "betas": final_betas},
-).result
+)
 
-decoded = spin_model.decode(final_result)
+decoded = converter.decode(final_result)
 print(f"Mean energy of the final batch: {decoded.mean_energy:.4f}")
 # The same compiled object is still in use, and the fixed seed reproduces the
 # samples of the evaluation at these angles.
@@ -940,7 +941,7 @@ plt.show()
 # Steps 1 to 4 built the QAOA state by hand. `qamomile.stdlib.qaoa_state`
 # builds it in one call. It takes the number of qubits, the number of layers,
 # the cost Hamiltonian and the angles, and returns the qubits in the QAOA
-# state. The Hamiltonian comes from the model as `spin_model.hamiltonian`, so
+# state. The Hamiltonian comes from the model as `converter.hamiltonian`, so
 # the edges and coefficients no longer have to be passed one by one.
 
 
@@ -961,7 +962,7 @@ builtin_program = qm.specialize(
     qaoa_builtin,
     layers=p,
     size=num_nodes,
-    hamiltonian=spin_model.hamiltonian,
+    hamiltonian=converter.hamiltonian,
 )
 
 # %% [markdown]
@@ -983,17 +984,17 @@ result_manual = qm.run(
     shots=sample_shots,
     seed=SEED,
     parameters={"gammas": final_gammas, "betas": final_betas},
-).result
+)
 result_builtin = qm.run(
     exe_builtin,
     on=executor,
     shots=sample_shots,
     seed=SEED,
     parameters={"gammas": final_gammas, "betas": final_betas},
-).result
+)
 
-decoded_manual = spin_model.decode(result_manual)
-decoded_builtin = spin_model.decode(result_builtin)
+decoded_manual = converter.decode(result_manual)
+decoded_builtin = converter.decode(result_builtin)
 print(f"Hand-built mean energy: {decoded_manual.mean_energy:.4f}")
 print(f"Built-in mean energy:   {decoded_builtin.mean_energy:.4f}")
 # The built-in program contains no explicit R_Z gates.
@@ -1002,13 +1003,13 @@ rz_count = qm.resources.logical_operation_count("quantum.rz")
 assert rz_count.identifier not in builtin_study.values
 # With the same seed, the two circuits give the same samples here, and so the
 # same mean.
-assert result_manual.counts == result_builtin.counts
+assert result_manual.result.counts == result_builtin.result.counts
 assert decoded_manual.mean_energy == decoded_builtin.mean_energy
 
 # %% [markdown]
 # ## Summary
 #
-# In this tutorial we:
+# In this notebook we:
 #
 # 1. Wrote MaxCut on a 5-vertex graph as an Ising model on spin variables with
 #    `BinaryModel.from_ising`, and found the exact largest cut, of size 5, by
@@ -1032,7 +1033,7 @@ assert decoded_manual.mean_energy == decoded_builtin.mean_energy
 # MaxCut on 3-regular graphs and may need to change with the model.
 #
 # For a problem with a constraint, written with JijModeling and solved with the
-# higher-level `QAOAExperiment`, see
+# higher-level `QAOAConverter`, see
 # [QAOA for Graph Partitioning](qaoa_graph_partition).
 
 # %% [markdown]

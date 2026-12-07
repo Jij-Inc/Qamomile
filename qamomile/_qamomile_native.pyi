@@ -149,6 +149,7 @@ __all__ = [
     "evaluate_resource_expression",
     "execute_reference_at",
     "execute_reference_batch_at",
+    "gf2_monomial_supports",
     "grover_iteration_count",
     "infer_classical_result_type",
     "infer_declared_function_application",
@@ -201,6 +202,7 @@ __all__ = [
     "lower_optimized_adjoint_calls_for_target",
     "minimum_pce_qubits",
     "modular_addition_residue",
+    "modular_multi_exponentiation_width",
     "module_semantic_digest",
     "mottonen_amplitude_coordinates",
     "mottonen_rotation_schedule",
@@ -227,7 +229,10 @@ __all__ = [
     "plan_modular_multiplication",
     "plan_pauli_realization",
     "plan_qwc_pauli_expectation",
+    "plan_regev",
+    "plan_sparse_access_encoding",
     "plan_sparse_lookup",
+    "plan_state_preparation_encoding",
     "plan_target",
     "plan_target_lowering",
     "plan_xor_lookup",
@@ -241,6 +246,8 @@ __all__ = [
     "project_scalar_parameters",
     "project_surface_code_resources",
     "project_visualization",
+    "qdrift_schedules",
+    "qdrift_step_count",
     "rank_resource_hotspots",
     "real_operation_facts",
     "remap_observable",
@@ -1649,9 +1656,9 @@ class SparsePolynomial:
         r"""
         Return a model normalized by its degree-wise root-mean-square scale.
         """
-    def exact_integer_encoding(self, threshold: builtins.float) -> tuple[SparsePolynomial, builtins.float, builtins.str, builtins.int]:
+    def gas_integer_encoding(self, threshold: builtins.float, approximate: builtins.bool, precision: typing.Optional[builtins.int]) -> tuple[SparsePolynomial, builtins.float, builtins.str, builtins.int, builtins.bool, builtins.bool]:
         r"""
-        Return an exact integer model, scale, strict threshold, and safe width.
+        Return the integer GAS objective, exact offset, width, and quantization flags.
         """
     def hamiltonian(self) -> tuple[bytes, builtins.bool]:
         r"""
@@ -2225,6 +2232,11 @@ def execute_reference_batch_at(payload: bytes | ReferenceProgramHandle, bindings
     Execute an ordered batch through one restored Reference program.
     """
 
+def gf2_monomial_supports(width: builtins.int, modulus: builtins.str) -> builtins.list[builtins.list[builtins.int]]:
+    r"""
+    Plan reduced binary polynomial monomial supports.
+    """
+
 def grover_iteration_count(num_qubits: builtins.str, num_marked: builtins.str) -> builtins.str:
     r"""
     Derive the bounded arbitrary-precision Grover iteration count.
@@ -2483,6 +2495,11 @@ def modular_addition_residue(width: builtins.str, value: builtins.str, modulus: 
     Return one native canonical modular-addition residue as decimal text.
     """
 
+def modular_multi_exponentiation_width(bases: typing.Sequence[builtins.int], modulus: builtins.int, coordinate_width: builtins.int, product_tree: builtins.bool) -> builtins.int:
+    r"""
+    Validate integer inputs and return the width of a modular target.
+    """
+
 def module_semantic_digest(payload: bytes) -> bytes:
     r"""
     Derive the debug-erased semantic identity of one verified module.
@@ -2607,9 +2624,24 @@ def plan_qwc_pauli_expectation(observable: bytes, total_shots: builtins.str, bas
     Plan deterministic QWC groups and one exact total-shot allocation.
     """
 
+def plan_regev(bases: typing.Sequence[builtins.int], modulus: builtins.int, coordinate_width: builtins.int, radius: builtins.float) -> tuple[builtins.list[builtins.int], builtins.int, tuple[builtins.int, builtins.list[builtins.float], builtins.list[builtins.float], builtins.float]]:
+    r"""
+    Derive squared bases, target width, and Gaussian preparation angles.
+    """
+
+def plan_sparse_access_encoding(dimension: builtins.int, entries: typing.Sequence[tuple[builtins.int, builtins.int, builtins.float, builtins.float]], exact_integer: builtins.bool, max_error: builtins.float) -> tuple[builtins.list[builtins.list[builtins.int]], builtins.list[builtins.list[builtins.int]], builtins.list[builtins.list[builtins.int]], builtins.list[tuple[builtins.float, builtins.float]], builtins.float, builtins.float]:
+    r"""
+    Plan sparse reversible lookup tables, value rotations, and an error certificate.
+    """
+
 def plan_sparse_lookup(columns: typing.Sequence[typing.Sequence[builtins.str]], values: typing.Sequence[typing.Sequence[builtins.str]], column_width: builtins.str, value_width: typing.Optional[builtins.str]) -> SparseLookupPlan:
     r"""
     Derive one bounded sparse row/slot lookup schedule.
+    """
+
+def plan_state_preparation_encoding(dimension: builtins.int, entries: typing.Sequence[tuple[builtins.int, builtins.int, builtins.float, builtins.float]], exact_integer: builtins.bool, max_error: builtins.float) -> tuple[builtins.list[tuple[builtins.int, builtins.list[builtins.float], builtins.list[builtins.float], builtins.float]], builtins.list[tuple[builtins.int, builtins.list[builtins.float], builtins.list[builtins.float], builtins.float]], builtins.float, builtins.float]:
+    r"""
+    Plan row and column state preparations and certify their reconstructed block.
     """
 
 def plan_target(payload: bytes | VerifiedProgramHandle, supported: typing.Sequence[builtins.str]) -> TargetCapabilityPlan:
@@ -2670,6 +2702,16 @@ def project_surface_code_resources(logical_qubits: bytes, non_clifford_gates: by
     """
 
 def project_visualization(source: typing.Any, *, family: builtins.bool = ..., loops: builtins.str = ..., inline_depth: builtins.int = ..., max_nodes: builtins.int = ...) -> VisualizationProjection: ...
+
+def qdrift_schedules(coefficients: typing.Sequence[builtins.float], steps: builtins.int, num_circuits: builtins.int, seed: bytes | None = None) -> builtins.list[builtins.list[tuple[builtins.int, builtins.float]]]:
+    r"""
+    Compute qDRIFT coefficient schedules before Python builds quantum kernels.
+    """
+
+def qdrift_step_count(coefficients: typing.Sequence[builtins.float], time: builtins.float, epsilon: builtins.float) -> builtins.int:
+    r"""
+    Choose qDRIFT steps from the full error bound before building quantum kernels.
+    """
 
 def rank_resource_hotspots(candidates: typing.Sequence[tuple[typing.Optional[typing.Sequence[builtins.int]], builtins.str, builtins.str]], limit: builtins.int) -> builtins.list[builtins.int]:
     r"""

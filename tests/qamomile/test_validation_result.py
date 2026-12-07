@@ -260,12 +260,12 @@ def test_batch_preserves_its_initial_result_kind_across_endpoint_changes(
     assert len(endpoint.invocations) == len(parameters)
 
 
-def test_optimization_run_cannot_pair_a_validation_report_with_prior_samples():
-    from qamomile.optimization import BinaryModel, OptimizationRun, QAOAExperiment
+def test_optimization_converter_requires_samples_to_decode_a_run():
+    from qamomile.optimization import BinaryModel, QAOAConverter
 
-    experiment = QAOAExperiment(BinaryModel.from_hubo({(0,): 1.0}), layers=0)
-    prior = experiment.run(on=qm.Reference(), gammas=(), betas=(), shots=2)
-    validation_record = replace(prior.execution, result=_report())
+    converter = QAOAConverter(BinaryModel.from_hubo({(0,): 1.0}))
+    record = qm.run(converter.program(layers=0), on=qm.Reference(), shots=2)
+    validation_record = replace(record, result=_report())
 
     with pytest.raises(TypeError, match="(?i)sampl"):
-        OptimizationRun(prior.identity, validation_record, prior.samples)
+        converter.decode(validation_record)

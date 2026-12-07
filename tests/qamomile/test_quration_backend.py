@@ -108,6 +108,21 @@ def test_quration_shared_static_variational_and_evolution() -> None:
     exercise_static_product_formula_backend(endpoint=QurationLocal(), seed=2)
 
 
+def test_quration_executes_static_qdrift_composition() -> None:
+    """Concrete qDRIFT angles use the same source as parameterized targets."""
+    from .test_qdrift import exercise_static_qdrift_backend
+
+    exercise_static_qdrift_backend(endpoint=QurationLocal(), seed=2)
+
+
+def test_quration_rejects_qdrift_runtime_time() -> None:
+    """qDRIFT does not bypass Quration's static-angle capability boundary."""
+    from .test_qdrift import qdrift_sample
+
+    with pytest.raises(qm.ArtifactError, match="parameterized_execution"):
+        qm.compile(qdrift_sample, to=Quration())
+
+
 def test_quration_expectation_uses_portable_pauli_readout() -> None:
     """Expectation estimation uses ordinary endpoint measurement execution."""
     from .test_stdlib import amplitude_two_state
@@ -354,15 +369,22 @@ def test_quration_qubit_selection() -> None:
 
 def test_quration_rejects_exact_fractional_gas_control_width() -> None:
     """Exact encoding cannot bypass the SDK's existing controlled-gate limit."""
-    from qamomile.optimization import BinaryModel, GASExperiment
+    from qamomile.optimization import BinaryModel, GASConverter
 
-    experiment = GASExperiment(
+    conv = GASConverter(
         BinaryModel.from_hubo({(4,): 0.25, (9,): 0.5}),
-        threshold=0.2,
         approximate_real_coefficients=False,
     )
     with pytest.raises(qm.CapabilityError, match="Q8904.*controls"):
-        experiment.compile(to=Quration())
+        qm.compile(conv.program(threshold=0.2), to=Quration())
+
+
+def test_quration_rejects_the_runtime_converter_ansatz(
+    measured_converter_program: qm.Program,
+) -> None:
+    """The PCE and QRAO state preparation needs launch angles Quration lacks."""
+    with pytest.raises(qm.ArtifactError, match="parameterized_execution"):
+        qm.compile(measured_converter_program, to=Quration())
 
 
 def test_quration_rejects_keyed_runtime_parameters() -> None:

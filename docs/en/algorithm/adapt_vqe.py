@@ -20,7 +20,7 @@
 #
 # # Calculating the Hydrogen Molecule Ground-State Energy with ADAPT-VQE
 #
-# In this tutorial, we implement ADAPT-VQE with Qamomile to calculate the ground-state energy curve of $\mathrm{H}_2$ in the STO-3G basis at eight bond lengths and compare it with full configuration interaction (FCI).
+# In this notebook, we implement ADAPT-VQE with Qamomile to calculate the ground-state energy curve of $\mathrm{H}_2$ in the STO-3G basis at eight bond lengths and compare it with full configuration interaction (FCI).
 # The variational quantum eigensolver (VQE) depends on the wavefunction ansatz chosen in advance. ADAPT-VQE, proposed by {cite:t}`grimsley2019`, instead constructs an ansatz by adding operators one at a time according to the molecule being studied. This can reduce the number of parameters and the circuit depth.
 
 # %% [markdown]
@@ -687,7 +687,7 @@ plt.show()
 # %% [markdown]
 # ## Summary
 #
-# This tutorial explained the method proposed by {cite:t}`grimsley2019` and showed how to implement it with Qamomile.
+# This notebook explained the method proposed by {cite:t}`grimsley2019` and showed how to implement it with Qamomile.
 # The key points are:
 #
 # * ADAPT-VQE is a hybrid quantum–classical algorithm that selects operators using energy gradients and progressively grows the ansatz.

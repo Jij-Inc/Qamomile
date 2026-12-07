@@ -11,9 +11,10 @@ license = "Apache-2.0"
 license-files = ["LICENSE.txt"]
 requires-python = ">=3.11, <4"
 dependencies = [
-    "ommx>=2.3.3",
+    "ommx>=2.3.3,<3",
     "protobuf>=5.29,<6",
     "pyqsp>=0.2.0",
+    "typing-extensions>=4.12",
 ]
 
 [project.scripts]
@@ -116,7 +117,7 @@ braket = [
 ]
 qbraid = [
     # Circuit transport does not use qBraid's IBM Runtime provider.
-    "qbraid>=0.12,<0.13",
+    "qbraid>=0.13,<0.14",
     "qiskit>=2.3.0,<3",
     "qiskit-qasm3-import>=0.5.1",
     "packaging>=20.0",
@@ -192,6 +193,8 @@ dev = [
 docs = [
     { include-group = "dev" },
     "kagglehub>=1.0.2",
+    "markdown-it-py>=4",
+    "mdit-py-plugins>=0.5",
     # Keep engine constraints aligned with project.optional-dependencies.
     "quri-parts-core>=0.21.1",
     "quri-parts-circuit>=0.21.1",

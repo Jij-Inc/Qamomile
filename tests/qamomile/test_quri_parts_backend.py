@@ -359,6 +359,15 @@ def test_quri_parts_executes_product_formula_composition() -> None:
     exercise_product_formula_backend(endpoint=Qulacs(), seed=2)
 
 
+def test_quri_parts_executes_qdrift_composition() -> None:
+    """Qulacs executes seeded qDRIFT through ordinary Pauli evolution."""
+    from qamomile.quri_parts import Qulacs
+
+    from .test_qdrift import exercise_qdrift_backend
+
+    exercise_qdrift_backend(endpoint=Qulacs(), seed=2)
+
+
 def test_quri_parts_executes_uniformly_controlled_rotation() -> None:
     """Qulacs executes the public function-composed Gray walk."""
 
@@ -580,7 +589,7 @@ def test_quri_parts_public_circuit_supports_both_estimator_paths() -> None:
 def test_quri_parts_public_circuit_flattens_qaoa_coordinates_by_first_use() -> None:
     """Aggregate QAOA parameters retain the documented SDK binding order."""
 
-    from qamomile.optimization import BinaryModel, QAOAExperiment
+    from qamomile.optimization import BinaryModel, QAOAConverter
     from qamomile.quri_parts import QuriParts, load_circuit
 
     model = BinaryModel.from_ising(
@@ -588,7 +597,7 @@ def test_quri_parts_public_circuit_flattens_qaoa_coordinates_by_first_use() -> N
         constant=-0.5,
         variables=range(2),
     )
-    artifact = QAOAExperiment(model, layers=2).compile(to=QuriParts()).artifact
+    artifact = qm.compile(QAOAConverter(model).program(layers=2), to=QuriParts())
     circuit = load_circuit(artifact)
 
     assert circuit.qubit_count == 2

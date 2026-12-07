@@ -1,38 +1,29 @@
-"""QSVT filtering retains the original model domain in its public lifecycle."""
-
-from __future__ import annotations
+"""QSVT decode types follow the problem type and allow zero successes."""
 
 from typing import assert_type
 
+import ommx.v1
+
 import qamomile as qm
 from qamomile.optimization import (
-    BinaryDomain,
     BinaryModel,
-    CompiledQSVTEigenstateFilterExperiment,
     DecodedSamples,
-    QSVTEigenstateFilterExperiment,
-    QSVTFilterRun,
-    SpinDomain,
+    QSVTEigenstateFilterConverter,
 )
-from qamomile.stdlib import QSVTPhases, signals
+from qamomile.stdlib import QSVTPhases
 
 
-def _check_filter_domain_types(result: qm.SampleResult) -> None:
-    """Compilation, success readout, and postselection preserve domain types."""
-
+def _check_filter_types(instance: ommx.v1.Instance, record: qm.RunRecord) -> None:
+    """Check both input forms against the same measurement record."""
     model = BinaryModel.from_hubo({(7,): 2.0}, constant=-0.5)
+    conv = QSVTEigenstateFilterConverter(model)
     phases = QSVTPhases.from_qsp_wx((0.0, 0.0))
-    experiment = QSVTEigenstateFilterExperiment(model, 0.75, phases=phases)
-    assert_type(experiment, QSVTEigenstateFilterExperiment[BinaryDomain])
-    assert_type(experiment.decode(result), DecodedSamples[BinaryDomain] | None)
-    assert_type(experiment.success_probability(result), float)
-    compiled = experiment.compile(to=qm.Reference().target)
-    assert_type(compiled, CompiledQSVTEigenstateFilterExperiment[BinaryDomain])
-    run = compiled.run(on=qm.Reference(), shots=8)
-    assert_type(run, QSVTFilterRun[BinaryDomain])
-    assert_type(run.samples, DecodedSamples[BinaryDomain] | None)
-    assert_type(run.success, signals.SuccessEstimate)
-    assert_type(run.success_probability, float)
-    spin = QSVTEigenstateFilterExperiment(model.to_ising(), 0.75, phases=phases)
-    assert_type(spin, QSVTEigenstateFilterExperiment[SpinDomain])
-    assert_type(spin.run(on=qm.Reference(), shots=8), QSVTFilterRun[SpinDomain])
+    assert_type(conv.program(mu=0.75, phases=phases), qm.Program)
+    assert_type(conv.decode(record), DecodedSamples | None)
+    assert_type(
+        QSVTEigenstateFilterConverter(model.to_ising()).decode(record),
+        DecodedSamples | None,
+    )
+    assert_type(
+        QSVTEigenstateFilterConverter(instance).decode(record), ommx.v1.SampleSet | None
+    )
