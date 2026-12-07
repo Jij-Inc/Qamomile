@@ -43,6 +43,7 @@ def pauli_evolve(
     Each engine can use native implementations:
     - Qiskit: PauliEvolutionGate
     - QuriParts: PauliRotation gates
+    - HUGR: native ZZPhase for uncontrolled two-qubit terms
     - Others: fallback decomposition (basis change + CNOT ladder + RZ)
 
     Args:

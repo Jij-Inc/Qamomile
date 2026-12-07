@@ -3384,7 +3384,7 @@ def _lower_pauli_evolution(
         EmitError: If the Hamiltonian is unbound, the qubit operand is not a
             fixed vector, or a Pauli term addresses outside the register.
     """
-    from tket_exts import quantum
+    from tket_exts import qsystem, quantum
 
     import qamomile.observable as qm_o
 
@@ -3433,25 +3433,21 @@ def _lower_pauli_evolution(
                 [wire] = builder.add_op(quantum.Sdg, wire)
                 [wire] = builder.add_op(quantum.H, wire)
             selected[item_index] = wire
-        for index in range(len(selected) - 1):
-            selected[index], selected[index + 1] = builder.add_op(
-                quantum.CX,
-                selected[index],
-                selected[index + 1],
-            )
-        rotation = _rotation_wire(
-            builder,
-            operation.gamma,
-            environment,
-            scale=direction * 2.0 * float(coefficient.real),
-        )
-        [selected[-1]] = builder.add_op(quantum.Rz, selected[-1], rotation)
-        for index in range(len(selected) - 2, -1, -1):
-            selected[index], selected[index + 1] = builder.add_op(
-                quantum.CX,
-                selected[index],
-                selected[index + 1],
-            )
+        scale = direction * 2.0 * float(coefficient.real)
+        if len(selected) == 2:
+            radians = _angle_wire(builder, operation.gamma, environment, scale)
+            selected = list(builder.add_op(qsystem.ZZPhase, *selected, radians))
+        else:
+            for index in range(len(selected) - 1):
+                selected[index], selected[index + 1] = builder.add_op(
+                    quantum.CX, selected[index], selected[index + 1]
+                )
+            rotation = _rotation_wire(builder, operation.gamma, environment, scale)
+            [selected[-1]] = builder.add_op(quantum.Rz, selected[-1], rotation)
+            for index in range(len(selected) - 2, -1, -1):
+                selected[index], selected[index + 1] = builder.add_op(
+                    quantum.CX, selected[index], selected[index + 1]
+                )
         for item_index in range(len(operators) - 1, -1, -1):
             item = operators[item_index]
             wire = selected[item_index]
