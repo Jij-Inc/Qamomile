@@ -568,4 +568,12 @@ def test_program_without_shot_reads_keeps_its_unguarded_qir():
     assert "shot_origin" not in context
     layout = _two_qubit_layout(bitcode)
     assert layout["conditional"] == 0
-    assert layout["unconditional"] >= _TWO_QUBIT_GATES
+    assert layout["unconditional"] == _TWO_QUBIT_GATES
+    blocks, _ = _entry_blocks(bitcode)
+    angles = [
+        call.args[0].value
+        for block in blocks
+        for call in _qis_calls(block)
+        if call.callee.name == "__quantum__qis__rzz__body"
+    ]
+    assert angles == pytest.approx([_THETA] * _TWO_QUBIT_GATES)

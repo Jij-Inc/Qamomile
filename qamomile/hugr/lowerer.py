@@ -2976,7 +2976,7 @@ def _lower_gate(
     live_qubits: dict[str, Any],
     inverse: bool = False,
 ) -> None:
-    """Lower a primitive gate through TKET's HUGR quantum extension.
+    """Lower a primitive gate through TKET's HUGR extensions.
 
     Args:
         operation (GateOperation): Qamomile gate operation.
@@ -2989,7 +2989,7 @@ def _lower_gate(
     Raises:
         EmitError: If vector operands or an unknown gate reach lowering.
     """
-    from tket_exts import quantum
+    from tket_exts import qsystem, quantum
 
     operands = operation.qubit_operands
     gate_type = operation.gate_type
@@ -3090,16 +3090,13 @@ def _lower_gate(
         outputs = [left, right]
     elif gate_type is GateOperationType.RZZ:
         assert operation.theta is not None
-        left, right = builder.add_op(quantum.CX, *qubits)
-        rotation = _rotation_wire(
+        radians = _angle_wire(
             builder,
             operation.theta,
             environment,
             scale=-1.0 if inverse else 1.0,
         )
-        [right] = builder.add_op(quantum.Rz, right, rotation)
-        left, right = builder.add_op(quantum.CX, left, right)
-        outputs = [left, right]
+        outputs = list(builder.add_op(qsystem.ZZPhase, *qubits, radians))
     elif gate_type is GateOperationType.CP:
         assert operation.theta is not None
         outputs = _lower_phase_on_controls(
@@ -3143,22 +3140,61 @@ def _rotation_wire(
     """
     from tket_exts import rotation
 
+    halfturns = _angle_wire(builder, theta, environment, scale, unit=math.pi)
+    [result] = builder.add_op(rotation.from_halfturns_unchecked, halfturns)
+    return result
+
+
+def _angle_wire(
+    builder: Any,
+    theta: Value,
+    environment: dict[str, Any],
+    scale: float,
+    *,
+    unit: float = 1.0,
+) -> Any:
+    """Emit a scaled floating-point angle in the gate's units.
+
+    Args:
+        builder (Any): HUGR dataflow builder.
+        theta (Value): Angle in radians.
+        environment (dict[str, Any]): UUID-to-wire mapping.
+        scale (float): Multiplier applied to the angle.
+        unit (float): Radians per unit, one for radians or pi for half-turns.
+
+    Returns:
+        Any: HUGR float64 wire.
+
+    Raises:
+        EmitError: If the angle is unresolved or a constant is non-finite.
+    """
     from hugr.std.float import FLOAT_OPS_EXTENSION, FloatVal
 
     if theta.is_constant():
         concrete = theta.get_const()
         assert concrete is not None
-        angle = float(concrete) * scale / math.pi
+        angle = float(concrete) * scale / unit
         if not math.isfinite(angle):
             raise EmitError("HUGR constant rotation angles must be finite")
-        [halfturns] = builder.load(FloatVal(angle))
-    else:
-        resolved_theta = _resolve_classical_argument(theta, builder, environment)
-        [factor] = builder.load(FloatVal(scale / math.pi))
+        [wire] = builder.load(FloatVal(angle))
+        return wire
+
+    wire = _resolve_classical_argument(theta, builder, environment)
+    if isinstance(theta.type, UIntType):
+        from hugr import tys
+        from hugr.std.float import FLOAT_T
+        from hugr.std.int import CONVERSIONS_EXTENSION
+
+        uint = _hugr_uint_type()
+        convert = CONVERSIONS_EXTENSION.get_op("convert_u").instantiate(
+            list(uint.args), concrete_signature=tys.FunctionType([uint], [FLOAT_T])
+        )
+        [wire] = builder.add_op(convert, wire)
+    if scale != 1.0 or unit != 1.0:
+        [factor] = builder.load(FloatVal(scale / unit))
         multiply = FLOAT_OPS_EXTENSION.get_op("fmul").instantiate()
-        [halfturns] = builder.add_op(multiply, resolved_theta, factor)
-    [result] = builder.add_op(rotation.from_halfturns_unchecked, halfturns)
-    return result
+        [wire] = builder.add_op(multiply, wire, factor)
+    return wire
 
 
 def _lower_global_phase(

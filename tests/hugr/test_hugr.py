@@ -2609,9 +2609,10 @@ def test_hugr_validates_composite_gate_and_reset_lowering() -> None:
     package = transpiler.to_hugr(_hugr_gate_coverage)
 
     transpiler.target.validate(package)
-    operations = [data.op for _, data in package.modules[0].nodes()]
-    assert any("name='Reset'" in str(op) for op in operations)
-    assert _hugr_operation_names(package).count("tket.global_phase.global_phase") == 2
+    names = _hugr_operation_names(package)
+    assert "tket.quantum.Reset" in names
+    assert names.count("tket.qsystem.ZZPhase") == 1
+    assert names.count("tket.global_phase.global_phase") == 2
 
 
 @pytest.mark.hugr
