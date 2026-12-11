@@ -33,7 +33,7 @@ from qamomile.circuit.ir.types import BitType, UIntType
 from qamomile.circuit.ir.value import ArrayValue, Value
 from qamomile.circuit.transpiler import CompiledProgram
 from qamomile.circuit.transpiler.errors import EmitError, ValidationError
-from qamomile.hugr import HugrTranspiler
+from qamomile.hugr import HugrExecutor, HugrTranspiler, SeleneExecutionOptions
 from qamomile.hugr.lowerer import (
     _lower_while,
     _resolve_transformed_power,
@@ -2609,9 +2609,10 @@ def test_hugr_validates_composite_gate_and_reset_lowering() -> None:
     package = transpiler.to_hugr(_hugr_gate_coverage)
 
     transpiler.target.validate(package)
-    operations = [data.op for _, data in package.modules[0].nodes()]
-    assert any("name='Reset'" in str(op) for op in operations)
-    assert _hugr_operation_names(package).count("tket.global_phase.global_phase") == 2
+    names = _hugr_operation_names(package)
+    assert "tket.quantum.Reset" in names
+    assert names.count("tket.qsystem.ZZPhase") == 1
+    assert names.count("tket.global_phase.global_phase") == 2
 
 
 @pytest.mark.hugr
@@ -2639,6 +2640,7 @@ def test_hugr_validates_semantic_composite_fallbacks(kernel: qmc.QKernel) -> Non
 
 
 @pytest.mark.hugr
+@pytest.mark.ci_smoke
 def test_hugr_lowers_pauli_evolution_only_at_target_boundary() -> None:
     """A semantic Hamiltonian evolution becomes validator-clean TKET ops."""
     hamiltonian = 0.25 * qm_o.X(0) + 0.5 * qm_o.Y(0) * qm_o.Z(1) + 0.75
@@ -2650,10 +2652,11 @@ def test_hugr_lowers_pauli_evolution_only_at_target_boundary() -> None:
     )
 
     transpiler.target.validate(package)
-    operations = [data.op for _, data in package.modules[0].nodes()]
-    assert sum("name='Rz'" in str(op) for op in operations) == 2
-    assert any("name='CX'" in str(op) for op in operations)
-    assert "tket.global_phase.global_phase" in _hugr_operation_names(package)
+    names = _hugr_operation_names(package)
+    assert names.count("tket.quantum.Rz") == 1
+    assert names.count("tket.qsystem.ZZPhase") == 1
+    assert "tket.quantum.CX" not in names
+    assert "tket.global_phase.global_phase" in names
 
 
 @pytest.mark.hugr
@@ -2697,9 +2700,34 @@ def test_hugr_lowers_uncontrolled_inverse_pauli_evolution() -> None:
     )
 
     transpiler.target.validate(package)
-    operations = [data.op for _, data in package.modules[0].nodes()]
-    assert sum("name='Rz'" in str(operation) for operation in operations) == 2
-    assert "tket.global_phase.global_phase" in _hugr_operation_names(package)
+    names = _hugr_operation_names(package)
+    assert names.count("tket.quantum.Rz") == 1
+    assert names.count("tket.qsystem.ZZPhase") == 1
+    assert "tket.quantum.CX" not in names
+    assert "tket.global_phase.global_phase" in names
+
+
+@pytest.mark.hugr
+@pytest.mark.ci_smoke
+@pytest.mark.parametrize(
+    ("kernel", "expected"),
+    [(_hugr_pauli_evolution, False), (_hugr_inverse_pauli_evolution, True)],
+)
+def test_two_qubit_pauli_evolution_on_selene(
+    tmp_path: Path, kernel: qmc.QKernel, expected: bool
+) -> None:
+    """On |++>, YX acts as Y on the first qubit and leaves the second in |+>."""
+    pytest.importorskip("selene_sim")
+    program = HugrTranspiler().transpile(
+        kernel,
+        bindings={"hamiltonian": -2.0 * qm_o.Y(0) * qm_o.X(1)},
+        parameters=["gamma"],
+    )
+    executor = HugrExecutor(options=SeleneExecutionOptions(seed=19, build_dir=tmp_path))
+    result = program.sample(
+        executor, shots=16, bindings={"gamma": math.pi / 8}
+    ).result()
+    assert {bits[0] for bits, _ in result.results} == {expected}
 
 
 @pytest.mark.hugr

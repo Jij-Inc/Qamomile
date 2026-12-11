@@ -37,6 +37,18 @@ def _rotation(theta: qmc.Float) -> qmc.Bit:
 
 
 @qmc.qkernel
+def _rzz_pair(offset: qmc.UInt, theta: qmc.Float) -> tuple[qmc.Bit, qmc.Bit]:
+    """Measure the difference between two ZZ angles."""
+    left = qmc.qubit("left")
+    right = qmc.qubit("right")
+    left = qmc.h(left)
+    left, right = qmc.rzz(left, right, offset)
+    left, right = qmc.inverse(qmc.rzz)(left, right, theta)
+    left = qmc.h(left)
+    return qmc.measure(left), qmc.measure(right)
+
+
+@qmc.qkernel
 def _complex(
     theta: qmc.Float, label: qmc.UInt
 ) -> tuple[qmc.Vector[qmc.Bit], qmc.Float, qmc.UInt]:
@@ -128,6 +140,18 @@ def test_public_sampling_reuses_parameterized_artifact(tmp_path) -> None:
         assert result.shots == 12
         assert executable.artifact.to_bytes() == original
     assert not executor.capabilities.supports_native_parameter_inputs
+
+
+@pytest.mark.ci_smoke
+def test_rzz_runtime_angles_and_inverse(tmp_path) -> None:
+    """A net ZZ angle of zero or pi gives opposite deterministic outcomes."""
+    program = HugrTranspiler().transpile(_rzz_pair, parameters=["offset", "theta"])
+    executor = HugrExecutor(options=SeleneExecutionOptions(seed=19, build_dir=tmp_path))
+    for theta, expected in [(1.0, False), (1.0 - math.pi, True)]:
+        result = program.sample(
+            executor, shots=8, bindings={"offset": 1, "theta": theta}
+        ).result()
+        assert result.results == [((expected, False), 8)]
 
 
 def test_run_and_structured_sample_preserve_types_order_and_uint_width(
