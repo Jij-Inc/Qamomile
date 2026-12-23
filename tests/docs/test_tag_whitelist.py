@@ -7,8 +7,8 @@ Three invariants are enforced per article (en + ja, every section):
 2. The tag list contains the **section tag** matching the article's
    containing directory (``tutorial`` / ``algorithm`` / ``usage`` /
    ``integration``). Section tags are the foundation of the
-   discovery UX — every article is reachable via its section's
-   ``tags/<section>.md`` page.
+   discovery UX — every article is reachable through the section's
+   tag chip, which opens the tag filter page for that tag.
 3. Every tag in the list is in ``ALLOWED_TAGS`` (the whitelist in
    ``docs/scripts/build_doc_tags.py``).
 

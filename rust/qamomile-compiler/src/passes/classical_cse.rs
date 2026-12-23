@@ -41,7 +41,8 @@ impl ClassicalCseWork {
 /// Rewrite one retained package and reverify it through the owner's decoder.
 ///
 /// Module and program share the traversal; only the verified typestate differs.
-fn run<P>(
+fn run<P: Clone>(
+    original: &P,
     package: &wire::QCorePackageProto,
     max_work: u64,
     reverify: impl FnOnce(&[u8]) -> Result<P, crate::CompilerError>,
@@ -53,6 +54,12 @@ fn run<P>(
         if let Some(body) = &mut function.body {
             rewrite_block(body, &mut HashMap::new(), &mut work);
         }
+    }
+    if work.removed == 0 {
+        return Ok(ClassicalCseResult {
+            program: original.clone(),
+            work,
+        });
     }
     let bytes = seal_package(package).map_err(|e| OptimizationError::invalid(e.to_string()))?;
     let program = reverify(&bytes).map_err(|e| OptimizationError::invalid(e.to_string()))?;
@@ -174,7 +181,12 @@ impl VerifiedModule {
         &self,
         max_work: u64,
     ) -> Result<ClassicalCseResult<Self>, OptimizationError> {
-        run(&self.local.checked.package, max_work, Self::from_bytes)
+        run(
+            self,
+            &self.local.checked.package,
+            max_work,
+            Self::from_bytes,
+        )
     }
 }
 
@@ -187,6 +199,11 @@ impl VerifiedProgram {
         &self,
         max_work: u64,
     ) -> Result<ClassicalCseResult<Self>, OptimizationError> {
-        run(&self.local.checked.package, max_work, Self::from_bytes)
+        run(
+            self,
+            &self.local.checked.package,
+            max_work,
+            Self::from_bytes,
+        )
     }
 }

@@ -5,6 +5,63 @@ multi-level optimization pipeline. Import compiler extension APIs from
 `qamomile.compilation`; `qamomile.optimization` contains mathematical optimization
 workflows and models.
 
+## Compilation lifecycle and native views
+
+Restoring a Program retains its native owner so repeated compiler use does not
+re-encode its Python projection. The source identity comes from Rust's verified
+package digest, exposed as `Program.canonical_digest`; `semantic_digest`
+deliberately erases source metadata.
+Native-built/restored Modules also retain their verified owner: selecting a
+family, specializing Const bindings and building analysis requests do not
+reconstruct Python function bodies. Verification of source images remains eager
+in Rust; Python IR fields are decoded on inspection, editing, equality, hashing
+or display. Module inspection and dataclass replacement still expose ordinary
+immutable declarations with native callable contracts. Serialization and
+specialization requests retain their existing canonical formats.
+Include that inspection in your measurement when the application needs it.
+Export/pickling retains ordinary canonical source bytes without native handles.
+
+Compilation retains the original verified source and computes logical resource
+detail on its first metric query, explanation or persistence operation. SDK
+emission facts remain immediately available. Type, ownership, ABI and target
+checks still run during compilation; no unknown logical cost is replaced by
+zero. Resource-specific errors now arise on observation, and a target rejection
+can surface before those optional diagnostics. For eager analysis/diagnostics,
+use `study = qm.resources.logical(program)` followed by
+`qm.compile(study, to=target, ...)`. Both paths persist identical resource data.
+
+Flat circuit bodies can retain an immutable native owner for direct SDK
+transport. Inspecting `body.instructions`, comparing, hashing or pickling a
+public circuit block materializes its ordinary immutable instruction tuple.
+Replacing its instructions creates an independent block and invalidates native
+transport reuse. Include inspection work in a timing boundary when the caller
+actually needs that public representation; SDK circuit output uses the checked
+native rows directly. Verification and ABI checks remain eager.
+
+```python
+import qamomile as qm
+
+@qm.qkernel
+def reused_rotation(theta: qm.Param[qm.Real]) -> qm.Shot[qm.Bits[1]]:
+    state = qm.qubits(1)
+    state = qm.rx(state, theta)
+    return qm.measure(state)
+
+reused_program = qm.specialize(reused_rotation)
+reused_artifact = qm.compile(reused_program, to=qm.Reference())
+reused_results = [
+    qm.execute(
+        reused_artifact, on=qm.Reference(), parameters={"theta": angle}, shots=4
+    )
+    for angle in (0.0, 3.141592653589793)
+]
+assert reused_artifact.report.resources.to_bytes() == qm.resources.logical(
+    reused_program
+).to_bytes()
+```
+
+## Explicit extension composition
+
 ```python
 import qamomile as qm
 from qamomile.compilation import (
@@ -49,9 +106,15 @@ configured = base.replace(
 
 The standard public pass is `qcore.simplify`. `append`, `insert_before`,
 `insert_after`, and `replace` return a new pipeline; the base remains unchanged.
-An explicit pipeline runs only its listed passes. `OptimizationPipeline()` skips
-optional optimization while retaining mandatory native verification. Omitting
-`optimizer` retains ordinary built-in target preparation. Names beginning with
+Omitting `optimizer` in `qm.compile` or `qm.run` on source selects
+`OptimizationPipeline.standard()` before target planning. A supplied pipeline
+runs only its listed passes. Use `optimizer=None` or `OptimizationPipeline()`
+to skip optional compiler passes. Native verification, required lowering and
+SDK-specific transformations still apply. Code that previously forwarded
+`None` to get the default must now omit the argument. When running a compiled
+artifact, omit `optimizer` entirely.
+
+Names beginning with
 `qcore.`, `family.`, `realization.`, and `circuit.` are reserved for built-in implementations; custom passes use their own
 namespaced identifiers. Invalid or duplicate IDs fail before invocation.
 
@@ -83,7 +146,13 @@ approximate strategies require a separately defined error-budget contract.
 
 Compilation retains the original source and logical resource study. Receipts
 identify the ordered passes, versions, configuration, target policy, seed, and
-prepared result. Artifact identities distinguish different selected pipelines.
+prepared result. The QAMOPT02 receipt stores the SHA-256 digest of the
+target fingerprint. Artifact identities distinguish different selected pipelines.
+Passes still receive the original fingerprint in their
+context, and execution checks the full fingerprint on the artifact.
+Recompile artifacts containing QAMOPT01 receipts from source before use.
+Recompilation changes the execution identity, so retain the original artifact
+and compatible software for any pending jobs.
 Artifacts persist the native preparation without callbacks or credentials;
 execution, launch materialization, and artifact restoration do not invoke the
 extension again. A pass failure propagates; compilation never silently substitutes
@@ -180,8 +249,9 @@ preserves classical parameter stages and dependent quantum types. Structured
 inversion currently requires one owned carry and unchanged classical carries;
 unsupported forms fail closed.
 `max_work` is a per-native-invocation bound, not a whole-compilation time limit.
-Generic cross-stage candidate search, a global search budget, approximate passes,
-and a built-in paid/cloud transport are not supplied by this API.
+Generic cross-stage candidate search, a global search budget, approximate
+optimization algorithms, and a built-in paid/cloud transport are not supplied
+by this API.
 
 ## Read device facts and program intent
 

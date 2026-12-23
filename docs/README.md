@@ -25,7 +25,7 @@ notebooks, so they are suitable for an initial preview or prose-only changes.
 The first build needs network access to download the Jupyter Book theme.
 Both language configurations pin the same stable theme release. Update it
 together with Jupyter Book in `uv.lock`, then check both language builds,
-including the tag pages that are hidden from the sidebar.
+including the tag filter page that is hidden from the sidebar.
 
 `UV_NO_SYNC=1` keeps the prepared docs environment for every `uv run` inside
 the script. A later plain `uv sync` can remove docs-only dependencies; repeat
@@ -56,7 +56,7 @@ uv run --no-sync python -m ipykernel install --sys-prefix --name python3 --displ
 ```
 
 Commit the edited `.py` source and its executed `.ipynb` pair. Generated API
-pages, tag pages, injected tag blocks, and `_build_src/` stay out of committed
+pages, the tag filter page, injected tag blocks, and `_build_src/` stay out of committed
 source. Authoring policies, templates, and the full command reference follow.
 
 ## Overview
@@ -81,27 +81,23 @@ This documentation system uses a modern workflow where:
 
 ## Authoring Policy
 
-The published article set includes introductory tutorials, algorithm walkthroughs,
-the BinaryModel usage guide, and integration guides, mirrored in English and
-Japanese. These are the topics retained from `main`;
-their examples use the current Qamomile API. Keep section indexes aligned with
-the actual articles. Compiler boundaries are documented in the
-[Rust crate](../rust/qamomile-compiler/src/lib.rs) and
-[Python package](../qamomile/__init__.py); regression-only programs belong under
-`tests/`.
+Choose a section by what the reader will learn. The introduction in each section's `index.md` describes its scope. Use the [template table](skeletons/README.md#available-skeletons) to select an English and Japanese pair. Keep each section index in sync with its articles.
 
-The rules for writing a page live in the
-[docs-authoring skill](../.claude/skills/docs-authoring/SKILL.md). Read it
-before adding or editing a page. It applies to human authors as well as agents.
+For details on compiler responsibilities, see the [Rust crate](../rust/qamomile-compiler/src/lib.rs) and [Python package](../qamomile/__init__.py).
 
-- [Choosing a section](../.claude/skills/docs-authoring/SKILL.md#choosing-a-section)
-  decides where a new page goes.
-- The [section guidance](../.claude/skills/docs-authoring/references/section-guidance.md)
-  says who each section is for, what its pages cover, and what they leave out.
-  The paragraph at the top of each section `index.md` tells readers the same
-  thing. Change both together.
-- The [page conventions](../.claude/skills/docs-authoring/references/page-conventions.md)
-  apply to every article page.
+### Article conventions
+
+- Give each article one purpose. Start with a short paragraph explaining what
+  the reader will do, then introduce each step before its code.
+- Use the same lowercase snake_case filename in both languages, such as
+  `portfolio_pce.py`. The filename determines the page URL and the link
+  from the section index.
+- Keep the template's Jupytext header and standard `python3` kernel. Match
+  tags, section order, and executable code across both languages.
+- Explain what the results show and check the expected behavior with
+  assertions. Cite the algorithm and any theoretical claims.
+- Use the article title for its index card and check that the card opens
+  the article. Keep regression tests in `tests/`.
 
 ### Skeletons
 
@@ -192,7 +188,7 @@ setup.
 
 ### Checking paragraphs
 
-Before requesting review, check that new and edited prose follows the shared [paragraph conventions](../.claude/skills/docs-authoring/references/page-conventions.md#paragraphs). Run this command from the repository root.
+Keep each prose paragraph on one source line and separate paragraphs with a blank line. To check edited paragraphs, run this command from the repository root.
 
 ```bash
 uv run --no-sync python -m docs.check_changed_prose
@@ -202,7 +198,7 @@ The check compares the working tree, including new files, with the common ancest
 
 ### Editing an existing page
 
-1. Edit the `.py` source following the [notebook authoring conventions](../.claude/skills/docs-authoring/references/page-conventions.md).
+1. Edit the `.py` source following the [article conventions](#article-conventions).
 2. Sync, execute, and build the edited page.
 
    English page:
@@ -222,22 +218,19 @@ The check compares the working tree, including new files, with the common ancest
    `page-build` is for runnable pages. It updates and executes only the
    specified paired `.ipynb` files, then rebuilds the affected language from
    `_build_src/`, where tag-related content is injected and all section
-   sources are synced with jupytext. Do not use it for pages that need API
-   keys or other credentials unless those credentials are configured and the
-   remote execution is authorized by the task. For translation or source edits
-   without remote execution, sync the paired notebook with
-   `uv run jupytext --to ipynb --update <page.py>` and report that execution
-   remains unverified.
+   sources are synced with Jupytext. If a page calls a remote service, run it
+   only with permission and the required credentials. To edit or translate the
+   page without calling the service, run
+   `uv run jupytext --to ipynb --update <page.py>`. This updates the notebook
+   source without running the cells. Note any untested examples in the pull
+   request.
 
 ### Creating a new page
 
-1. **Choose the section** with the
-   [docs-authoring skill](../.claude/skills/docs-authoring/SKILL.md#choosing-a-section)
-   and read its section guidance. Then **choose the English and Japanese
-   templates** for the article type in the
-   [skeleton guide](skeletons/README.md). Use the same article filename in the
-   matching `en/` and `ja/` sections and translate the English article using the
-   Japanese template.
+1. **Choose a section and template pair** using the
+   [skeleton guide](skeletons/README.md#available-skeletons). Copy the templates
+   into the matching `en/` and `ja/` sections. Follow the
+   [article conventions](#article-conventions) in both languages.
 
 2. **Update the section landing page** by adding a bullet/link in
    the matching `<section>/index.md`. Section index pages are
@@ -253,8 +246,8 @@ The check compares the working tree, including new files, with the common ancest
 3. **Check navigation and bibliography settings** in `myst.yml` ([en](en/myst.yml) /
    [ja](ja/myst.yml)). The toc uses
    `pattern: <section>/*.ipynb`, so any new `.ipynb` you drop into
-   the section is auto-discovered. (Per-tag pages and the per-tag
-   listing are similarly discovered via `pattern: tags/*.md`.) If the page
+   the section is auto-discovered. (The tag filter page is similarly
+   discovered via `pattern: tags/*.md`.) If the page
    introduces a new bibliography file, register it under `project.bibliography`
    in both language configurations.
 
@@ -289,11 +282,11 @@ The check compares the working tree, including new files, with the common ancest
 
    `page-build` has already executed the specified page sources and rebuilt
    the affected language from `_build_src/`, where chip blocks,
-   browse-by-tag clouds, and per-tag pages are injected — your committed
+   and browse-by-tag clouds are injected — your committed
    source stays clean.
 
-7. **Review the source and paired notebook diff.** Commit and push when those
-   actions are part of the requested workflow.
+7. **Review the changes to the source and paired notebook.** Check that the
+   examples match and that the saved outputs show the results readers should see.
 
 ### Adding a new section directory
 
@@ -326,12 +319,9 @@ Update each of the following:
    ```
 3. **Register the section in [docs/scripts/build_doc_tags.py](scripts/build_doc_tags.py)**:
    - Map `"<new>"` to its required tag in `SECTIONS`.
-   - Add `"<new>"` to `ALLOWED_TAGS` as the section tag only when the user has
-     explicitly requested that taxonomy change. Adding a section does not by
-     itself authorize adding a tag.
-   - Add `"<new>": "<English title>"` to `STRINGS["en"]["section_titles"]`
-     and `"<new>": "<Japanese title>"` to `STRINGS["ja"]["section_titles"]`
-     so the section's name renders correctly on tag pages.
+   - Reuse an existing tag unless a change to the tag list was explicitly
+     requested. Adding a section alone does not require a new entry in
+     `ALLOWED_TAGS`.
 4. **Add the section to each `myst.yml` toc** ([en](en/myst.yml) /
    [ja](ja/myst.yml)), under the
    hand-written part. Use a `pattern:` child so any future article
@@ -365,11 +355,9 @@ Update each of the following:
    specific credentialed or side-effecting pages via `SKIP_TUTORIALS`.
 8. **Update the `Directory Guide` section of this README** to
    mention the new directory.
-9. **Write the section's guidance** as the
-   [docs-authoring skill](../.claude/skills/docs-authoring/SKILL.md#adding-a-section)
-   requires: the reader-facing paragraph in both `index.md` files, the entry in
-   the section guidance, and a template pair or the name of the existing
-   template the section uses.
+9. **Describe the section's scope** in both index introductions. Update the
+   [template table](skeletons/README.md#available-skeletons) with the template
+   pair for this section, reusing an existing pair when it fits.
 
 After these steps, run `./docs/build.sh build` to verify the new section
 appears in the rendered nav and that auto-managed content (chip
@@ -401,8 +389,7 @@ not currently parse inline Markdown there.
 
 | Output | Where it ends up | In git? |
 |---|---|---|
-| Tag landing page | `_build_src/<lang>/tags/index.md` | no |
-| Per-tag pages with article cards | `_build_src/<lang>/tags/<tag>.md` (one per tag) | no |
+| Tag landing page: chip cloud, all/any match controls, and one card per tagged article (the multi-tag filter) | `_build_src/<lang>/tags/index.md` | no |
 | Inline tag chips at the top of each article | injected into the `.py`/`.ipynb` inside `_build_src/<lang>/<section>/` | no |
 | Section-index card tag chips, thumbnail slots, and header links | injected into cards inside `_build_src/<lang>/<section>/index.md` | no |
 | Browse-by-tag chip cloud on each section's `index.md` | injected into `_build_src/<lang>/<section>/index.md` | no |
@@ -413,10 +400,25 @@ Where the script injects in the build-dir copy:
 |---|---|
 | Article `.py` body | inserted right after the first H1 |
 | Section `index.md` cards | matched by each card's `:link:` target (or an already linked header) and the corresponding article slug; generated output links the header so card tags can remain clickable |
-| Per-tag result cards | reuse the matching section `index.md` card body as the article summary |
+| Tag filter result cards | reuse the matching section `index.md` card body as the article summary |
 | Section `index.md` browse block | a whole `## Browse by tag` section is synthesised and inserted before the article card grid, or before the H2 that introduces that grid |
 
-The per-tag pages are picked up by mystmd via a single
+The landing page is filtered in the browser by
+[docs/assets/tag-filter.js](assets/tag-filter.js), which `inject_colab_launch.py`
+copies into each build and links from every HTML page. Clicking tag chips selects
+them, and the match switch chooses whether an article needs all or any of the
+selected tags. The selection lives only in the URL (`?tags=a,b&match=any`), so
+filtered views can be bookmarked or shared. Every tag chip on the site
+(article tops, section cards, browse-by-tag clouds, and the landing page
+itself) links to `/tags?tags=<tag>`, so a click lands on the filter with
+that tag preselected and the reader can add more tags there. The script only sets classes and
+attributes on the generated elements, and the `qamomile-tag-filter-*` class
+names are shared between `build_doc_tags.py`, the script, and
+`custom-theme.css` (a test keeps them in sync). Without JavaScript the controls
+stay hidden and the landing page shows every card unfiltered, so a chip
+click does not narrow the list. There are no per-tag pages.
+
+The landing page is picked up by mystmd via a single
 `- pattern: "tags/*.md"` toc entry in each language's `myst.yml`
 ([en](en/myst.yml), [ja](ja/myst.yml)) with `hidden: true`, so the
 script does **not** maintain any region inside those files. The committed

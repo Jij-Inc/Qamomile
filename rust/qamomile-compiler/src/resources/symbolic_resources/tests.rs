@@ -2,6 +2,38 @@ use super::*;
 use crate::resource_rules::RuleRelation;
 
 #[test]
+fn concrete_dependency_schedule_stays_literal_beyond_evaluation_depth_budget() {
+    let mut arena = ExpressionArena::default();
+    let one = arena.literal_u128(1).expect("one");
+    let mut scheduler = ParametricDependencyScheduler::new(&mut arena).expect("scheduler");
+    for _ in 0..2048 {
+        scheduler.step(&[0], one, &mut arena).expect("left");
+        scheduler.step(&[0, 1], one, &mut arena).expect("join");
+    }
+    assert!(arena.is_literal(scheduler.makespan(), "4096"));
+}
+
+#[test]
+fn integer_extrema_preserve_domain_and_arbitrary_precision() {
+    let mut arena = ExpressionArena::default();
+    let negative = arena.literal_i64(-2).expect("negative");
+    let large = BigInt::from(u128::MAX) + BigInt::from(1);
+    let positive = arena
+        .literal_bigint(&large.to_signed_bytes_be())
+        .expect("large");
+    let maximum = arena.extremum(true, [negative, positive]).expect("maximum");
+    let minimum = arena
+        .extremum(false, [negative, positive])
+        .expect("minimum");
+    assert!(arena.is_literal(maximum, &large.to_string()));
+    assert!(arena.is_literal(minimum, "-2"));
+    assert_eq!(
+        arena.node(maximum).expect("literal").domain(),
+        ResourceDomain::Integer
+    );
+}
+
+#[test]
 fn path_dependent_returns_keep_only_proven_zero_resource_components_exact() {
     let mut arena = ExpressionArena::default();
     let mut counts = Counts::zero(&mut arena).expect("zero counts");

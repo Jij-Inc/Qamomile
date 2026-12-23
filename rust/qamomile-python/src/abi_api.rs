@@ -6,7 +6,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBool, PyBytes, PyComplex, PyDict, PyFloat, PyInt, PyList, PyTuple};
 use qamomile_compiler::{
-    CircuitLaunchBinding, CircuitLaunchValue,
+    CircuitLaunchBinding, CircuitLaunchValue, ScalarParameterLeaf as NativeScalarParameterLeaf,
     ScalarParameterPathComponent as NativeScalarParameterPathComponent,
     bind_invocation as bind_native_invocation,
     bind_scalar_parameters as bind_native_scalar_parameters,
@@ -33,7 +33,7 @@ fn derive_artifact_abi<'py>(
     single_value: bool,
 ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
     let owner = program_owner(payload)?;
-    let program = &owner.verified;
+    let program = owner.verified();
     let abi = if single_value {
         program.value_abi()
     } else {
@@ -58,7 +58,7 @@ pub(super) fn validate_launch_parameters(
     bindings: &Bound<'_, PyDict>,
 ) -> PyResult<()> {
     let owner = program_owner(payload)?;
-    let program = &owner.verified;
+    let program = owner.verified();
     let launch_bindings = circuit_launch_bindings(bindings)?;
     program
         .validate_launch_parameters(&launch_bindings)
@@ -80,7 +80,6 @@ fn bind_invocation<'py>(
 }
 
 type ScalarParameterPathRow = (Option<u64>, Option<String>);
-type ScalarParameterRow = (String, Vec<ScalarParameterPathRow>, String);
 type ScalarParameterBindingRow<'py> = (
     String,
     Vec<ScalarParameterPathRow>,
@@ -99,27 +98,56 @@ fn scalar_parameter_path_rows(
         .collect()
 }
 
-/// Project a portable parameter ABI into ordered scalar SDK inputs.
+/// Immutable owner of a fully checked, bounded scalar ABI projection.
+#[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyclass)]
+#[cfg_attr(not(feature = "stub-gen"), pyo3_stub_gen_derive::remove_gen_stub)]
+#[pyclass(frozen, module = "qamomile._qamomile_native", skip_from_py_object)]
+struct ScalarParameterProjection {
+    leaves: Vec<NativeScalarParameterLeaf>,
+}
+
+#[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pymethods)]
+#[cfg_attr(not(feature = "stub-gen"), pyo3_stub_gen_derive::remove_gen_stub)]
+#[pymethods]
+impl ScalarParameterProjection {
+    /// Project checked identities without expanding tagged Python path objects.
+    #[getter]
+    #[gen_stub(override_return_type(type_repr = "list[tuple[str, tuple[int | str, ...], str]]"))]
+    fn leaves<'py>(&self, py: Python<'py>) -> PyResult<Vec<(String, Bound<'py, PyTuple>, String)>> {
+        self.leaves
+            .iter()
+            .map(|leaf| {
+                let path = leaf
+                    .path()
+                    .iter()
+                    .map(|component| match component {
+                        NativeScalarParameterPathComponent::Index(index) => {
+                            Ok(index.into_pyobject(py)?.into_any().unbind())
+                        }
+                        NativeScalarParameterPathComponent::Field(field) => {
+                            Ok(field.into_pyobject(py)?.into_any().unbind())
+                        }
+                    })
+                    .collect::<PyResult<Vec<Py<PyAny>>>>()?;
+                Ok((
+                    leaf.name().to_owned(),
+                    PyTuple::new(py, path)?,
+                    leaf.scalar_type().as_str().to_owned(),
+                ))
+            })
+            .collect()
+    }
+}
+
+/// Project a portable parameter ABI into a checked scalar-input owner.
 #[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyfunction)]
 #[cfg_attr(not(feature = "stub-gen"), pyo3_stub_gen_derive::remove_gen_stub)]
 #[pyfunction]
 fn project_scalar_parameters(
     #[gen_stub(override_type(type_repr = "bytes"))] parameter_abi: &[u8],
-) -> PyResult<Vec<ScalarParameterRow>> {
+) -> PyResult<ScalarParameterProjection> {
     project_native_scalar_parameters(parameter_abi)
-        .map(|leaves| {
-            leaves
-                .into_iter()
-                .map(|leaf| {
-                    let path = scalar_parameter_path_rows(leaf.path());
-                    (
-                        leaf.name().to_owned(),
-                        path,
-                        leaf.scalar_type().as_str().to_owned(),
-                    )
-                })
-                .collect()
-        })
+        .map(|leaves| ScalarParameterProjection { leaves })
         .map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
@@ -221,6 +249,7 @@ fn circuit_launch_value(value: &Bound<'_, PyAny>) -> PyResult<CircuitLaunchValue
 }
 
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<ScalarParameterProjection>()?;
     module.add_function(wrap_pyfunction!(validate_launch_parameters, module)?)?;
     module.add_function(wrap_pyfunction!(bind_invocation, module)?)?;
     module.add_function(wrap_pyfunction!(project_scalar_parameters, module)?)?;

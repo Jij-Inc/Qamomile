@@ -48,7 +48,13 @@ class ResourceTraceNode:
 
 @dataclass(frozen=True, slots=True)
 class ResourceStudy:
-    """Symbolic resource facts for one authoritative Module or Program."""
+    """Symbolic resource facts for one authoritative Module or Program.
+
+    Explicit logical analysis is eager. Compilation may return a source-linked
+    view that generates logical metrics and explanation facts on observation.
+    Both paths expose the same immutable values and canonical persistence data;
+    no deferred state or callback enters the wire format.
+    """
 
     metrics: tuple[tuple[str, ResourceValue], ...]
     _bundle: AnalysisBundle = field(repr=False)

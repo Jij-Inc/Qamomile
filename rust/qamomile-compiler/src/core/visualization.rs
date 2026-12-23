@@ -7,7 +7,7 @@ use thiserror::Error;
 use crate::control_state::ControlState;
 use crate::operations::LocallyCheckedOperations;
 use crate::static_values::{self, StaticScalar, StaticValue};
-use crate::types::{TypeArena, TypeId};
+use crate::types::{SemanticType, TypeArena, TypeId};
 use crate::wire;
 
 /// Maximum nodes and values in one derived display.
@@ -338,7 +338,21 @@ impl Projector<'_> {
             .iter()
             .map(|id| self.values[*id].label.as_str())
             .collect::<Vec<_>>();
-        let mut label = expression(operation, &labels);
+        let mut label = if opcode == "classical.project" {
+            let aggregate_type = self
+                .operations
+                .value_types(&function.symbol)
+                .expect("verified types")[&operation.operands[0]];
+            member_label(
+                operation,
+                labels[0],
+                self.arena
+                    .get(self.arena.strip_stage(aggregate_type))
+                    .expect("verified aggregate"),
+            )
+        } else {
+            expression(operation, &labels)
+        };
         let mut children = Vec::new();
         let mut call_result = None;
         let kind = match opcode {
@@ -1115,13 +1129,66 @@ fn literal_label(literal: &wire::LiteralProto) -> String {
     use wire::literal_proto::Value;
     bounded(&match literal.value.as_ref() {
         Some(Value::IntValue(value)) => value.to_string(),
-        Some(Value::RealValue(value)) => value.to_string(),
+        Some(Value::RealValue(value)) => {
+            let decimal = value.to_string();
+            if decimal.len() > MAX_TEXT {
+                format!("{value:e}")
+            } else {
+                decimal
+            }
+        }
         Some(Value::BoolValue(value)) => value.to_string(),
         Some(Value::StringValue(value)) => bounded(value),
         Some(Value::TupleValue(value)) => format!("aggregate[{}]", value.values.len()),
         Some(Value::UnitValue(_)) => "Unit".to_owned(),
         _ => "literal".to_owned(),
     })
+}
+
+fn member_label(
+    operation: &wire::OperationProto,
+    aggregate: &str,
+    aggregate_type: &SemanticType,
+) -> String {
+    let Some(wire::literal_proto::Value::IntValue(position)) =
+        literal_attr(operation, "position").and_then(|literal| literal.value.as_ref())
+    else {
+        unreachable!("verified projection position")
+    };
+    let selector = match aggregate_type {
+        SemanticType::Product(_) => format!("[{position}]"),
+        SemanticType::Record { fields, .. } => {
+            let index = static_values::normalize_aggregate_index(fields.len(), &(*position).into())
+                .expect("verified record position");
+            format!(".{}", bounded(&fields[index].0))
+        }
+        _ => unreachable!("verified projection operand"),
+    };
+    // Keep the selected member visible even when the aggregate expression is long.
+    let available = MAX_TEXT.saturating_sub(selector.chars().count());
+    if aggregate.chars().count() > available {
+        let keep = available.saturating_sub(1);
+        return bounded(&format!("{aggregate:.keep$}…{selector}"));
+    }
+    format!("{aggregate}{selector}")
+}
+
+fn slice_label(operation: &wire::OperationProto, operands: &[&str]) -> String {
+    let mut present = operands[1..].iter().copied();
+    let [start, stop, stride] = ["start", "stop", "step"].map(|name| {
+        match &literal_attr(operation, name)
+            .expect("verified slice bound")
+            .value
+        {
+            Some(wire::literal_proto::Value::UnitValue(_)) => "",
+            _ => present.next().expect("verified slice bound operand"),
+        }
+    });
+    let stride_separator = if stride.is_empty() { "" } else { ":" };
+    bounded(&format!(
+        "{}[{start}:{stop}{stride_separator}{stride}]",
+        operands[0]
+    ))
 }
 
 fn expression(operation: &wire::OperationProto, operands: &[&str]) -> String {
@@ -1141,6 +1208,16 @@ fn expression(operation: &wire::OperationProto, operands: &[&str]) -> String {
         _ => None,
     };
     if opcode.starts_with("classical.") {
+        match suffix {
+            "slice" => return slice_label(operation, operands),
+            "cast" | "observable_pauli" => {
+                let attribute = if suffix == "cast" { "target" } else { "axis" };
+                let name = string_attr(operation, attribute)
+                    .expect("verified classical operation attribute");
+                return bounded(&format!("{name}({})", operands[0]));
+            }
+            _ => {}
+        }
         if suffix == "compare_chain" {
             let mut text = format!("({}", operands[0]);
             for (operator, operand) in string_items(operation, "operators").zip(&operands[1..]) {
@@ -1225,8 +1302,75 @@ fn type_label(value: &wire::TypeProto, depth: usize, remaining: &mut usize) -> S
         arguments.push("…".to_owned());
     }
     if arguments.is_empty() {
-        bounded(name)
-    } else {
-        bounded(&format!("{name}[{}]", arguments.join(", ")))
+        return bounded(name);
+    }
+    // Keep a closing bracket and an omission marker available at every level.
+    // Cutting the completed string can put a sibling inside the preceding type.
+    let mut room = MAX_TEXT.saturating_sub(name.chars().count() + 2);
+    if room == 0 {
+        return format!("{name:.keep$}…[…]", keep = MAX_TEXT - 4);
+    }
+    let mut label = format!("{name}[");
+    for (index, argument) in arguments.iter().enumerate() {
+        let more = index + 1 < arguments.len();
+        let width = argument.chars().count();
+        let reserve = if more { ", …".chars().count() } else { 0 };
+        if width + reserve > room {
+            label.push('…');
+            break;
+        }
+        label.push_str(argument);
+        if more {
+            label.push_str(", ");
+            room -= width + 2;
+        }
+    }
+    label.push(']');
+    label
+}
+
+#[cfg(test)]
+mod literal_tests {
+    use super::*;
+
+    #[test]
+    fn long_type_labels_elide_whole_arguments_and_close_every_bracket() {
+        let item = wire::TypeProto {
+            kind: 3,
+            arguments: vec![
+                wire::TypeProto {
+                    name: "Real".to_owned(),
+                    ..Default::default()
+                };
+                3
+            ],
+            ..Default::default()
+        };
+        let product = wire::TypeProto {
+            kind: 3,
+            arguments: vec![item; 16],
+            ..Default::default()
+        };
+        let mut budget = MAX_TEXT;
+        let label = type_label(&product, 0, &mut budget);
+        assert!(label.chars().count() <= MAX_TEXT);
+        let field = "tuple[Real, Real, Real]";
+        let visible = label.matches(field).count();
+        assert!((1..16).contains(&visible));
+        assert_eq!(
+            label,
+            format!("tuple[{}…]", format!("{field}, ").repeat(visible))
+        );
+    }
+
+    #[test]
+    fn finite_real_captions_round_trip_within_the_display_limit() {
+        for value in [f64::from_bits(1), -1.234_567_890_123_456_7e-300, f64::MAX] {
+            let text = literal_label(&wire::LiteralProto {
+                value: Some(wire::literal_proto::Value::RealValue(value)),
+            });
+            assert!(text.len() <= MAX_TEXT);
+            assert_eq!(text.parse::<f64>().unwrap().to_bits(), value.to_bits());
+        }
     }
 }

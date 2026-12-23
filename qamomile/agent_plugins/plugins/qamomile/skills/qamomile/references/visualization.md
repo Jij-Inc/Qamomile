@@ -27,7 +27,10 @@ diagram
 Time runs left to right, including nested helpers and loop iterations. Solid
 buses retain quantum types and widths; dashed wires carry classical values.
 `vN` identifies one dataflow value within a view, not a physical qubit number.
+The number beside a bus mark counts its qubits. In HTML or SVG, hover over a
+shortened wire type to read the longer description.
 Branches show exclusive alternatives and explicit result bindings.
+Dotted lines connect a loop result to its possible sources.
 The line numbers refer to the compiled source unit. For a decorated kernel,
 look up the line in `kernel.source_text`, which includes linked helpers.
 
@@ -53,6 +56,9 @@ HTML exports include loop/classical controls, horizontal scrolling, Fit, and
 require a specialized `Program`, expanded loops, and support in the existing
 native circuit projection. This view can show the concrete gate sequence when
 circuit lowering resolves a loop count that the structured view cannot prove.
+A label such as `m0` names a measured bit. A condition that reads it uses
+the same label. A dot on its dashed wire marks a branch. If a rotation angle
+is rounded (`≈`), hover over it in HTML or SVG to read the original expression.
 Large displays have bounded traversal, canvas, and output sizes;
 fold loops or reduce call expansion when a diagram exceeds those bounds.
 

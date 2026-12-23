@@ -1,10 +1,21 @@
-"""Emit target-neutral circuit projections as Qiskit SDK objects."""
+"""Emit target-neutral circuit projections as Qiskit SDK objects.
+
+Checked flat operands stream in bounded batches into fresh SDK-owned data.
+Distinct native shapes are admitted against SDK gates once; immutable scalar
+IDs retain first-use SDK validation and parameter tuples within that emission.
+Deterministic parameter identities enter the SDK as unsigned 128-bit integers,
+without materializing an intermediate Python UUID for each ABI leaf.
+Native batch rows enter the insertion loop directly without per-row restaging. Structured instructions
+retain scoped emission; the adapter preserves SDK scalar/phase validation.
+"""
 
 from __future__ import annotations
 
 import hashlib
 import uuid
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import replace
+from itertools import chain
 from typing import Any, cast
 
 from qamomile.circuit import (
@@ -19,7 +30,8 @@ from qamomile.circuit import (
     LoopIndex,
     MeasurementBit,
     ParameterValue,
-    scalar_parameters,
+    _native_flat_transport,
+    _scalar_parameter_projection,
 )
 from qamomile.errors import CapabilityError
 from qamomile.observable import Hamiltonian
@@ -60,6 +72,8 @@ def emit_circuit(program: CircuitProgram) -> Any:
 
     Raises:
         CapabilityError: If an instruction has no supported SDK representation.
+        TypeError: If native batch transport violates its container or length ABI.
+        qiskit.circuit.CircuitError: If the SDK rejects a resolved scalar parameter.
     """
 
     from qiskit import QuantumCircuit
@@ -71,18 +85,18 @@ def emit_circuit(program: CircuitProgram) -> Any:
         name=program.name,
     )
     parameters: dict[ParameterValue | LoopIndex | HiddenBindingValue, Any] = {
-        leaf.value: Parameter(
+        ParameterValue(name, path): Parameter(
             f"p{index}",
-            uuid=uuid.UUID(
-                bytes=hashlib.sha256(
-                    (
-                        f"qamomile:{program.semantic_id}:{leaf.value.name}:"
-                        f"{leaf.value.path!r}"
-                    ).encode()
-                ).digest()[:16]
+            uuid=int.from_bytes(
+                hashlib.sha256(
+                    (f"qamomile:{program.semantic_id}:{name}:{path!r}").encode()
+                ).digest()[:16],
+                "big",
             ),
         )
-        for index, leaf in enumerate(scalar_parameters(program.parameter_abi))
+        for index, (name, path, _) in enumerate(
+            _scalar_parameter_projection(program.parameter_abi).leaves
+        )
     }
     for index in range(program._hidden_binding_count):
         parameters[HiddenBindingValue(index)] = Parameter(
@@ -93,8 +107,240 @@ def emit_circuit(program: CircuitProgram) -> Any:
                 ).digest()[:16]
             ),
         )
-    _emit_block(circuit, program.body, _EmissionParameters(parameters))
+    bindings = _EmissionParameters(parameters)
+    transport = _native_flat_transport(program)
+    flat = (
+        _flat_gate_specs(program)
+        if transport is None
+        else _native_flat_gate_specs(transport[0].flat_instruction_signatures)
+    )
+    if flat is None:
+        _emit_block(circuit, program.body, bindings)
+        return circuit
+
+    from qiskit.circuit import (
+        CircuitInstruction as SDKInstruction,
+        Gate,
+        Measure,
+        Reset,
+    )
+
+    wires, bits = tuple(circuit.qubits), tuple(circuit.clbits)
+    # This circuit is fresh and owned only here, outside SDK builder scopes.
+    # Native transport checks or the generic preflight establish fixed operands
+    # before SDK insertion; Gate.validate_parameter retains scalar validation.
+    instructions: Iterable[tuple[str, tuple[int, ...] | list[int], Any, int | None]]
+    resolved: dict[int | None, tuple[Any, ...]] = {None: ()}
+    if transport is None:
+        instructions = (
+            (item.opcode, item.qubits, item.parameters, None)
+            for item in program.body.instructions
+        )
+    else:
+        projection, scalars = transport
+        instructions = chain.from_iterable(_native_flat_batches(projection))
+
+    data = circuit._data
+    if transport is not None:
+        data.reserve(projection.operation_count)
+    batch: list[Any] = []
+    gate_parameters: Sequence[Any]
+    for opcode, qubits, parameter_data, destination in instructions:
+        if transport is None:
+            gate_parameters = cast(Sequence[Any], parameter_data)
+        else:
+            if parameter_data not in resolved:
+                identifier = cast(int, parameter_data)
+                value = _emit_value(scalars[identifier], bindings)
+                Gate.validate_parameter(flat[opcode], value)
+                resolved[identifier] = (value,)
+            gate_parameters = resolved[parameter_data]
+        if len(qubits) == 1:
+            qargs = (wires[qubits[0]],)
+        elif len(qubits) == 2:
+            qargs = (wires[qubits[0]], wires[qubits[1]])
+        else:
+            qargs = tuple(map(wires.__getitem__, qubits))
+        if opcode == "measure":
+            index = gate_parameters[0] if transport is None else destination
+            item = SDKInstruction(Measure(), qargs, (bits[cast(int, index)],))
+        elif opcode == "reset":
+            item = SDKInstruction(Reset(), qargs, ())
+        else:
+            gate = flat[opcode]
+            if transport is None:
+                if gate_parameters:
+                    angle = _emit_value(gate_parameters[0], bindings)
+                    Gate.validate_parameter(gate, angle)
+                    angles = (angle,)
+                else:
+                    angles = ()
+            else:
+                angles = gate_parameters
+            item = SDKInstruction.from_standard(gate, qargs, angles)
+        batch.append(item)
+        if len(batch) == 1024:
+            data.extend(batch)
+            batch.clear()
+    if batch:
+        data.extend(batch)
     return circuit
+
+
+def _native_flat_batches(
+    projection: Any,
+) -> Iterator[list[tuple[str, list[int], int | None, int | None]]]:
+    """Yield checked native batch lists without rebuilding their individual rows.
+
+    Args:
+        projection (Any): Retained immutable native flat circuit owner.
+
+    Yields:
+        list[tuple[str, list[int], int | None, int | None]]: Source-ordered native
+            rows, with scalar IDs and measurement destinations left unchanged.
+
+    Raises:
+        TypeError: If the native batch length or container violates its ABI.
+    """
+    count = projection.operation_count
+    for offset in range(0, count, 1024):
+        rows = projection.flat_instruction_batch(offset, 1024)
+        if not isinstance(rows, list) or len(rows) != min(1024, count - offset):
+            raise TypeError("native flat circuit batch violates the Python ABI")
+        yield rows
+
+
+def _standard_gate_specs() -> dict[str, Any]:
+    """Resolve SDK standard gate identities at the adapter boundary.
+
+    Returns:
+        dict[str, Any]: Standard gates supported by fixed-operand emission.
+    """
+    from qiskit.circuit.quantumcircuit import StandardGate
+
+    return {
+        "h": StandardGate.H,
+        "x": StandardGate.X,
+        "y": StandardGate.Y,
+        "z": StandardGate.Z,
+        "s": StandardGate.S,
+        "sdg": StandardGate.Sdg,
+        "t": StandardGate.T,
+        "tdg": StandardGate.Tdg,
+        "p": StandardGate.Phase,
+        "rx": StandardGate.RX,
+        "ry": StandardGate.RY,
+        "rz": StandardGate.RZ,
+        "cx": StandardGate.CX,
+        "cz": StandardGate.CZ,
+        "cp": StandardGate.CPhase,
+        "rzz": StandardGate.RZZ,
+        "ccx": StandardGate.CCX,
+        "swap": StandardGate.Swap,
+        "global_phase": StandardGate.GlobalPhase,
+    }
+
+
+def _native_flat_gate_specs(
+    signatures: list[tuple[str, int, bool, bool]],
+) -> dict[str, Any] | None:
+    """Check SDK arities on immutable native-owned compact instructions.
+
+    Rust has checked wire/scalar/storage ranges and uniqueness. The transport
+    accessor requires unchanged source dimensions and an actual native owner;
+    hand-built or replaced blocks use the ordinary full SDK preflight instead.
+
+    Args:
+        signatures (list[tuple[str, int, bool, bool]]): Distinct opcode, wire arity,
+            angle presence and measurement-destination presence from the owner.
+
+    Returns:
+        dict[str, Any] | None: SDK gate identities, or None for generic emission.
+
+    Raises:
+        TypeError: If native signature metadata violates its protocol.
+    """
+    gates = _standard_gate_specs()
+    if not isinstance(signatures, list):
+        raise TypeError("native flat circuit signatures violate the Python ABI")
+    for signature in signatures:
+        if (
+            not isinstance(signature, tuple)
+            or len(signature) != 4
+            or type(signature[0]) is not str
+            or type(signature[1]) is not int
+            or signature[1] < 0
+            or type(signature[2]) is not bool
+            or type(signature[3]) is not bool
+        ):
+            raise TypeError("native flat circuit signatures violate the Python ABI")
+        opcode, qubit_count, has_angle, has_destination = signature
+        if opcode == "measure":
+            if qubit_count != 1 or has_angle or not has_destination:
+                return None
+        elif opcode == "reset":
+            if qubit_count != 1 or has_angle or has_destination:
+                return None
+        else:
+            gate = gates.get(opcode)
+            if (
+                gate is None
+                or qubit_count != gate.num_qubits
+                or int(has_angle) != gate.num_params
+                or has_destination
+            ):
+                return None
+    return gates
+
+
+def _flat_gate_specs(program: CircuitProgram) -> dict[str, Any] | None:
+    """Preflight SDK bulk insertion for a fresh flat circuit with fixed operands.
+
+    This checks SDK transport preconditions, not source semantics. Structured
+    control, modifiers and retained composites use the existing scoped emitter.
+    Hand-built circuit projections cannot bypass SDK wire/arity validation.
+
+    Args:
+        program (CircuitProgram): Target-neutral projection to emit.
+
+    Returns:
+        dict[str, Any] | None: SDK standard gate identities when all instructions
+        satisfy fast append preconditions, otherwise None for general emission.
+    """
+    gates = _standard_gate_specs()
+    for instruction in program.body.instructions:
+        if (
+            instruction.controls
+            or instruction.regions
+            or instruction.condition is not None
+            or type(instruction.parameters) not in (tuple, list)
+        ):
+            return None
+        op = instruction.opcode
+        if op in {"measure", "reset"}:
+            width, parameter_count = 1, int(op == "measure")
+            if op == "measure" and (
+                len(instruction.parameters) != 1
+                or type(instruction.parameters[0]) is not int
+                or not 0 <= instruction.parameters[0] < program.measurement_count
+            ):
+                return None
+        else:
+            gate = gates.get(op)
+            if gate is None or gate.num_params not in (0, 1):
+                return None
+            width, parameter_count = gate.num_qubits, gate.num_params
+        if (
+            len(instruction.qubits) != width
+            or len(instruction.parameters) != parameter_count
+            or any(
+                type(index) is not int or not 0 <= index < program.width
+                for index in instruction.qubits
+            )
+            or len(set(instruction.qubits)) != width
+        ):
+            return None
+    return gates
 
 
 def _emit_block(

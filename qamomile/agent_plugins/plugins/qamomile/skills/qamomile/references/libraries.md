@@ -4,6 +4,12 @@ Inspect `qamomile.stdlib` for QFT/QPE, Grover, state preparation, block encoding
 QSVT, lookup, reversible arithmetic, and variational building blocks. Factories
 produce ordinary typed components that are called inside qkernels.
 
+Import `uniformly_controlled_angles` from `qamomile.stdlib.uniformly_controlled`
+to compute the coordinates for `uniformly_controlled_ry_from_angles`.
+Import `grover_iteration_count` from `qamomile.stdlib.grover`, `inspect_schedule`
+from `qamomile.stdlib.signals`, and `synthesize_qsvt_polynomial` from
+`qamomile.stdlib.qsvt`.
+
 Use `on_qubits(process, width=..., indices=(...))` to apply a closed unary
 unitary helper to noncontiguous positions. Helper coordinate zero corresponds
 to the first supplied index, including reverse-order selections. The lifted
@@ -159,22 +165,49 @@ initial_run = qm.run(initial.program(layers=0), on=qm.Reference(), shots=8, seed
 initial_samples = initial.decode(initial_run)
 ```
 
-`FQAOAConverter` keeps the number of ones fixed. Set that number with
-`particles`. For a `BinaryModel`, give each variable its `(site, orbital)` in
-`layout`; the coordinates form a dense rectangular grid of at least two modes.
-An OMMX instance supplies them as the two subscripts of each variable and can
-keep equality constraints that fix the total number of ones to `particles`.
+`FQAOAConverter` accepts independent binary and bounded integer variables
+with a linear or quadratic objective. Every active OMMX constraint must
+fix the same total over all variables, for example `sum(x) == 4`.
+An integer in `[L, U]` uses `U - L` occupation bits. Its value is `L` plus
+the number of occupied bits. A binary variable uses one bit.
+The converter infers `particles` by subtracting the sum of the lower bounds
+from the total. An explicit count must match this shifted value.
+Supply `particles` for an unconstrained instance or a `BinaryModel`.
+
+OMMX arrays can reuse subscripts. For example, `b[0]` and `x[0]` occupy
+distinct modes. The converter keeps a dense, zero-based binary grid
+`x[site, orbital]` as supplied. Otherwise it orders variables by subscripts,
+then name, then ID. If all subscripts are absent, it uses ID order.
+A binary vector `x[i]` with consecutive indices from zero keeps site `i`.
+
+For integer or mixed inputs, use OMMX 2.6.0 or later in the 2.x series
+with `Instance.substitute`. Equal widths give one site per variable and one
+orbital per bit. Unequal widths use a single line of bits without padding.
+For a `BinaryModel`, pass a `layout` mapping each variable ID to its
+`(site, orbital)`. The circuit requires a dense, zero-based grid of 2 to
+4,096 modes.
 The program takes `hopping`, `gammas` and `betas` at run time.
-`variable_order` lists the variable ID at each measured position.
+`variable_order` lists the working bit IDs in measurement order.
+`decode` returns the original OMMX variable IDs and values.
+OMMX evaluates each decoded sample against the original constraints.
+With very large coefficients, rounding can make OMMX mark a sample
+infeasible even when its values sum to the required total.
 
 ```python
-from qamomile.optimization import BinaryModel, FQAOAConverter
+from ommx.v1 import DecisionVariable, Instance
+from qamomile.optimization import FQAOAConverter
 
-fermionic = FQAOAConverter(
-    BinaryModel.from_hubo({(4,): 1.0, (9,): -1.0, (4, 9): 0.5}),
-    particles=1,
-    layout={4: (0, 0), 9: (1, 0)},
+a = DecisionVariable.integer(0, lower=1, upper=3, name="a", subscripts=[0])
+b = DecisionVariable.integer(1, lower=1, upper=3, name="b", subscripts=[0])
+allocation = Instance.from_components(
+    decision_variables=[a, b],
+    objective=a - b + 0.5 * a * b,
+    constraints=[a + b == 4],
+    sense=Instance.MINIMIZE,
 )
+fermionic = FQAOAConverter(allocation)
+assert fermionic.particles == 2
+assert fermionic.num_qubits == 4
 fqaoa_run = qm.run(
     fermionic.program(layers=1),
     on=qm.Reference(),
@@ -183,7 +216,8 @@ fqaoa_run = qm.run(
     parameters={"hopping": 1.0, "gammas": (0.3,), "betas": (0.2,)},
 )
 fqaoa_samples = fermionic.decode(fqaoa_run)
-assert all(sum(row.values.values()) == 1 for row in fqaoa_samples.samples)
+assert all(fqaoa_samples.feasible.values())
+assert sum(fqaoa_samples.get(0).state.entries.values()) == 4
 ```
 
 For GAS, set the coefficient conversion policy on the converter. Set the
@@ -206,6 +240,8 @@ record = qm.run(exact_gas.program(threshold=0.2), on=qm.Reference(), shots=8, se
 gas_samples = exact_gas.decode(record)
 ```
 
+To build a sign polynomial for the QSVT eigenstate filter, import
+`synthesize_sign_filter` from `qamomile.optimization.qsvt_eigenstate_filter`.
 The QSVT eigenstate filter returns a success flag and a decision register.
 Read the success probability from the original measurements. Decoding returns
 the successful candidates, or `None` when no shot passes.

@@ -97,6 +97,56 @@ class DecodedSamples(Generic[_Domain]):
         object.__setattr__(self, "_lowest_index", projected._lowest_index)
 
     @classmethod
+    def _from_native_rows(
+        cls,
+        vartype: _Domain,
+        variables: tuple[int, ...],
+        projection: object,
+        *,
+        diagnostic: str,
+    ) -> DecodedSamples[_Domain]:
+        """Build a distribution from native rows in model variable order.
+
+        Args:
+            vartype (_Domain): Value domain of the working model.
+            variables (tuple[int, ...]): Variable IDs in each row's value order.
+            projection (object): List of native rows. Each row contains the
+                variable values, energy and occurrence count.
+            diagnostic (str): Method-specific error message for malformed rows.
+
+        Returns:
+            DecodedSamples[_Domain]: Validated distribution in the model domain.
+
+        Raises:
+            TypeError: If the rows or the distribution are invalid.
+        """
+        if not isinstance(projection, list):
+            raise TypeError(diagnostic)
+        samples: list[DecodedSample] = []
+        for row in projection:
+            if (
+                not isinstance(row, tuple)
+                or len(row) != 3
+                or not isinstance(row[0], list)
+                or len(row[0]) != len(variables)
+                or any(type(value) is not int for value in row[0])
+                or not isinstance(row[1], float)
+                or type(row[2]) is not int
+            ):
+                raise TypeError(diagnostic)
+            samples.append(
+                DecodedSample._from_native(
+                    tuple(zip(variables, row[0], strict=True)),
+                    row[1],
+                    row[2],
+                )
+            )
+        try:
+            return cls(vartype, tuple(samples))
+        except (TypeError, ValueError) as error:
+            raise TypeError(diagnostic) from error
+
+    @classmethod
     def _from_native_projection(
         cls,
         vartype: _Domain,

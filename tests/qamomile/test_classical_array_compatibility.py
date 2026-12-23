@@ -331,7 +331,7 @@ def sample(n: qm.Const[qm.Int], row: qm.Param[qm.Vector[qm.Real, n]]) -> qm.Shot
     endpoint = qm.qiskit.Aer()
     program = qm.build_source(source).specialize("sample", n=2)
     if legacy_recipe:
-        from qamomile.compilation import _compile_launch_materializer
+        from qamomile._compile_driver import _compile_launch_materializer
         from qamomile.effects import Requirement
 
         # Older recipes omitted the mid-circuit requirement for a terminal measurement.

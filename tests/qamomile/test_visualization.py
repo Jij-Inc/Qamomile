@@ -236,7 +236,12 @@ def symbolic(n: qm.Const[qm.Int], state: qm.Q[qm.UInt[n]]) -> qm.Q[qm.UInt[n]]:
     diagram = draw(qm.ProgramFamily(module, "symbolic"))
     port = next(v for v in diagram.values if v.quantum)
     assert port.type_label == "Q[UInt[n]]" and port.width is None
-    assert "symbolic" in diagram.to_svg()
+    svg = ET.fromstring(diagram.to_svg())
+    edge = svg.find(f'.//{{*}}g[@data-value="{port.id}"][@data-edge="dataflow"]')
+    assert edge is not None and port.type_label in [
+        t.text for t in edge.findall(".//{*}text")
+    ]
+    assert edge.find("{*}line") is None
 
 
 def test_labels_are_escaped_and_xml_safe(loop_program):
@@ -459,7 +464,10 @@ def feedback_sample() -> qm.Shot[qm.Bits[1]]:
     assert edge.find("{http://www.w3.org/2000/svg}path").get("stroke-dasharray")
     gates = root.findall('.//{http://www.w3.org/2000/svg}g[@data-gate="if"]')
     assert len(gates) == 1
-    assert "alternative 0 (exclusive)" in svg and "alternative 1 (exclusive)" in svg
+    arms = gates[0].findall("{*}g[@transform]")
+    assert [arm.findtext("{*}g/{*}text") for arm in arms] == ["true", "false"]
+    assert arms[0].find('.//{*}g[@data-gate="x"]') is not None
+    assert arms[1].find('.//{*}g[@data-gate="x"]') is None
 
 
 def test_symbolic_body_keeps_else_carries_separate_from_the_displayed_yield():
@@ -487,9 +495,17 @@ def completed() -> qm.Shot[qm.Bits[1]]:
         assert (identifier, x2, y2) in pins
     assert any(edge[0] == completion.inputs[0] for edge in edges)
     root = ET.fromstring(svg)
-    assert (
-        root.find('.//{http://www.w3.org/2000/svg}g[@data-edge="control-summary"]')
-        is not None
+    loop_scene = root.find('.//{*}g[@data-opcode="qcore.for"]')
+    assert loop_scene is not None
+    children = list(loop_scene)
+    summaries = loop_scene.findall('{*}g[@data-edge="control-summary"]')
+    body_scene = loop_scene.find("{*}g[@transform]")
+    collector = loop_scene.find("{*}circle")
+    # Both hollow endpoints must cover the stroke where the summary meets them.
+    assert body_scene is not None and collector is not None
+    first_endpoint = min(children.index(body_scene), children.index(collector))
+    assert summaries and all(
+        children.index(link) < first_endpoint for link in summaries
     )
     # Symbolic final results use the collector, never a false direct binding
     # from the body yield to the parent's new SSA value.
@@ -518,8 +534,7 @@ def test_more_than_64_qubit_lanes_and_combined_budget(wide_program):
     diagram = draw(wide_program, loops="expanded", wires="qubits")
     svg = diagram.to_svg()
     root = ET.fromstring(svg)
-    # Text includes a title child, so extract its visible tail.
-    labels = [e[-1].tail for e in root.iter("{http://www.w3.org/2000/svg}text")]
+    labels = ["".join(e.itertext()) for e in root.findall(".//{*}text")]
     assert [f"q{i}" for i in range(65)] == [
         s for s in labels if s and re.fullmatch(r"q\d+", s)
     ]

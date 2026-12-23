@@ -141,6 +141,12 @@ class Qiskit:
     backend_snapshot: str | None = None
     requirements: frozenset[Requirement] = _CAPABILITIES
     profile: TargetProfile | None = field(default=None, kw_only=True)
+    _cached_fingerprint: str | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _cached_capabilities: CapabilitySnapshot | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         """Reject an ambiguous or unidentifiable target configuration."""
@@ -191,9 +197,18 @@ class Qiskit:
 
         The policy folds in the target profile digest whenever a profile
         exists, so a changed coupling map or calibration changes the identity
-        even when the structural backend snapshot would not.
+        even when the structural backend snapshot would not. Custom realization
+        modules also enter the policy identity.
+        Returns:
+            str: Target policy identity with Rust's native synthesis revision.
+
         """
 
+        stable = self.backend is None or (
+            self.backend_snapshot is not None and self.profile is not None
+        )
+        if stable and self._cached_fingerprint is not None:
+            return self._cached_fingerprint
         profile = self._profile
         policy = json.dumps(
             {
@@ -205,6 +220,11 @@ class Qiskit:
                 "seed_transpiler": self.seed_transpiler,
                 "use_native_pauli_evolution": self.use_native_pauli_evolution,
                 "realization_options": self.realizations.overrides,
+                **(
+                    {"custom_realizations": self.realizations.fingerprint}
+                    if self.realizations._custom
+                    else {}
+                ),
                 "scheduling_method": self.scheduling_method,
                 "backend_snapshot": self.backend_snapshot
                 or _backend_snapshot(self.backend),
@@ -217,19 +237,28 @@ class Qiskit:
             sort_keys=True,
             separators=(",", ":"),
         ).encode()
-        return "qiskit-" + hashlib.sha256(policy).hexdigest()[:20]
+        fingerprint = "qiskit-" + hashlib.sha256(policy).hexdigest()[:20]
+        if stable:
+            object.__setattr__(self, "_cached_fingerprint", fingerprint)
+        return fingerprint
 
     @property
     def capabilities(self) -> CapabilitySnapshot:
         """Return capabilities shared by QPY emission and Aer execution."""
 
-        return CapabilitySnapshot(
+        stable = self.backend is None or self.profile is not None
+        if stable and self._cached_capabilities is not None:
+            return self._cached_capabilities
+        capabilities = CapabilitySnapshot(
             FORMAT,
             self.requirements,
             self._realizations,
             self.realizations,
             profile=self._profile,
         )
+        if stable:
+            object.__setattr__(self, "_cached_capabilities", capabilities)
+        return capabilities
 
     @property
     def _realizations(self) -> frozenset[RealizationCapability]:

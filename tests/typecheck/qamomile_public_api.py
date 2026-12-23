@@ -22,7 +22,7 @@ from qamomile.optimization import (
     QRAOConverter,
     SpinDomain,
 )
-from qamomile.stdlib import grover_iteration_count
+from qamomile.stdlib.grover import grover_iteration_count
 
 _as_uint = qm.as_uint
 
@@ -103,7 +103,8 @@ def _check_optimization_domain_types(
 
 def _check_fqaoa_types(instance: ommx.v1.Instance, record: qm.RunRecord) -> None:
     """FQAOA from OMMX returns the original format through the shared decode."""
-    converter = FQAOAConverter(instance, particles=1)
+    converter = FQAOAConverter(instance)
+    assert_type(converter.particles, int)
     assert_type(converter.program(), qm.Program)
     assert_type(converter.decode(record), ommx.v1.SampleSet)
 

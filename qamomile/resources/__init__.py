@@ -11,6 +11,11 @@ projections without solving equations or requiring SymPy. Scheduling and livenes
 recurrences remain separate analyses with explicit unknown contributors. Observed
 execution metrics distinguish logical samples from completed physical segment
 shots and submissions; they do not replace the source resource algebra.
+``logical`` performs analysis immediately. Compilation can instead retain an
+immutable source-linked ``ResourceStudy`` and generate logical detail on its
+first query, explanation or persistence operation. Emission facts are available
+without that projection. Resource-specific diagnostics then arise on observation;
+explicit ``logical(program)`` before compilation retains eager diagnostic timing.
 
 Current-shot resource estimates describe one trial with a shared nonnegative
 symbol named ``shot``. Supported shot-dependent loops retain their numeric

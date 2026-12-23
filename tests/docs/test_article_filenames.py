@@ -1,8 +1,7 @@
 """Verify that documentation article files use lowercase snake_case names.
 
 The file name of an article is its URL slug and the link target of its
-section-index card, so a mixed-case or hyphenated name is user-visible. The
-rule is stated in the docs-authoring skill's page conventions.
+section-index card. See the article conventions in ``docs/README.md``.
 """
 
 from __future__ import annotations

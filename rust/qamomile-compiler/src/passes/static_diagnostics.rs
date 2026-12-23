@@ -35,14 +35,27 @@ enum Fact {
     Unknown,
     Classical(StaticValue),
     QuantumWidth(usize),
-    Product(Arc<[Self]>),
+    Product {
+        values: Arc<[Self]>,
+        quantum_width: Option<usize>,
+    },
 }
 
 impl Fact {
+    fn product(values: Vec<Self>) -> Self {
+        let quantum_width = values
+            .iter()
+            .try_fold(0_usize, |total, value| total.checked_add(value.width()?));
+        Self::Product {
+            values: values.into(),
+            quantum_width,
+        }
+    }
+
     fn classical(&self) -> Option<StaticValue> {
         match self {
             Self::Classical(value) => Some(value.clone()),
-            Self::Product(values) => Some(StaticValue::Aggregate(
+            Self::Product { values, .. } => Some(StaticValue::Aggregate(
                 values.iter().map(Self::classical).collect(),
             )),
             Self::Unknown | Self::QuantumWidth(_) => None,
@@ -52,9 +65,7 @@ impl Fact {
     fn width(&self) -> Option<usize> {
         match self {
             Self::QuantumWidth(width) => Some(*width),
-            Self::Product(values) => values
-                .iter()
-                .try_fold(0_usize, |total, value| total.checked_add(value.width()?)),
+            Self::Product { quantum_width, .. } => *quantum_width,
             Self::Unknown | Self::Classical(_) => None,
         }
     }
@@ -288,7 +299,7 @@ impl Checker<'_> {
                     .map_or(Fact::Unknown, Fact::Classical),
             ],
             "qcore.stage_lift" => arguments,
-            "qcore.tuple" | "tuple" | "array" => vec![Fact::Product(arguments.into())],
+            "qcore.tuple" | "tuple" | "array" => vec![Fact::product(arguments)],
             "qcore.unpack" => unpack(&arguments, operation.results.len()),
             "qcore.reshape" => vec![
                 arguments
@@ -448,25 +459,20 @@ fn check_selectors(
     owner: &str,
     arguments: &[Fact],
 ) -> Result<(), StaticDomainError> {
-    let Some(selectors) = selector_operands(operation) else {
+    let Some(mut selectors) = selector_operands(operation) else {
         return Ok(());
     };
-    let arguments = operation
-        .operands
-        .iter()
-        .copied()
-        .zip(arguments)
-        .collect::<HashMap<_, _>>();
-    let selectors = selectors
-        .into_iter()
-        .map(|selector| match selector {
-            SelectorOperand::Value(id) => arguments
-                .get(&id)
-                .and_then(|f| f.integer())
-                .map_or(selector, SelectorOperand::Default),
-            value @ SelectorOperand::Default(_) => value,
-        })
-        .collect::<Vec<_>>();
+    for selector in &mut selectors {
+        if let SelectorOperand::Value(id) = selector
+            && let Some(value) = operation
+                .operands
+                .iter()
+                .zip(arguments)
+                .find_map(|(operand, fact)| (*operand == *id).then(|| fact.integer()).flatten())
+        {
+            *selector = SelectorOperand::Default(value);
+        }
+    }
     let known = selectors
         .iter()
         .filter_map(|selector| match selector {
@@ -474,11 +480,9 @@ fn check_selectors(
             SelectorOperand::Value(_) => None,
         })
         .collect::<Vec<_>>();
-    let width = operation
-        .operands
+    let width = arguments
         .first()
-        .and_then(|id| arguments.get(id))
-        .and_then(|f| f.width())
+        .and_then(Fact::width)
         .unwrap_or(usize::MAX);
     crate::validate_circuit_selectors(&operation.opcode, width, &known)
         .map_err(|error| invalid(owner, operation, error.to_string()))?;
@@ -488,7 +492,7 @@ fn check_selectors(
 
 fn unpack(arguments: &[Fact], count: usize) -> Vec<Fact> {
     match arguments.first() {
-        Some(Fact::Product(values)) => values.to_vec(),
+        Some(Fact::Product { values, .. }) => values.to_vec(),
         Some(Fact::Classical(StaticValue::Aggregate(values))) => values
             .iter()
             .cloned()
@@ -519,5 +523,55 @@ fn invalid(
         callable: owner.into(),
         opcode: operation.opcode.clone(),
         reason: reason.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn product_width_preserves_empty_unknown_and_overflow_facts() {
+        assert_eq!(Fact::product(vec![]).width(), Some(0));
+        assert_eq!(
+            Fact::product(vec![Fact::QuantumWidth(2), Fact::QuantumWidth(3)]).width(),
+            Some(5)
+        );
+        assert_eq!(
+            Fact::product(vec![Fact::QuantumWidth(2), Fact::Unknown]).width(),
+            None
+        );
+        assert_eq!(
+            Fact::product(vec![Fact::QuantumWidth(usize::MAX), Fact::QuantumWidth(1)]).width(),
+            None
+        );
+    }
+
+    #[test]
+    fn shared_product_width_stays_bounded_at_machine_overflow() {
+        // A shared DAG has linear storage but exponentially many leaf paths.
+        let mut fact = Fact::QuantumWidth(1);
+        for exponent in 1..usize::BITS {
+            fact = Fact::product(vec![fact.clone(), fact]);
+            assert_eq!(fact.width(), Some(1_usize << exponent));
+        }
+        fact = Fact::product(vec![fact.clone(), fact]);
+        assert_eq!(fact.width(), None);
+        assert_eq!(Fact::product(vec![fact]).width(), None);
+    }
+
+    #[test]
+    fn product_width_cache_preserves_partial_classical_values_and_unpacking() {
+        let one = Fact::Classical(StaticValue::Scalar(StaticScalar::Int(1)));
+        let fact = Fact::product(vec![one, Fact::Unknown]);
+        assert_eq!(fact.width(), None);
+        let Some(StaticValue::Aggregate(values)) = fact.classical() else {
+            panic!("product should retain partial classical facts");
+        };
+        assert!(values[0].is_some());
+        assert!(values[1].is_none());
+        let values = unpack(&[fact], 2);
+        assert_eq!(values[0].integer(), Some(1));
+        assert!(values[1].classical().is_none());
     }
 }

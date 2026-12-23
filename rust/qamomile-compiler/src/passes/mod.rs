@@ -8,6 +8,7 @@ pub(crate) mod conditional_captures;
 pub(crate) mod evaluation;
 pub(crate) mod gate_rewrite;
 pub(crate) mod optimization_pipeline;
+pub(crate) mod preparation;
 pub(crate) mod reversible_regions;
 pub(crate) mod semantic_identity;
 pub(crate) mod specialization;

@@ -93,6 +93,7 @@ __all__ = [
     "ResourceExpressionEvaluation",
     "ResourceExpressionSymbolProjection",
     "SampleCountSummary",
+    "ScalarParameterProjection",
     "ShotExecutionHandle",
     "ShotExecutionRequest",
     "SignalContract",
@@ -525,8 +526,6 @@ class CircuitProjection:
     @property
     def operation_count(self) -> builtins.int: ...
     @property
-    def instructions(self) -> builtins.list[CircuitInstruction]: ...
-    @property
     def scalars(self) -> builtins.list[CircuitScalar]: ...
     @property
     def parameter_names(self) -> builtins.list[builtins.str]: ...
@@ -539,12 +538,37 @@ class CircuitProjection:
     @property
     def result_route(self) -> builtins.str: ...
     @property
+    def has_flat_instructions(self) -> builtins.bool:
+        r"""
+        Whether the immutable owner admits compact, unstructured transport.
+        """
+    @property
+    def instructions(self) -> builtins.list[CircuitInstruction]:
+        r"""
+        Preserve the ordinary inspection representation without allocating it
+        for a compact transport consumer.
+        """
+    @property
+    def flat_instructions(self) -> list[tuple[str, list[int], int | None, int | None]] | None:
+        r"""
+        Materialize complete rows for explicit inspection, not SDK streaming.
+        """
+    @property
+    def flat_instruction_signatures(self) -> typing.Optional[builtins.list[tuple[builtins.str, builtins.int, builtins.bool, builtins.bool]]]:
+        r"""
+        Distinct transport shapes, with no SDK-specific gate decisions.
+        """
+    @property
     def angle_validation(self) -> builtins.list[bytes]:
         r"""
         Return reusable native finite-angle checks for SDK launch.
         """
     @property
     def result_postprocessing(self) -> typing.Optional[bytes]: ...
+    def flat_instruction_batch(self, offset: builtins.int, count: builtins.int = ...) -> list[tuple[str, list[int], int | None, int | None]]:
+        r"""
+        Copy at most 1024 source-ordered rows after checking bounds.
+        """
 
 @typing.final
 class CircuitResultValue:
@@ -1429,6 +1453,17 @@ class SampleCountSummary:
         """
 
 @typing.final
+class ScalarParameterProjection:
+    r"""
+    Immutable owner of a fully checked, bounded scalar ABI projection.
+    """
+    @property
+    def leaves(self) -> list[tuple[str, tuple[int | str, ...], str]]:
+        r"""
+        Project checked identities without expanding tagged Python path objects.
+        """
+
+@typing.final
 class ShotExecutionHandle:
     @property
     def physical_shots(self) -> builtins.int: ...
@@ -1989,6 +2024,10 @@ class VerifiedProgramHandle:
         r"""
         Return explicit stages, or None when ordinary target preparation is pending.
         """
+    def optimization_source(self) -> typing.Optional[VerifiedProgramHandle]:
+        r"""
+        Borrow the original verified input of a selected optimization, if any.
+        """
     def compilation_source_digest(self) -> bytes:
         r"""
         Return the authoritative original source semantic identity.
@@ -2332,7 +2371,7 @@ def inspect_launch_materializer_payload(payload: bytes) -> LaunchMaterializerPay
     Inspect one canonical persistent launch-materializer payload.
     """
 
-def inspect_module(payload: bytes) -> ModuleHeader:
+def inspect_module(payload: bytes | VerifiedModuleHandle) -> ModuleHeader:
     r"""
     Inspect an integrity-checked canonical `Module` payload.
     """
@@ -2691,9 +2730,9 @@ def program_semantic_digest(payload: bytes | VerifiedProgramHandle) -> bytes:
 
 def project_pauli_subspace(payload: bytes, samples: typing.Sequence[typing.Sequence[builtins.int]], bases: typing.Sequence[typing.Sequence[builtins.int]]) -> tuple[builtins.int, builtins.list[tuple[builtins.float, builtins.float]], builtins.list[tuple[builtins.float, builtins.float]]]: ...
 
-def project_scalar_parameters(parameter_abi: bytes) -> builtins.list[tuple[builtins.str, builtins.list[tuple[typing.Optional[builtins.int], typing.Optional[builtins.str]]], builtins.str]]:
+def project_scalar_parameters(parameter_abi: bytes) -> ScalarParameterProjection:
     r"""
-    Project a portable parameter ABI into ordered scalar SDK inputs.
+    Project a portable parameter ABI into a checked scalar-input owner.
     """
 
 def project_surface_code_resources(logical_qubits: bytes, non_clifford_gates: bytes, alpha: builtins.float, threshold: builtins.float, physical_error_rate: builtins.float, syndrome_cycle_seconds: builtins.float) -> tuple[bytes, bytes, bytes, bytes]:
@@ -2728,7 +2767,7 @@ def remap_observable(payload: bytes, indices: typing.Sequence[tuple[builtins.int
     Remap logical indices through the compiler-owned observable algebra.
     """
 
-def resolve_module_entrypoint(payload: bytes, selector: builtins.str) -> builtins.str:
+def resolve_module_entrypoint(payload: bytes | VerifiedModuleHandle, selector: builtins.str) -> builtins.str:
     r"""
     Resolve one local or fully qualified callable selector in a verified module.
     """

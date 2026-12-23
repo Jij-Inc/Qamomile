@@ -122,14 +122,16 @@ fail before submission. An unsupported dry run never falls back to real
 execution.
 
 `artifact.report.stages` records the steps performed by compilation and the
-selected target. Built-in targets record standard QCore optimization when they
-prepare their executable; a custom target supplies its own performed stages.
+selected target. By default the compiler records standard QCore optimization
+before target planning. Pass `optimizer=None` to skip optional passes when
+compiling source. A custom target supplies its own emission stages.
 For repeated runs, compile once and pass the artifact to `qm.execute` with
 each new parameter set. For example, when the width of `row` is fixed and
 `row[len(row) - 1]` supplies a rotation angle, a circuit target can emit one
 parameterized circuit and bind the angle at each execution.
-A retained launch-materialization recipe records planning first, and its child
-artifact records the lowering performed once launch parameters are known.
+A retained launch-materialization recipe records the chosen QCore passes and
+planning. Its child artifact records the lowering performed once launch
+parameters are known.
 
 For explicit pass selection and independently distributed compiler extensions,
 read [Compiler optimization](compiler-optimization.md). `optimizer=` selects

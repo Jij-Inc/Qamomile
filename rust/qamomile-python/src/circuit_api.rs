@@ -1,18 +1,25 @@
 //! Circuit projections and entry points for the native Python module.
+//! Flat transport retains its immutable native circuit and borrows source rows
+//! only while converting bounded batches or explicit inspection to Python.
+//! Scalar views and structured inspection share the same immutable native owner.
+
+mod scalar;
+
+use self::scalar::{CircuitScalar, ScalarSource, circuit_scalar_type_name};
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use super::abi_api::circuit_launch_bindings;
 use super::realization_api::lowering_config;
 use crate::program_owner::program_owner;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBytes, PyDict};
+use pyo3::types::{PyAny, PyBytes, PyDict, PyList};
 use qamomile_compiler::{
     CircuitDispatchDecision as NativeCircuitDispatchDecision,
     CircuitDispatchParameter as NativeCircuitDispatchParameter,
     CircuitDispatchPredicate as NativeCircuitDispatchPredicate,
-    CircuitParameter as NativeCircuitParameter, CircuitParameterPath,
-    CircuitScalarAttribute as NativeCircuitScalarAttribute, CircuitScalarAttributeValue,
-    CircuitScalarId, CircuitScalarNode, CircuitScalarType, StaticCircuit as NativeStaticCircuit,
+    CircuitParameter as NativeCircuitParameter, StaticCircuit as NativeStaticCircuit,
     StaticCircuitResultValue as NativeStaticCircuitResultValue, VerifiedProgram,
     encode_circuit_family_selection as encode_native_circuit_family_selection,
     project_result_postprocessing as project_native_result_postprocessing,
@@ -74,7 +81,7 @@ impl CircuitDefinition {
     }
     #[getter]
     fn scalars(&self) -> Vec<CircuitScalar> {
-        self.owner.scalars().iter().map(circuit_scalar).collect()
+        ScalarSource::Definition(self.owner.clone()).project()
     }
     fn materialize(&self) -> PyResult<Vec<CircuitInstruction>> {
         Ok(self
@@ -104,70 +111,6 @@ struct CircuitParameter {
     boolean_outputs: Option<Vec<Vec<Vec<u64>>>>,
     #[pyo3(get)]
     definition: Option<CircuitDefinition>,
-}
-
-/// One typed structural component in a launch parameter path.
-#[derive(Clone)]
-#[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyclass)]
-#[cfg_attr(not(feature = "stub-gen"), pyo3_stub_gen_derive::remove_gen_stub)]
-#[pyclass(frozen, module = "qamomile._qamomile_native", skip_from_py_object)]
-struct CircuitPathComponent {
-    #[pyo3(get)]
-    kind: String,
-    #[pyo3(get)]
-    index: Option<u64>,
-    #[pyo3(get)]
-    field: Option<String>,
-}
-
-/// One typed attribute on a native scalar DAG operation.
-#[derive(Clone)]
-#[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyclass)]
-#[cfg_attr(not(feature = "stub-gen"), pyo3_stub_gen_derive::remove_gen_stub)]
-#[pyclass(frozen, module = "qamomile._qamomile_native", skip_from_py_object)]
-struct CircuitScalarAttribute {
-    #[pyo3(get)]
-    name: String,
-    #[pyo3(get)]
-    kind: String,
-    #[pyo3(get)]
-    int_value: Option<i64>,
-    #[pyo3(get)]
-    string_value: Option<String>,
-    #[pyo3(get)]
-    string_values: Vec<String>,
-}
-
-/// One node from the native circuit's hash-consed scalar DAG.
-#[derive(Clone)]
-#[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyclass)]
-#[cfg_attr(not(feature = "stub-gen"), pyo3_stub_gen_derive::remove_gen_stub)]
-#[pyclass(frozen, module = "qamomile._qamomile_native", skip_from_py_object)]
-struct CircuitScalar {
-    #[pyo3(get)]
-    kind: String,
-    #[pyo3(get)]
-    scalar_type: String,
-    #[pyo3(get)]
-    bool_value: Option<bool>,
-    #[pyo3(get)]
-    int_value: Option<i64>,
-    #[pyo3(get)]
-    real_value: Option<f64>,
-    #[pyo3(get)]
-    measurement_index: Option<u64>,
-    #[pyo3(get)]
-    call_index: Option<u64>,
-    #[pyo3(get)]
-    name: Option<String>,
-    #[pyo3(get)]
-    path: Vec<CircuitPathComponent>,
-    #[pyo3(get)]
-    opcode: Option<String>,
-    #[pyo3(get)]
-    attributes: Vec<CircuitScalarAttribute>,
-    #[pyo3(get)]
-    operands: Vec<u32>,
 }
 
 /// One recursive result expression retained by a native static circuit.
@@ -203,8 +146,7 @@ pub(crate) struct CircuitProjection {
     measurement_count: u64,
     #[pyo3(get)]
     operation_count: usize,
-    #[pyo3(get)]
-    instructions: Vec<CircuitInstruction>,
+    instructions: InstructionProjection,
     #[pyo3(get)]
     scalars: Vec<CircuitScalar>,
     #[pyo3(get)]
@@ -219,6 +161,108 @@ pub(crate) struct CircuitProjection {
     result_route: String,
     result_postprocessing: Option<Vec<u8>>,
     angle_validation: Vec<Vec<u8>>,
+}
+
+/// Compact transport only: opcode, wires, scalar angle, measurement destination.
+type FlatInstructionRow<'a> = (&'a str, &'a [u64], Option<u32>, Option<u64>);
+
+const MAX_FLAT_BATCH: usize = 1024;
+
+#[derive(Clone)]
+struct FlatInstructionSignature {
+    opcode: String,
+    qubit_count: usize,
+    has_angle: bool,
+    has_destination: bool,
+}
+
+#[derive(Clone)]
+struct FlatInstructionProjection {
+    circuit: Arc<NativeStaticCircuit>,
+    signatures: Vec<FlatInstructionSignature>,
+}
+
+#[derive(Clone)]
+enum InstructionProjection {
+    Flat(FlatInstructionProjection),
+    Structured(Arc<NativeStaticCircuit>),
+}
+
+impl InstructionProjection {
+    fn of(circuit: Arc<NativeStaticCircuit>) -> Self {
+        let instructions = circuit.instructions();
+        let flat = instructions.iter().all(|instruction| {
+            instruction.controls().is_empty()
+                && instruction.regions().is_empty()
+                && instruction.condition().is_none()
+                && instruction.qubits().len() <= 3
+                && instruction
+                    .qubits()
+                    .iter()
+                    .enumerate()
+                    .all(|(index, wire)| {
+                        *wire < circuit.width() && !instruction.qubits()[..index].contains(wire)
+                    })
+                && matches!(
+                    instruction.parameters(),
+                    [] | [NativeCircuitParameter::Scalar(_)
+                        | NativeCircuitParameter::MeasurementIndex(_)]
+                )
+                && instruction
+                    .parameters()
+                    .iter()
+                    .all(|parameter| match parameter {
+                        NativeCircuitParameter::Scalar(id) => {
+                            (id.index() as usize) < circuit.scalars().len()
+                        }
+                        NativeCircuitParameter::MeasurementIndex(index) => {
+                            *index < circuit.measurement_count()
+                        }
+                        _ => false,
+                    })
+        });
+        if !flat {
+            return Self::Structured(circuit);
+        }
+        let signatures = instructions
+            .iter()
+            .map(|instruction| {
+                let (opcode, qubits, angle, destination) = flat_instruction_row(instruction);
+                (opcode, qubits.len(), angle.is_some(), destination.is_some())
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(
+                |(opcode, qubit_count, has_angle, has_destination)| FlatInstructionSignature {
+                    opcode: opcode.to_owned(),
+                    qubit_count,
+                    has_angle,
+                    has_destination,
+                },
+            )
+            .collect();
+        Self::Flat(FlatInstructionProjection {
+            circuit,
+            signatures,
+        })
+    }
+}
+
+fn flat_instruction_row(
+    instruction: &qamomile_compiler::StaticInstruction,
+) -> FlatInstructionRow<'_> {
+    let (angle, destination) = match instruction.parameters() {
+        [] => (None, None),
+        [NativeCircuitParameter::Scalar(id)] => (Some(id.index()), None),
+        [NativeCircuitParameter::MeasurementIndex(index)] => (None, Some(*index)),
+        _ => unreachable!("compact transport was preflighted"),
+    };
+    (
+        instruction.opcode(),
+        instruction.qubits(),
+        angle,
+        destination,
+    )
 }
 
 /// One launch parameter defining a finite native dispatch family.
@@ -306,8 +350,103 @@ impl CircuitResultValue {
 }
 
 #[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pymethods)]
+#[cfg_attr(not(feature = "stub-gen"), pyo3_stub_gen_derive::remove_gen_stub)]
 #[pymethods]
 impl CircuitProjection {
+    /// Whether the immutable owner admits compact, unstructured transport.
+    #[getter]
+    fn has_flat_instructions(&self) -> bool {
+        matches!(&self.instructions, InstructionProjection::Flat(_))
+    }
+
+    /// Preserve the ordinary inspection representation without allocating it
+    /// for a compact transport consumer.
+    #[getter]
+    fn instructions(&self) -> Vec<CircuitInstruction> {
+        match &self.instructions {
+            InstructionProjection::Structured(circuit) => circuit
+                .instructions()
+                .iter()
+                .map(circuit_instruction)
+                .collect(),
+            InstructionProjection::Flat(flat) => flat
+                .circuit
+                .instructions()
+                .iter()
+                .map(circuit_instruction)
+                .collect(),
+        }
+    }
+
+    /// Materialize complete rows for explicit inspection, not SDK streaming.
+    #[getter]
+    #[gen_stub(override_return_type(
+        type_repr = "list[tuple[str, list[int], int | None, int | None]] | None"
+    ))]
+    fn flat_instructions<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyList>>> {
+        match &self.instructions {
+            InstructionProjection::Flat(flat) => PyList::new(
+                py,
+                flat.circuit.instructions().iter().map(flat_instruction_row),
+            )
+            .map(Some),
+            InstructionProjection::Structured(_) => Ok(None),
+        }
+    }
+
+    /// Distinct transport shapes, with no SDK-specific gate decisions.
+    #[getter]
+    fn flat_instruction_signatures(&self) -> Option<Vec<(String, usize, bool, bool)>> {
+        match &self.instructions {
+            InstructionProjection::Flat(flat) => Some(
+                flat.signatures
+                    .iter()
+                    .map(|signature| {
+                        (
+                            signature.opcode.clone(),
+                            signature.qubit_count,
+                            signature.has_angle,
+                            signature.has_destination,
+                        )
+                    })
+                    .collect(),
+            ),
+            InstructionProjection::Structured(_) => None,
+        }
+    }
+
+    /// Copy at most 1024 source-ordered rows after checking bounds.
+    #[pyo3(signature = (offset, count=1024))]
+    #[gen_stub(override_return_type(
+        type_repr = "list[tuple[str, list[int], int | None, int | None]]"
+    ))]
+    fn flat_instruction_batch<'py>(
+        &self,
+        py: Python<'py>,
+        offset: usize,
+        count: usize,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let InstructionProjection::Flat(flat) = &self.instructions else {
+            return Err(PyValueError::new_err(
+                "Q4002: circuit has no flat instruction transport",
+            ));
+        };
+        let instructions = flat.circuit.instructions();
+        if count == 0 || count > MAX_FLAT_BATCH || offset > instructions.len() {
+            return Err(PyValueError::new_err(
+                "Q4002: invalid flat instruction batch range",
+            ));
+        }
+        let end = offset
+            .checked_add(count)
+            .ok_or_else(|| PyValueError::new_err("Q4002: flat instruction batch range overflow"))?
+            .min(instructions.len());
+        PyList::new(
+            py,
+            instructions[offset..end].iter().map(flat_instruction_row),
+        )
+    }
+
     /// Return reusable native finite-angle checks for SDK launch.
     #[getter]
     fn angle_validation<'py>(&self, py: Python<'py>) -> Vec<Bound<'py, PyBytes>> {
@@ -351,7 +490,7 @@ fn inspect_static_circuit(
     require_reusable_bindings: bool,
 ) -> PyResult<CircuitProjection> {
     let owner = program_owner(payload)?;
-    let program = &owner.verified;
+    let program = owner.verified();
     let capabilities = lowering_config(realization_capabilities.as_deref(), lowering.as_deref())?;
     let sampled_width = program
         .artifact_abi()
@@ -364,7 +503,7 @@ fn inspect_static_circuit(
         prepared.static_circuit_with_lowering(capabilities)
     }
     .map_err(|error| PyValueError::new_err(error.to_string()))?;
-    circuit_projection(&circuit, sampled_width)
+    circuit_projection(circuit, sampled_width)
 }
 
 /// Return dynamic `QCore` operation visits made by static-circuit lowering.
@@ -398,7 +537,7 @@ fn inspect_static_circuit_at(
     lowering: Option<Vec<String>>,
 ) -> PyResult<CircuitProjection> {
     let owner = program_owner(payload)?;
-    let program = &owner.verified;
+    let program = owner.verified();
     let capabilities = lowering_config(realization_capabilities.as_deref(), lowering.as_deref())?;
     let sampled_width = program
         .artifact_abi()
@@ -409,7 +548,7 @@ fn inspect_static_circuit_at(
         .prepared()?
         .static_circuit_at_with_lowering(&launch_bindings, capabilities)
         .map_err(|error| PyValueError::new_err(error.to_string()))?;
-    circuit_projection(&circuit, sampled_width)
+    circuit_projection(circuit, sampled_width)
 }
 
 /// Lower finite launch-time scalar predicates into static circuit variants.
@@ -427,7 +566,7 @@ fn inspect_static_circuit_family(
     lowering: Option<Vec<String>>,
 ) -> PyResult<CircuitFamilyProjection> {
     let owner = program_owner(payload)?;
-    let program = &owner.verified;
+    let program = owner.verified();
     let capabilities = lowering_config(realization_capabilities.as_deref(), lowering.as_deref())?;
     let sampled_width = program
         .artifact_abi()
@@ -451,16 +590,16 @@ fn inspect_static_circuit_family(
             .map(circuit_dispatch_predicate)
             .collect(),
         variants: family
-            .variants()
-            .iter()
+            .into_variants()
             .map(|variant| {
+                let decisions = variant
+                    .decisions()
+                    .iter()
+                    .map(circuit_dispatch_decision)
+                    .collect();
                 Ok(CircuitVariantProjection {
-                    decisions: variant
-                        .decisions()
-                        .iter()
-                        .map(circuit_dispatch_decision)
-                        .collect(),
-                    circuit: circuit_projection(variant.circuit(), sampled_width)?,
+                    decisions,
+                    circuit: circuit_projection(variant.into_circuit(), sampled_width)?,
                 })
             })
             .collect::<PyResult<Vec<_>>>()?,
@@ -469,15 +608,16 @@ fn inspect_static_circuit_family(
 }
 
 pub(crate) fn circuit_projection(
-    circuit: &NativeStaticCircuit,
+    circuit: NativeStaticCircuit,
     sampled_width: u32,
 ) -> PyResult<CircuitProjection> {
-    let result = project_native_result_postprocessing(circuit, sampled_width)
+    let result = project_native_result_postprocessing(&circuit, sampled_width)
         .map_err(|error| PyValueError::new_err(error.to_string()))?;
     let result_route = result.route().as_str().to_owned();
     let result_postprocessing = result.into_postprocessing();
+    let circuit = Arc::new(circuit);
     Ok(CircuitProjection {
-        angle_validation: qamomile_compiler::project_circuit_angle_validation(circuit)
+        angle_validation: qamomile_compiler::project_circuit_angle_validation(&circuit)
             .map_err(|error| PyValueError::new_err(error.to_string()))?,
         optimization_stages: circuit.optimization_stages().to_vec(),
         realizations: circuit
@@ -488,12 +628,7 @@ pub(crate) fn circuit_projection(
         width: circuit.width(),
         measurement_count: circuit.measurement_count(),
         operation_count: circuit.operation_count(),
-        instructions: circuit
-            .instructions()
-            .iter()
-            .map(circuit_instruction)
-            .collect(),
-        scalars: circuit.scalars().iter().map(circuit_scalar).collect(),
+        scalars: ScalarSource::Circuit(Arc::clone(&circuit)).project(),
         parameter_names: circuit
             .retained_parameter_names()
             .into_iter()
@@ -508,6 +643,7 @@ pub(crate) fn circuit_projection(
         result_value: circuit.result_value().map(circuit_result_value),
         result_route,
         result_postprocessing,
+        instructions: InstructionProjection::of(circuit),
     })
 }
 
@@ -590,7 +726,7 @@ fn circuit_dispatch_predicate(
 ) -> CircuitDispatchPredicate {
     CircuitDispatchPredicate {
         root: predicate.root().index(),
-        scalars: predicate.scalars().iter().map(circuit_scalar).collect(),
+        scalars: ScalarSource::Predicate(Arc::new(predicate.clone())).project(),
         parameter_names: predicate
             .parameter_names()
             .into_iter()
@@ -703,143 +839,12 @@ fn circuit_block(block: &qamomile_compiler::StaticBlock) -> CircuitBlock {
     }
 }
 
-fn circuit_scalar(node: &CircuitScalarNode) -> CircuitScalar {
-    let scalar_type = circuit_scalar_type_name(node.scalar_type()).to_owned();
-    if let CircuitScalarNode::Apply {
-        opcode,
-        attributes,
-        operands,
-        ..
-    } = node
-    {
-        return circuit_apply_scalar(scalar_type, opcode, attributes, operands);
-    }
-    let kind = match node {
-        CircuitScalarNode::CurrentShot => "current_shot",
-        CircuitScalarNode::HiddenBinding(_) => "hidden_binding",
-        CircuitScalarNode::Indexed { .. } => "indexed",
-        CircuitScalarNode::Bool(_) => "bool",
-        CircuitScalarNode::Int(_) => "int",
-        CircuitScalarNode::RealBits(_) => "real",
-        CircuitScalarNode::Measurement(_) => "measurement",
-        CircuitScalarNode::LoopIndex(_) => "loop_index",
-        CircuitScalarNode::CallValue { .. } => "call_value",
-        CircuitScalarNode::Parameter { .. } => "parameter",
-        CircuitScalarNode::Apply { .. } => unreachable!("handled scalar application"),
-    };
-    let mut scalar = CircuitScalar {
-        kind: kind.to_owned(),
-        scalar_type,
-        bool_value: None,
-        int_value: None,
-        real_value: None,
-        measurement_index: None,
-        call_index: None,
-        name: None,
-        path: Vec::new(),
-        opcode: None,
-        attributes: Vec::new(),
-        operands: Vec::new(),
-    };
-    match node {
-        CircuitScalarNode::CurrentShot => {}
-        CircuitScalarNode::HiddenBinding(index) | CircuitScalarNode::LoopIndex(index) => {
-            scalar.int_value = Some(i64::from(*index));
-        }
-        CircuitScalarNode::Indexed {
-            index, elements, ..
-        } => {
-            scalar.operands = std::iter::once(index.index())
-                .chain(elements.iter().map(|element| element.index()))
-                .collect();
-        }
-        CircuitScalarNode::Bool(value) => scalar.bool_value = Some(*value),
-        CircuitScalarNode::Int(value) => scalar.int_value = Some(*value),
-        CircuitScalarNode::RealBits(value) => scalar.real_value = Some(f64::from_bits(*value)),
-        CircuitScalarNode::Measurement(index) => scalar.measurement_index = Some(*index),
-        CircuitScalarNode::CallValue { index, .. } => scalar.call_index = Some(*index),
-        CircuitScalarNode::Parameter { name, path, .. } => {
-            scalar.name = Some(name.clone());
-            scalar.path = path
-                .iter()
-                .map(|component| match component {
-                    CircuitParameterPath::Index(index) => CircuitPathComponent {
-                        kind: "index".to_owned(),
-                        index: Some(*index),
-                        field: None,
-                    },
-                    CircuitParameterPath::Field(field) => CircuitPathComponent {
-                        kind: "field".to_owned(),
-                        index: None,
-                        field: Some(field.clone()),
-                    },
-                })
-                .collect();
-        }
-        CircuitScalarNode::Apply { .. } => unreachable!("handled scalar application"),
-    }
-    scalar
-}
-
-const fn circuit_scalar_type_name(scalar_type: CircuitScalarType) -> &'static str {
-    match scalar_type {
-        CircuitScalarType::Bool => "Bool",
-        CircuitScalarType::Int => "Int",
-        CircuitScalarType::Real => "Real",
-    }
-}
-
-fn circuit_apply_scalar(
-    scalar_type: String,
-    opcode: &str,
-    attributes: &[NativeCircuitScalarAttribute],
-    operands: &[CircuitScalarId],
-) -> CircuitScalar {
-    CircuitScalar {
-        kind: "apply".to_owned(),
-        scalar_type,
-        bool_value: None,
-        int_value: None,
-        real_value: None,
-        measurement_index: None,
-        call_index: None,
-        name: None,
-        path: Vec::new(),
-        opcode: Some(opcode.to_owned()),
-        attributes: attributes.iter().map(circuit_scalar_attribute).collect(),
-        operands: operands.iter().map(|operand| operand.index()).collect(),
-    }
-}
-
-fn circuit_scalar_attribute(attribute: &NativeCircuitScalarAttribute) -> CircuitScalarAttribute {
-    let (kind, int_value, string_value, string_values) = match attribute.value() {
-        CircuitScalarAttributeValue::Int(value) => {
-            ("int".to_owned(), Some(*value), None, Vec::new())
-        }
-        CircuitScalarAttributeValue::String(value) => {
-            ("string".to_owned(), None, Some(value.clone()), Vec::new())
-        }
-        CircuitScalarAttributeValue::Strings(values) => {
-            ("strings".to_owned(), None, None, values.to_vec())
-        }
-    };
-    CircuitScalarAttribute {
-        name: attribute.name().to_owned(),
-        kind,
-        int_value,
-        string_value,
-        string_values,
-    }
-}
-
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<CircuitInstruction>()?;
     module.add_class::<CircuitBlock>()?;
     module.add_class::<CircuitParameter>()?;
     module.add_class::<CircuitDefinition>()?;
-    module.add_class::<CircuitPathComponent>()?;
-    module.add_class::<CircuitScalarAttribute>()?;
-    module.add_class::<CircuitScalar>()?;
+    scalar::register(module)?;
     module.add_class::<CircuitResultValue>()?;
     module.add_class::<CircuitProjection>()?;
     module.add_class::<CircuitDispatchParameter>()?;

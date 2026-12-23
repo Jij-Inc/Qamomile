@@ -192,8 +192,8 @@ generate_api() {
 # Returns:
 #   0 on successful completion.
 generate_doc_tags() {
-    # Inject auto-managed regions (chip blocks, browse-by-tag clouds,
-    # per-tag pages) into the build-dir copy of the docs tree pointed
+    # Inject auto-managed regions (chip blocks, browse-by-tag clouds)
+    # into the build-dir copy of the docs tree pointed
     # at by $1. Defaults to the current dir when invoked without an
     # argument (back-compat for ad-hoc runs).
     local docs_root="${1:-$(pwd)}"
@@ -224,7 +224,7 @@ setup_build_src() {
     # tree never receives auto-managed injections. Sequence:
     #   1. rm + recreate docs/_build_src/<lang>/ as a copy of docs/<lang>/
     #   2. run build_doc_tags.py against _build_src/ (injects chip
-    #      blocks and browse-by-tag clouds; generates per-tag pages)
+    #      blocks and browse-by-tag clouds; generates the tag filter page)
     #   3. jupytext --update so chip-injected .py propagates into .ipynb
     #      cells (preserves committed outputs). Includes integration/
     #      because jupytext only syncs cell sources — no execution, no

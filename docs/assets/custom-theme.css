@@ -170,6 +170,141 @@ a.tag-chip::before {
   color: var(--qamomile-amber-50);
 }
 
+/* Multi-tag filter on the tags landing page. The class names are shared
+   with docs/scripts/build_doc_tags.py and docs/assets/tag-filter.js. */
+.qamomile-tag-filter-hidden {
+  /* Cards carry Tailwind `flex`, which would beat a plain [hidden]. */
+  display: none !important;
+}
+
+/* Hidden until tag-filter.js runs, so no-JS readers see no dead controls. */
+.qamomile-tag-filter-controls:not(.qamomile-tag-filter-ready),
+.qamomile-tag-filter-empty:not(.qamomile-tag-filter-empty-visible) {
+  display: none;
+}
+
+/* The theme zeroes `margin-top` on every direct child of the article
+   (`.article-grid > * { margin-top: 0 !important }`), so vertical
+   spacing here has to come from the bottom margin of the block above. */
+.qamomile-tag-filter-chips {
+  margin-bottom: 1rem;
+}
+
+.qamomile-tag-filter-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  margin-bottom: 1.5rem;
+}
+
+.qamomile-tag-filter-match-label {
+  font-size: 0.88em;
+  color: var(--qamomile-amber-700);
+}
+
+a.qamomile-tag-filter-match {
+  display: inline-block;
+  padding: 0.15em 0.8em;
+  border: 1px solid var(--qamomile-amber-200);
+  font-size: 0.88em;
+  text-decoration: none;
+  color: var(--qamomile-amber-700);
+  cursor: pointer;
+}
+
+/* Two adjoining options read as one segmented choice. */
+a.qamomile-tag-filter-match-all {
+  border-radius: 999px 0 0 999px;
+}
+
+a.qamomile-tag-filter-match-any {
+  border-radius: 0 999px 999px 0;
+  margin-left: -0.75rem;
+}
+
+a.qamomile-tag-filter-match[aria-pressed="true"] {
+  background-color: var(--qamomile-amber-700);
+  border-color: var(--qamomile-amber-700);
+  color: var(--qamomile-amber-50);
+  font-weight: 600;
+}
+
+a.qamomile-tag-filter-clear {
+  font-size: 0.88em;
+  cursor: pointer;
+}
+
+.qamomile-tag-filter-status {
+  margin-left: auto;
+  font-size: 0.88em;
+  color: var(--qamomile-amber-700);
+}
+
+.qamomile-tag-filter-count::before {
+  /* mystmd trims the space after an empty span, so the CSS supplies it. */
+  content: attr(data-count) " ";
+}
+
+.qamomile-tag-filter-empty {
+  padding: 1rem 0;
+  color: var(--qamomile-amber-700);
+}
+
+a.tag-chip[aria-pressed="true"] {
+  background-color: var(--qamomile-amber-700);
+  color: var(--qamomile-amber-50);
+  box-shadow: 0 0 0 2px var(--qamomile-amber-700);
+}
+
+/* Cards force `color: inherit !important` on their links, which would
+   leave a pressed chip's text unreadable on its solid fill. */
+.myst-card a.tag-chip[aria-pressed="true"] {
+  color: var(--qamomile-amber-50) !important;
+}
+
+.dark .myst-card a.tag-chip[aria-pressed="true"] {
+  color: var(--qamomile-amber-800) !important;
+}
+
+a.tag-chip[aria-pressed="true"]::before {
+  content: "\2713";
+  opacity: 1;
+}
+
+a.tag-chip[aria-pressed="true"]:hover {
+  background-color: var(--qamomile-amber-800);
+  color: var(--qamomile-amber-50);
+}
+
+.dark .qamomile-tag-filter-match-label,
+.dark .qamomile-tag-filter-status,
+.dark .qamomile-tag-filter-empty,
+.dark a.qamomile-tag-filter-match {
+  color: var(--qamomile-amber-200);
+}
+
+.dark a.qamomile-tag-filter-match {
+  border-color: var(--qamomile-amber-600-60);
+}
+
+.dark a.qamomile-tag-filter-match[aria-pressed="true"] {
+  background-color: var(--qamomile-amber-200);
+  border-color: var(--qamomile-amber-200);
+  color: var(--qamomile-amber-800);
+}
+
+.dark a.tag-chip[aria-pressed="true"] {
+  background-color: var(--qamomile-amber-200);
+  color: var(--qamomile-amber-800);
+  box-shadow: 0 0 0 2px var(--qamomile-amber-200);
+}
+
+.dark a.tag-chip[aria-pressed="true"]:hover {
+  background-color: var(--qamomile-amber-100);
+  color: var(--qamomile-amber-800);
+}
+
 /* Section index cards. */
 .qamomile-section-card-thumb-wrap {
   float: right;

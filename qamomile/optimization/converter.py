@@ -114,8 +114,24 @@ class Converter(ABC, Generic[_Data, _Result, ProblemT]):
             self._ommx = None
             self._model = problem
         else:
-            self._ommx = OMMXProblem._from_verified_input(problem)
+            self._ommx = self._prepare_ommx(problem)
             self._model = self._ommx.model
+
+    def _prepare_ommx(self, instance: ommx.v1.Instance) -> OMMXProblem:
+        """Encode a verified instance and retain its inverse substitutions.
+
+        Override this when a circuit requires a specific integer encoding.
+
+        Args:
+            instance (ommx.v1.Instance): Original problem accepted by ``verify``.
+
+        Returns:
+            OMMXProblem: Binary cost and snapshots for original-domain evaluation.
+
+        Raises:
+            ValueError: If the default binary encoding cannot represent the input.
+        """
+        return OMMXProblem._from_verified_input(instance)
 
     @property
     def model(self) -> BinaryModel:

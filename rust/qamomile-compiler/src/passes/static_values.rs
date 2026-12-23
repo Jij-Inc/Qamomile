@@ -1,4 +1,8 @@
 //! Shared checked scalar abstraction for native specialization-time passes.
+//!
+//! Aggregate and selection forms consume partial facts directly. Strict forms
+//! share one ordered operand projection across observable, numeric and Boolean
+//! evaluation; unknown inputs remain unknown without building another SSA map.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -392,9 +396,6 @@ pub(crate) fn evaluate_value_checked(
     operation: &wire::OperationProto,
     environment: &HashMap<u64, Option<StaticValue>>,
 ) -> Result<Option<StaticValue>, NumericEvaluationError> {
-    if let Some(value) = evaluate_observable_value(operation, environment)? {
-        return Ok(Some(value));
-    }
     match operation.opcode.as_str() {
         "classical.index" => return Ok(evaluate_index_value(operation, environment)),
         "classical.slice" => return evaluate_slice_value(operation, environment),
@@ -406,45 +407,36 @@ pub(crate) fn evaluate_value_checked(
         "classical.compare_chain" => return Ok(compare_value_chain(operation, environment)),
         _ => {}
     }
-    let values = operation
+    let Some(values) = operation
         .operands
         .iter()
         .map(|operand| environment.get(operand)?.as_ref())
-        .collect::<Option<Vec<_>>>();
-    if let Some(values) = values
-        && let Some(value) = numeric_values::evaluate(operation, &values)?
-    {
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    if let Some(value) = evaluate_observable_value(operation, &values)? {
         return Ok(Some(value));
     }
-    let scalars = operation
-        .operands
+    if let Some(value) = numeric_values::evaluate(operation, &values)? {
+        return Ok(Some(value));
+    }
+    let scalars = values
         .iter()
-        .map(|operand| {
-            let value = environment
-                .get(operand)
-                .and_then(Option::as_ref)
-                .and_then(StaticValue::scalar);
-            (*operand, value)
-        })
-        .collect::<HashMap<_, _>>();
-    Ok(evaluate_boolean(operation, &scalars).map(StaticValue::Scalar))
+        .map(|value| value.scalar())
+        .collect::<Option<Vec<_>>>();
+    Ok(scalars
+        .and_then(|operands| evaluate_boolean(operation, &operands))
+        .map(StaticValue::Scalar))
 }
 
 fn evaluate_observable_value(
     operation: &wire::OperationProto,
-    environment: &HashMap<u64, Option<StaticValue>>,
+    operands: &[&StaticValue],
 ) -> Result<Option<StaticValue>, NumericEvaluationError> {
-    let operands = operation
-        .operands
-        .iter()
-        .map(|operand| environment.get(operand)?.as_ref())
-        .collect::<Option<Vec<_>>>();
-    let Some(operands) = operands else {
-        return Ok(None);
-    };
     match operation.opcode.as_str() {
         "classical.observable_zero" => {
-            let [width] = operands.as_slice() else {
+            let [width] = operands else {
                 return Ok(None);
             };
             let width = nonnegative_index(width)?;
@@ -454,7 +446,7 @@ fn evaluate_observable_value(
                 .map_err(|error| observable_evaluation_error(&error))
         }
         "classical.observable_pauli" => {
-            let [index] = operands.as_slice() else {
+            let [index] = operands else {
                 return Ok(None);
             };
             let index = nonnegative_index(index)?;
@@ -473,13 +465,13 @@ fn evaluate_observable_value(
                 .map_err(|error| observable_evaluation_error(&error))
         }
         "classical.add" | "classical.sub" | "classical.mul" => {
-            let [left, right] = operands.as_slice() else {
+            let [left, right] = operands else {
                 return Ok(None);
             };
             evaluate_observable_binary(operation.opcode.as_str(), left, right)
         }
         "classical.neg" => {
-            let [operand] = operands.as_slice() else {
+            let [operand] = operands else {
                 return Ok(None);
             };
             let Some(payload) = observable_payload(operand) else {
@@ -998,28 +990,23 @@ fn evaluate(
 
 fn evaluate_boolean(
     operation: &wire::OperationProto,
-    environment: &HashMap<u64, Option<StaticScalar>>,
+    operands: &[StaticScalar],
 ) -> Option<StaticScalar> {
-    let operands = operation
-        .operands
-        .iter()
-        .map(|operand| environment.get(operand).copied().flatten())
-        .collect::<Option<Vec<_>>>()?;
     match operation.opcode.as_str() {
-        "classical.and_bits" => binary_bits(&operands, |left, right| left & right),
-        "classical.or_bits" => binary_bits(&operands, |left, right| left | right),
-        "classical.xor" => binary_bits(&operands, |left, right| left ^ right),
+        "classical.and_bits" => binary_bits(operands, |left, right| left & right),
+        "classical.or_bits" => binary_bits(operands, |left, right| left | right),
+        "classical.xor" => binary_bits(operands, |left, right| left ^ right),
         "classical.and" => Some(StaticScalar::Bool(operands.iter().copied().all(truth))),
         "classical.or" => Some(StaticScalar::Bool(operands.iter().copied().any(truth))),
-        "classical.not" => unary(&operands).map(|value| StaticScalar::Bool(!truth(value))),
-        "classical.invert" => match unary(&operands)? {
+        "classical.not" => unary(operands).map(|value| StaticScalar::Bool(!truth(value))),
+        "classical.invert" => match unary(operands)? {
             StaticScalar::Bool(value) => Some(StaticScalar::Bool(!value)),
             StaticScalar::Int(value) => Some(StaticScalar::Int(!value)),
             StaticScalar::RealBits(_) => None,
         },
         "classical.cast" => match string_attribute(operation, "target")? {
-            "Bool" => unary(&operands).map(|value| StaticScalar::Bool(truth(value))),
-            "Int" => unary(&operands).and_then(|value| match value {
+            "Bool" => unary(operands).map(|value| StaticScalar::Bool(truth(value))),
+            "Int" => unary(operands).and_then(|value| match value {
                 StaticScalar::Bool(value) => Some(StaticScalar::Int(i64::from(value))),
                 StaticScalar::Int(_) | StaticScalar::RealBits(_) => None,
             }),
@@ -1341,6 +1328,57 @@ mod tests {
             .expect("expected observable");
 
         assert_eq!(actual, expected.literal());
+    }
+
+    #[test]
+    fn partial_selection_facts_do_not_make_strict_operations_known() {
+        let environment = HashMap::from([
+            (1, Some(StaticValue::Scalar(StaticScalar::Bool(true)))),
+            (2, Some(StaticValue::Scalar(StaticScalar::Int(7)))),
+            (3, None),
+        ]);
+        let evaluate = |opcode, operands| {
+            evaluate_value_checked(&observable_operation(opcode, operands, None), &environment)
+                .unwrap()
+        };
+        assert_eq!(
+            evaluate("classical.select", vec![1, 2, 3]),
+            Some(StaticValue::Scalar(StaticScalar::Int(7)))
+        );
+        assert_eq!(evaluate("classical.select", vec![1, 3, 2]), None);
+        assert_eq!(evaluate("classical.mul", vec![2, 3]), None);
+        assert_eq!(evaluate("classical.or", vec![1, 3]), None);
+        assert_eq!(evaluate("classical.and", vec![3, 1]), None);
+        assert_eq!(evaluate("classical.mul", vec![2, 99]), None);
+    }
+
+    #[test]
+    fn ordered_static_operands_preserve_repetition_and_checked_errors() {
+        let environment = HashMap::from([
+            (1, Some(StaticValue::Scalar(StaticScalar::Int(9)))),
+            (2, Some(StaticValue::Scalar(StaticScalar::Int(2)))),
+            (3, Some(StaticValue::Scalar(StaticScalar::Int(0)))),
+            (4, Some(StaticValue::Scalar(StaticScalar::Int(-1)))),
+        ]);
+        for (operands, expected) in [(vec![1, 2], 7), (vec![2, 1], -7), (vec![1, 1], 0)] {
+            assert_eq!(
+                evaluate_value_checked(
+                    &observable_operation("classical.sub", operands, None),
+                    &environment,
+                ),
+                Ok(Some(StaticValue::Scalar(StaticScalar::Int(expected))))
+            );
+        }
+        for operation in [
+            observable_operation("classical.truediv", vec![1, 3], None),
+            observable_operation("classical.observable_pauli", vec![4], Some("X")),
+        ] {
+            assert!(matches!(
+                evaluate_value_checked(&operation, &environment),
+                Err(NumericEvaluationError::Undefined(_))
+            ));
+            assert_eq!(evaluate_value(&operation, &environment), None);
+        }
     }
 
     #[test]

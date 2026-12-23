@@ -6,6 +6,8 @@ import itertools
 import math
 import pickle
 import random
+from collections import Counter
+from importlib import import_module
 from types import SimpleNamespace
 
 import ommx.v1
@@ -1329,6 +1331,397 @@ def _fqaoa_grid_instance(
     )
 
 
+def _fqaoa_vector_instance(
+    indices=((2,), (0,), (1,)),
+) -> ommx.v1.Instance:
+    """Give the modes sparse IDs in a different order from their subscripts."""
+    x = [
+        ommx.v1.DecisionVariable.binary(i, name="x", subscripts=list(position))
+        for i, position in zip((7, 40, 3), indices, strict=True)
+    ]
+    return ommx.v1.Instance.from_components(
+        decision_variables=x,
+        objective=x[0] - 2 * x[1],
+        constraints=[(sum(x) == 1).set_id(17)],
+        sense=ommx.v1.Instance.MINIMIZE,
+    )
+
+
+def _fqaoa_integer_instance(total=4) -> ommx.v1.Instance:
+    """Use two sites whose variable IDs run opposite to their physical order."""
+    x = ommx.v1.DecisionVariable.integer(40, lower=-1, upper=1, subscripts=[0])
+    y = ommx.v1.DecisionVariable.integer(7, lower=2, upper=4, subscripts=[1])
+    return ommx.v1.Instance.from_components(
+        decision_variables=[x, y],
+        objective=3 * x * x - 2 * x * y + y + 5,
+        constraints=[(-2 * (x + y) == -2 * total).set_id(17)],
+        sense=ommx.v1.Instance.MAXIMIZE,
+    )
+
+
+def _fqaoa_overlapping_arrays() -> ommx.v1.Instance:
+    """Build an asymmetric mixed problem with tied indices and sparse IDs."""
+    b = ommx.v1.DecisionVariable.binary(40, name="b", subscripts=[0])
+    x = ommx.v1.DecisionVariable.integer(7, name="x", subscripts=[0], lower=-1, upper=2)
+    return ommx.v1.Instance.from_components(
+        decision_variables=[b, x],
+        objective=3 * b - x,
+        constraints=[b + x == 1],
+        sense=ommx.v1.Instance.MINIMIZE,
+    )
+
+
+def test_fqaoa_integer_cost_matches_every_occupation_and_restores_original_ids():
+    """Check the shifted sector, physical order and original maximization sense."""
+    source = _fqaoa_integer_instance()
+    snapshot = source.to_bytes()
+    converter = FQAOAConverter(source)
+    assert (converter.num_sites, converter.num_orbitals, converter.particles) == (
+        2,
+        2,
+        3,
+    )
+    assert source.to_bytes() == snapshot
+    assert FQAOAConverter(source, particles=3).model == converter.model
+    with pytest.raises(ValueError, match="constraint 17"):
+        FQAOAConverter(source, particles=4)
+    with pytest.raises(ValueError, match="constraint 17"):
+        converter.verify(_fqaoa_integer_instance(3))
+    assert converter.particles == 3
+    for bits in itertools.product((0, 1), repeat=4):
+        x, y = -1 + bits[0] + bits[2], 2 + bits[1] + bits[3]
+        expected = source.evaluate({40: x, 7: y}).objective
+        assignment = dict(zip(converter.variable_order, bits, strict=True))
+        assert converter.model.energy(assignment) == pytest.approx(-expected)
+        h = converter.hamiltonian
+        diagonal = h.constant.real + sum(
+            coefficient.real * math.prod(1 - 2 * bits[f.index] for f in word.factors)
+            for word, coefficient in h.terms
+        )
+        assert diagonal == pytest.approx(-expected)
+
+    source.as_minimization_problem()
+    record = qm.run(_empty_four_modes, on=qm.Reference(), shots=3, seed=7)
+    samples = converter.decode(record)
+    assert len(samples.sample_ids) == 3
+    for i in samples.sample_ids:
+        assert samples.get(i).state.entries == {40: -1, 7: 2}
+        assert samples.objectives[i] == 14
+        assert not samples.feasible[i]
+
+
+def test_fqaoa_accepts_a_jijmodeling_integer_vector_directly() -> None:
+    """The original integer problem owns the returned values and objective."""
+    jm = pytest.importorskip("jijmodeling")
+    problem = jm.Problem("Allocation")
+    x = problem.IntegerVar("x", shape=(2,), lower_bound=0, upper_bound=2)
+    problem += x[0] - 2 * x[1] + x[0] * x[1]
+    problem += problem.Constraint("budget", x.sum() == 2)
+    source = problem.eval({})
+    converter = FQAOAConverter(source)
+    assert (converter.num_sites, converter.num_orbitals, converter.particles) == (
+        2,
+        2,
+        2,
+    )
+    record = qm.run(
+        converter.program(),
+        on=qm.Reference(),
+        parameters={"hopping": 1.0, "gammas": (0.3,), "betas": (0.2,)},
+        shots=32,
+        seed=37,
+    )
+    samples = converter.decode(record)
+    assert isinstance(samples, ommx.v1.SampleSet)
+    assert len(samples.sample_ids) == 32
+    assert all(samples.feasible.values())
+    expected = Counter()
+    for (a, b, c, d), count in record.result.counts.items():
+        expected[a + c, b + d] += count
+    ids = [v.id for v in sorted(source.decision_variables, key=lambda v: v.subscripts)]
+    observed = Counter()
+    for i in samples.sample_ids:
+        state = samples.get(i).state.entries
+        assert set(state) == set(ids)
+        observed[state[ids[0]], state[ids[1]]] += 1
+        assert sum(state.values()) == 2
+        assert samples.objectives[i] == source.evaluate(state).objective
+    assert observed == expected
+
+
+@pytest.mark.parametrize("total", [-3, 1])
+def test_fqaoa_mixed_bounds_need_no_padding(total):
+    """Negative totals and the full sector work with unequal occupation widths."""
+    x = ommx.v1.DecisionVariable.integer(0, lower=-3, upper=0, name="x")
+    y = ommx.v1.DecisionVariable.binary(2, name="b")
+    source = ommx.v1.Instance.from_components(
+        decision_variables=[x, y],
+        objective=x * y + 2 * x,
+        constraints=[x + y == total],
+        sense=ommx.v1.Instance.MINIMIZE,
+    )
+    converter = FQAOAConverter(source)
+    assert converter.num_qubits == 4
+    assert converter.variable_order[-1] == y.id
+    assert converter.particles == total + 3
+    record = qm.run(
+        converter.program(),
+        on=qm.Reference(),
+        parameters={"hopping": 1.0, "gammas": (0.3,), "betas": (0.2,)},
+        shots=4,
+        seed=7,
+    )
+    samples = converter.decode(record)
+    assert len(samples.sample_ids) == 4
+    expected = {0: -3, 2: 0} if total == -3 else {0: 0, 2: 1}
+    assert all(samples.get(i).state.entries == expected for i in samples.sample_ids)
+
+
+@pytest.mark.parametrize("total", [0, 2.5, 6])
+def test_fqaoa_rejects_unattainable_integer_totals(total):
+    """Check the sum against both endpoints of the original integer domain."""
+    with pytest.raises(ValueError, match="constraint 17"):
+        FQAOAConverter(_fqaoa_integer_instance(total))
+
+
+def test_fqaoa_only_requires_substitution_for_integer_encoding(monkeypatch):
+    """Older OMMX versions still support binary inputs and give an upgrade path."""
+    monkeypatch.delattr(ommx.v1.Instance, "substitute", raising=False)
+    assert FQAOAConverter(_fqaoa_vector_instance()).particles == 1
+    with pytest.raises(ImportError, match=r"Instance\.substitute.*ommx>=2\.6\.0,<3"):
+        FQAOAConverter(_fqaoa_integer_instance())
+
+
+def test_fqaoa_integer_sector_requires_a_total_or_explicit_occupation_count():
+    """A relaxed equality does not select the sector or alter the objective."""
+    source = _fqaoa_integer_instance()
+    source.relax_constraint(17, "external")
+    with pytest.raises(ValueError, match="particles"):
+        FQAOAConverter(source)
+    assert (
+        FQAOAConverter(source, particles=3).model
+        == FQAOAConverter(_fqaoa_integer_instance()).model
+    )
+
+
+def test_fqaoa_integer_mode_limit_specializes_without_simulation():
+    """An empty sector needs no Givens rotations at the maximum mode count."""
+    x = ommx.v1.DecisionVariable.integer(7, lower=0, upper=4096)
+    source = ommx.v1.Instance.from_components(
+        decision_variables=[x],
+        objective=x,
+        constraints=[x == 0],
+        sense=ommx.v1.Instance.MINIMIZE,
+    )
+    converter = FQAOAConverter(source)
+    assert converter.num_qubits == 4096
+    assert converter.program().to_bytes()
+
+
+def test_fqaoa_checks_integer_bounds_and_expansion_before_allocation():
+    """Reject unbounded, oversized or high-degree substitutions at construction."""
+    for upper, power, message in [
+        (math.inf, 1, "finite"),
+        (10**9, 1, "4096"),
+        (1500, 2, "1[_,]?000[_,]?000"),
+        (2, 3, "quadratic"),
+    ]:
+        x = ommx.v1.DecisionVariable.integer(3, lower=0, upper=upper)
+        source = ommx.v1.Instance.from_components(
+            decision_variables=[x],
+            objective=math.prod([x] * power),
+            constraints=[x == 1],
+            sense=ommx.v1.Instance.MINIMIZE,
+        )
+        with pytest.raises(ValueError, match=message):
+            FQAOAConverter(source)
+
+
+def test_fqaoa_accepts_a_jijmodeling_vector_directly() -> None:
+    """JijModeling supplies both the single-index layout and the total count."""
+    jm = pytest.importorskip("jijmodeling")
+    problem = jm.Problem("Selection")
+    x = problem.BinaryVar("x", shape=(3,))
+    problem += x[0] + 2 * x[1] - 0.5 * x[0] * x[2]
+    problem += problem.Constraint("count", x.sum() == 2)
+    converter = FQAOAConverter(problem.eval({}))
+    assert converter.particles == 2
+    record = qm.run(
+        converter.program(layers=1),
+        on=qm.Reference(),
+        parameters={"hopping": 1.0, "gammas": (0.3,), "betas": (0.2,)},
+        shots=32,
+        seed=37,
+    )
+    samples = converter.decode(record)
+    assert isinstance(samples, ommx.v1.SampleSet)
+    assert len(samples.sample_ids) == 32
+    assert all(samples.feasible.values())
+
+
+def test_fqaoa_vector_matches_explicit_one_orbital_grid() -> None:
+    """A vector and its column representation specialize to the same circuit."""
+    source = _fqaoa_vector_instance()
+    snapshot = source.to_bytes()
+    inferred = FQAOAConverter(source)
+    column = _fqaoa_vector_instance(((2, 0), (0, 0), (1, 0)))
+    explicit = FQAOAConverter(column, particles=1)
+    assert (inferred.particles, inferred.num_sites, inferred.num_orbitals) == (1, 3, 1)
+    assert inferred.variable_order == (40, 3, 7)
+    assert inferred.program().semantic_digest == explicit.program().semantic_digest
+    assert FQAOAConverter(source, particles=1).variable_order == inferred.variable_order
+    assert source.to_bytes() == snapshot
+    with pytest.raises(ValueError, match="constraint 17"):
+        inferred.verify(_fqaoa_grid_instance(particles=2))
+    assert inferred.particles == 1
+
+
+@pytest.mark.parametrize(
+    ("indices", "order"),
+    [
+        (((0,), (1, 0), (2,)), (7, 40, 3)),
+        (((0,), (1,), (1,)), (7, 3, 40)),
+        (((0,), (1,), (3,)), (7, 40, 3)),
+        (((0,), (1,), (-1,)), (3, 7, 40)),
+        (((0, 1), (0, 0), (1, 0)), (40, 7, 3)),
+        (((0, 0), (0, 0), (1, 1)), (7, 40, 3)),
+        (((), (), ()), (3, 7, 40)),
+    ],
+)
+def test_fqaoa_assigns_dense_modes_to_irregular_subscripts(indices, order) -> None:
+    """OMMX subscripts need not form a rectangular mode layout."""
+    converter = FQAOAConverter(_fqaoa_vector_instance(indices))
+    assert (converter.num_sites, converter.num_orbitals) == (3, 1)
+    assert converter.variable_order == order
+
+
+def test_fqaoa_breaks_subscript_ties_by_name_before_id() -> None:
+    """The binary b[0] precedes the three modes for x[0] despite its larger ID."""
+    converter = FQAOAConverter(_fqaoa_overlapping_arrays())
+    assert converter.variable_order[0] == 40
+    assert (converter.num_sites, converter.num_orbitals) == (4, 1)
+
+
+@pytest.mark.parametrize(
+    ("left_width", "right_width"),
+    [
+        (1, 1),
+        pytest.param(1, 3, marks=pytest.mark.backend_slow),
+        pytest.param(2, 2, marks=pytest.mark.backend_slow),
+    ],
+)
+def test_fqaoa_decodes_independent_jijmodeling_arrays(left_width, right_width):
+    """Two named arrays can share subscripts without sharing measured modes."""
+    jm = pytest.importorskip("jijmodeling")
+    problem = jm.Problem("Allocation")
+
+    def array(name, width):
+        if width == 1:
+            return problem.BinaryVar(name, shape=(2,))
+        return problem.IntegerVar(name, shape=(2,), lower_bound=0, upper_bound=width)
+
+    b = array("b", left_width)
+    x = array("x", right_width)
+    problem += b[0] - b[1] + 2 * x[0] - 3 * x[1]
+    problem += problem.Constraint("total", b.sum() + x.sum() == 3)
+    source = problem.eval({})
+    snapshot = source.to_bytes()
+    converter = FQAOAConverter(source)
+    assert converter.particles == 3
+    assert converter.num_qubits == 2 * (left_width + right_width)
+    record = qm.run(
+        converter.program(),
+        on=qm.Reference(),
+        parameters={"hopping": 1.0, "gammas": (0.3,), "betas": (0.2,)},
+        shots=16,
+        seed=37,
+    )
+    samples = converter.decode(record)
+    ids = {(v.name, v.subscripts[0]): v.id for v in source.decision_variables}
+    order = [ids["b", 0], ids["x", 0], ids["b", 1], ids["x", 1]]
+    expected = Counter()
+    for bits, count in record.result.counts.items():
+        if left_width == right_width:
+            values = tuple(sum(bits[i::4]) for i in range(4))
+        else:
+            values = (bits[0], sum(bits[1:4]), bits[4], sum(bits[5:8]))
+        expected[values] += count
+    observed = Counter()
+    for i in samples.sample_ids:
+        state = samples.get(i).state.entries
+        assert set(state) == set(order)
+        observed[tuple(state[j] for j in order)] += 1
+        assert samples.feasible[i]
+        assert samples.objectives[i] == source.evaluate(state).objective
+    assert observed == expected
+    assert source.to_bytes() == snapshot
+
+
+@pytest.mark.parametrize(
+    ("backend", "endpoint_name"),
+    [
+        ("reference", "Reference"),
+        ("qiskit", "Aer"),
+        pytest.param("cirq", "CirqSimulator", marks=pytest.mark.cirq),
+        pytest.param("quri_parts", "Qulacs", marks=pytest.mark.quri_parts),
+        pytest.param("braket", "BraketLocal", marks=pytest.mark.braket),
+        pytest.param("cudaq", "CudaqLocal", marks=pytest.mark.cudaq),
+        pytest.param("hugr", "Selene", marks=pytest.mark.hugr),
+    ],
+)
+@pytest.mark.parametrize(
+    "instance",
+    [_fqaoa_vector_instance, _fqaoa_integer_instance, _fqaoa_overlapping_arrays],
+)
+def test_fqaoa_inferred_sector_executes_on_local_backends(
+    backend, endpoint_name, instance
+):
+    """Two launches preserve the inferred count and decode in original ID order."""
+    module = qm if backend == "reference" else import_module(f"qamomile.{backend}")
+    endpoint = getattr(module, endpoint_name)()
+    source = instance()
+    converter = FQAOAConverter(source)
+    compiled = qm.compile(converter.program(), to=endpoint.target)
+    for gamma, beta in ((0.0, 0.0), (0.3, -0.2)):
+        record = qm.run(
+            compiled,
+            on=endpoint,
+            parameters={"hopping": 1.0, "gammas": (gamma,), "betas": (beta,)},
+            shots=16,
+            seed=None if backend == "braket" else 37,
+        )
+        assert record.artifact is compiled
+        samples = converter.decode(record)
+        assert len(samples.sample_ids) == 16
+        assert all(samples.feasible.values())
+        for i in samples.sample_ids:
+            values = samples.get(i).state.entries
+            assert set(values) == {v.id for v in source.decision_variables}
+            assert samples.objectives[i] == source.evaluate(values).objective
+
+
+@pytest.mark.parametrize(
+    ("backend", "target", "dependency"),
+    [
+        pytest.param("qir", "QIR", "pyqir", marks=pytest.mark.qir),
+        pytest.param("quration", "Quration", "pyqret", marks=pytest.mark.quration),
+    ],
+)
+@pytest.mark.parametrize(
+    "instance",
+    [_fqaoa_vector_instance, _fqaoa_integer_instance, _fqaoa_overlapping_arrays],
+)
+def test_fqaoa_inference_keeps_runtime_angles_on_static_targets(
+    backend, target, dependency, instance
+):
+    """Inferring the sector still leaves variational parameters for launch."""
+    pytest.importorskip(dependency)
+    integration = import_module(f"qamomile.{backend}")
+    program = FQAOAConverter(instance()).program()
+    with pytest.raises(qm.ArtifactError, match="parameterized_execution"):
+        qm.compile(program, to=getattr(integration, target)())
+
+
 def test_fqaoa_converter_closes_geometry_and_retains_runtime_coordinates() -> None:
     """The circuit cost uses physical order and excludes the particle penalty."""
     instance = _fqaoa_grid_instance(ids=(40, 7, 20, 3))
@@ -1428,9 +1821,11 @@ def test_fqaoa_one_particle_givens_preparation_is_uniform_on_the_ring() -> None:
 @pytest.mark.parametrize("particles", (0, 4))
 def test_fqaoa_extreme_sectors_stay_in_their_initial_state(particles) -> None:
     """The empty and full sectors support a program with no preparation rotations."""
-    converter = FQAOAConverter(
-        _fqaoa_grid_instance(particles=particles), particles=particles
-    )
+    converter = FQAOAConverter(_fqaoa_grid_instance(particles=particles))
+    converter.verify(_fqaoa_grid_instance(particles=particles))
+    with pytest.raises(ValueError, match="constraint 17"):
+        converter.verify(_fqaoa_grid_instance(particles=1))
+    assert converter.particles == particles
     record = qm.run(
         converter.program(),
         on=qm.Reference(),
@@ -1456,6 +1851,8 @@ def test_fqaoa_rejects_unknown_constraints_and_particle_mismatch() -> None:
         x[0] + x[1] == 1,
         2 * x[0] + x[1] + x[2] + x[3] == 2,
         sum(x) == 1.5,
+        sum(x) == -1,
+        sum(x) == 5,
     ]:
         instance = ommx.v1.Instance.from_components(
             decision_variables=x,
@@ -1465,20 +1862,65 @@ def test_fqaoa_rejects_unknown_constraints_and_particle_mismatch() -> None:
         )
         with pytest.raises(ValueError, match="constraint 9"):
             FQAOAConverter(instance, particles=2)
+        with pytest.raises(ValueError, match="constraint 9"):
+            FQAOAConverter(instance)
     scaled = ommx.v1.Instance.from_components(
         decision_variables=x,
         objective=grid.objective,
         constraints=[(-2 * sum(x) == -4).set_id(9)],
         sense=ommx.v1.Instance.MINIMIZE,
     )
-    assert (
-        FQAOAConverter(scaled, particles=2).model
-        == FQAOAConverter(grid, particles=2).model
-    )
+    assert FQAOAConverter(scaled).model == FQAOAConverter(grid, particles=2).model
 
 
-def test_fqaoa_uses_ommx_feasibility_for_scaled_cardinality_roundoff() -> None:
-    """A one-ULP target difference is accepted only when the actual constraint is feasible."""
+def test_fqaoa_inference_checks_every_active_equality() -> None:
+    """Equivalent constraints agree, but a second incompatible row is an error."""
+    grid = _fqaoa_grid_instance()
+    x = grid.decision_variables
+    for count in (2, 3):
+        instance = ommx.v1.Instance.from_components(
+            decision_variables=x,
+            objective=grid.objective,
+            constraints=[*grid.constraints, (-2 * sum(x) == -2 * count).set_id(23)],
+            sense=grid.sense,
+        )
+        if count == 2:
+            assert FQAOAConverter(instance).particles == 2
+        else:
+            with pytest.raises(ValueError, match="constraint (17|23)"):
+                FQAOAConverter(instance)
+
+
+def test_fqaoa_requires_particles_without_an_active_equality() -> None:
+    """Neither an objective nor a relaxed equality selects a particle sector."""
+    source = _fqaoa_vector_instance()
+    source.relax_constraint(17, "external")
+    with pytest.raises(ValueError, match="particles"):
+        FQAOAConverter(source)
+    model = FQAOAConverter(source, particles=1).model
+    with pytest.raises(ValueError, match="particles"):
+        FQAOAConverter(model, layout={40: (0, 0), 3: (1, 0), 7: (2, 0)})
+
+
+@pytest.mark.parametrize("particles", [None, 2])
+def test_fqaoa_scaled_integer_total_is_independent_of_site_order(particles):
+    """Equivalent occupations can have different floating-point residuals."""
+    weight = 10_000_000_000.1
+    for i, j in [(0, 1), (1, 0)]:
+        x = ommx.v1.DecisionVariable.integer(0, lower=-1, upper=1, subscripts=[i])
+        y = ommx.v1.DecisionVariable.integer(1, lower=1, upper=3, subscripts=[j])
+        source = ommx.v1.Instance.from_components(
+            decision_variables=[x, y],
+            objective=x - y,
+            constraints=[weight * (x + y) == weight * 2],
+            sense=ommx.v1.Instance.MINIMIZE,
+        )
+        assert FQAOAConverter(source, particles=particles).particles == 2
+
+
+@pytest.mark.parametrize("particles", [None, 3])
+def test_fqaoa_uses_ommx_feasibility_for_scaled_cardinality_roundoff(particles) -> None:
+    """Require both an integral target and a small residual in the original units."""
     grid = _fqaoa_grid_instance()
     variables = grid.decision_variables
 
@@ -1490,9 +1932,21 @@ def test_fqaoa_uses_ommx_feasibility_for_scaled_cardinality_roundoff() -> None:
             sense=ommx.v1.Instance.MINIMIZE,
         )
 
-    assert FQAOAConverter(instance(0.1, 0.3), particles=3).particles == 3
+    assert FQAOAConverter(instance(0.1, 0.3), particles=particles).particles == 3
     with pytest.raises(ValueError, match="constraint 22"):
-        FQAOAConverter(instance(1e15, math.nextafter(3e15, math.inf)), particles=3)
+        FQAOAConverter(instance(1e-12, 1.5e-12), particles=particles)
+    scaled = instance(1e15, math.nextafter(3e15, math.inf))
+    with pytest.raises(ValueError, match="constraint 22"):
+        FQAOAConverter(scaled, particles=particles)
+    previous = ommx.get_default_atol()
+    try:
+        ommx.set_default_atol(0.5)
+        with pytest.raises(ValueError, match="constraint 22"):
+            FQAOAConverter(scaled, particles=particles)
+        ommx.set_default_atol(math.nextafter(0.5, math.inf))
+        assert FQAOAConverter(scaled, particles=particles).particles == 3
+    finally:
+        ommx.set_default_atol(previous)
 
 
 def test_fqaoa_verify_uses_the_configured_layout_and_particle_sector() -> None:
@@ -1512,8 +1966,9 @@ def test_fqaoa_verify_uses_the_configured_layout_and_particle_sector() -> None:
         constraints=[],
         sense=ommx.v1.Instance.MINIMIZE,
     )
-    with pytest.raises(ValueError, match="subscripts"):
-        FQAOAConverter(_fqaoa_grid_instance(), particles=2).verify(unsited)
+    grid = FQAOAConverter(_fqaoa_grid_instance(), particles=2)
+    grid.verify(unsited)
+    assert grid.variable_order == (0, 2, 1, 3)
 
 
 def test_fqaoa_uses_binary_cost_degree_and_independent_occupations() -> None:

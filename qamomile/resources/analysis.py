@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import struct
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import Any, cast
@@ -268,8 +268,25 @@ def _fact_contributions(
     operations: tuple[tuple[str, _Cost], ...],
     gate_families: tuple[tuple[str, _Cost], ...],
     extra_metrics: tuple[tuple[MetricDefinition, _Cost], ...],
+    cache: dict[tuple[object, ...], ResourceValue],
 ) -> tuple[tuple[str, ResourceValue], ...]:
-    """Project source-local contribution enclosures into typed values."""
+    """Project source-local enclosures, sharing repeated immutable values.
+
+    Args:
+        work (_Cost): Native operation work.
+        measurements (_Cost | None): Native measurement count.
+        resets (_Cost | None): Native reset count.
+        cleanup (_Cost): Native cleanup work.
+        operations (tuple[tuple[str, _Cost], ...]): Per-opcode counts.
+        gate_families (tuple[tuple[str, _Cost], ...]): Native gate families.
+        extra_metrics (tuple[tuple[MetricDefinition, _Cost], ...]): Rule metrics.
+        cache (dict[tuple[object, ...], ResourceValue]): Projection memo scoped to
+            this native result. Endpoint object identities reference its shared
+            validated expression table, avoiding recursive hashing of DAGs.
+
+    Returns:
+        tuple[tuple[str, ResourceValue], ...]: Canonical contribution table.
+    """
 
     costs: dict[str, tuple[MetricDefinition, _Cost]] = {
         LOGICAL_WORK.identifier: (LOGICAL_WORK, work),
@@ -288,17 +305,29 @@ def _fact_contributions(
         costs[metric.identifier] = (metric, cost)
     for metric, cost in extra_metrics:
         costs[metric.identifier] = (metric, cost)
-    return tuple(
-        (
-            identifier,
-            replace(
+    result = []
+    for identifier, (metric, cost) in sorted(costs.items()):
+        key = (
+            metric,
+            id(cost.lower),
+            id(cost.upper),
+            cost.exact,
+            cost.relation,
+            cost.dependency_span_relation,
+            cost.unknown,
+            cost.evidence,
+            cost.assumptions,
+        )
+        value = cache.get(key)
+        if value is None:
+            value = replace(
                 _native_resource_value(metric, cost),
                 evidence=(),
                 assumptions=(),
-            ),
-        )
-        for identifier, (metric, cost) in sorted(costs.items())
-    )
+            )
+            cache[key] = value
+        result.append((identifier, value))
+    return tuple(result)
 
 
 _NATIVE_DEPTH_METRICS = {
@@ -747,6 +776,7 @@ def _decode_native_analysis_facts(
         return result
 
     facts: list[AnalysisFact] = []
+    contribution_cache: dict[tuple[object, ...], ResourceValue] = {}
     identities: set[tuple[str, str, str]] = set()
     for raw in raw_facts:
         owner = getattr(raw, "owner", None)
@@ -812,6 +842,7 @@ def _decode_native_analysis_facts(
                     operations=tuple(sorted(operations.items())),
                     gate_families=tuple(sorted(families.items())),
                     extra_metrics=tuple(extra_metrics),
+                    cache=contribution_cache,
                 ),
             )
         )
@@ -876,13 +907,13 @@ def _decode_native_resource_expressions(
 
 def _native_expression_reference(
     identifier: object,
-    expressions: list[Expr | Predicate],
+    expressions: Sequence[Expr | Predicate],
 ) -> Expr:
     """Resolve one backward-only native DAG reference.
 
     Args:
         identifier (object): Candidate unsigned expression-node identifier.
-        expressions (list[Expr | Predicate]): Previously decoded topological nodes.
+        expressions (Sequence[Expr | Predicate]): Shared decoded topological nodes.
 
     Returns:
         Expr: The referenced earlier expression.
@@ -1160,9 +1191,12 @@ def _decode_native_symbolic_count(
         "dependency_span_relation",
         None,
     )
-    table = list(expressions)
-    lower = _native_expression_reference(lower_id, table)
-    upper = None if upper_id is None else _native_expression_reference(upper_id, table)
+    lower = _native_expression_reference(lower_id, expressions)
+    upper = (
+        None
+        if upper_id is None
+        else _native_expression_reference(upper_id, expressions)
+    )
     if (
         not isinstance(exact, bool)
         or (exact and upper_id != lower_id)

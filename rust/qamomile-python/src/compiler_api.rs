@@ -1,13 +1,13 @@
 //! Compiler projections and entry points for the native Python module.
 
 use super::conversion::package_digest_hex;
-use crate::program_owner::program_owner;
+use crate::program_owner::{module_owner, program_owner};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes};
 use qamomile_compiler::{
-    CallableContract, LocallySpecializedProgram, VerifiedModule, VerifiedProgram,
-    VerifiedSpecializationRequest, inspect_hir_image, inspect_hir_image_with_work,
+    CallableContract, LocallySpecializedProgram, VerifiedProgram, VerifiedSpecializationRequest,
+    inspect_hir_image, inspect_hir_image_with_work,
     lower_adjoint_calls_for_target as lower_native_adjoint_calls_for_target, lower_hir_image,
     lower_hir_image_with_normalization_work, lower_hir_image_with_work,
 };
@@ -248,10 +248,12 @@ struct TargetLoweringPlanProjection {
 #[cfg_attr(not(feature = "stub-gen"), pyo3_stub_gen_derive::remove_gen_stub)]
 #[pyfunction]
 fn inspect_module(
-    #[gen_stub(override_type(type_repr = "bytes"))] payload: &[u8],
+    #[gen_stub(override_type(type_repr = "bytes | VerifiedModuleHandle"))] payload: &Bound<
+        '_,
+        PyAny,
+    >,
 ) -> PyResult<ModuleHeader> {
-    let module = VerifiedModule::from_bytes(payload)
-        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let module = module_owner(payload)?;
     let header = module.header();
     Ok(ModuleHeader {
         schema_major: header.schema_major,
@@ -503,7 +505,7 @@ fn inspect_program(
     >,
 ) -> PyResult<ProgramHeader> {
     let owner = program_owner(payload)?;
-    let program = &owner.verified;
+    let program = owner.verified();
     let header = program.header();
     let contract = program
         .callable_contract(&header.entrypoint)
@@ -560,7 +562,7 @@ fn plan_target(
     supported: Vec<String>,
 ) -> PyResult<TargetCapabilityPlan> {
     let owner = program_owner(payload)?;
-    let program = &owner.verified;
+    let program = owner.verified();
     let plan = program
         .plan_target(&supported)
         .map_err(|error| PyValueError::new_err(error.to_string()))?;
@@ -599,8 +601,7 @@ fn plan_target_lowering(
     circuit_family: bool,
 ) -> PyResult<TargetLoweringPlanProjection> {
     let owner = program_owner(payload)?;
-    let program = &owner.verified;
-    let plan = program
+    let plan = owner
         .plan_target_lowering(&supported, &materialized, circuit_family)
         .map_err(|error| PyValueError::new_err(error.to_string()))?;
     let capabilities = plan.capabilities();

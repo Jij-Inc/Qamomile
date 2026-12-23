@@ -11,13 +11,13 @@ import pytest
 
 import qamomile as qm
 from qamomile._native import compiler as native
+from qamomile.optimization.qsvt_eigenstate_filter import synthesize_sign_filter
 from qamomile.stdlib import (
     BlockEncoding,
     qsvt_filter_probe,
     qsvt_filter_projector,
-    synthesize_qsvt_polynomial,
-    synthesize_sign_filter,
 )
+from qamomile.stdlib.qsvt import synthesize_qsvt_polynomial
 
 
 @qm.qkernel

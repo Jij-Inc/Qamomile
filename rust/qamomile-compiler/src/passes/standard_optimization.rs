@@ -1,7 +1,8 @@
 //! Bounded exact simplification of verified `QCore` before target lowering.
 //!
 //! The persistent program remains the semantic and resource authority. This
-//! pass rewrites a transient copy, seals it again, and requires the complete
+//! pass rewrites a transient copy, shares unchanged verified graphs, and seals
+//! changed graphs again, requiring the complete
 //! verifier (including cleanup-proof replay) to accept the result before any
 //! target may consume it.
 //! Per-shot callable applications remain as execution-cardinality witnesses,
@@ -228,6 +229,9 @@ fn optimize_with_options(
                 options,
             )?;
         }
+    }
+    if package == program.local.checked.package {
+        return Ok((program.clone(), work));
     }
     let payload = seal_package(package)?;
     Ok((VerifiedProgram::from_bytes(&payload)?, work))

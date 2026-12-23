@@ -41,8 +41,9 @@ import numpy as np
 
 import qamomile as qm
 from qamomile.optimization import QSVTEigenstateFilterConverter
+from qamomile.optimization.qsvt_eigenstate_filter import synthesize_sign_filter
 from qamomile.qiskit import Aer
-from qamomile.stdlib import estimate_success, synthesize_sign_filter
+from qamomile.stdlib import estimate_success
 
 docs_test_mode = os.environ.get("QAMOMILE_DOCS_TEST") == "1"
 SEED = 42

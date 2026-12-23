@@ -1187,7 +1187,7 @@ def test_hugr_materializes_launch_controlled_qcore(
 ) -> None:
     """Rust closes exact predicates and loops before structured HUGR emission."""
 
-    from qamomile.compilation import _materialize_launch_artifact
+    from qamomile._launch_materialization import _materialize_launch_artifact
     from qamomile.hugr import Hugr, Selene
 
     program = qm.build_source(source).specialize(entrypoint)
@@ -1198,7 +1198,7 @@ def test_hugr_materializes_launch_controlled_qcore(
         target=Hugr(),
         invocation=qm.Invocation.create(parameters=parameters, shots=4, seed=2),
     )
-    assert "rust-qcore-standard-optimization" not in artifact.report.stages
+    assert artifact.report.stages.count("rust-qcore-standard-optimization") == 1
     assert child.report.stages.count("rust-qcore-standard-optimization") == 1
     result = qm.execute(
         artifact,

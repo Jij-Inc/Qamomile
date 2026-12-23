@@ -1,5 +1,13 @@
 """Logical circuit-family projection for circuit-shaped QCore programs.
 
+Flat native instructions support compact SDK transport and construct the ordinary
+immutable instruction facade on observation. Structured instructions retain
+recursive checked projection. Both preserve scalar identities, ABI and facts.
+SDK transport borrows the native projection's distinct shapes and bounded row
+batches; ordinary IR inspection can still materialize its complete contents.
+Scalar ABI metadata retains a checked native owner until its final immutable
+facade or SDK identity projection; Rust owns flattening and expansion limits.
+
 Rust derives and evaluates finite-angle checks from the same scalar graph used
 by circuit projection. Python retains those plans through emission and storage
 and invokes them before passing complete numeric bindings to SDK adapters.
@@ -10,6 +18,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+from threading import RLock
 from typing import Any, TypeAlias, cast
 
 from google.protobuf.message import DecodeError
@@ -229,6 +238,154 @@ class CircuitBlock:
     instructions: tuple[CircuitInstruction, ...]
     has_return: bool = False
     return_value: CircuitValue = None
+
+
+class _NativeCircuitBlock(CircuitBlock):
+    """Retain checked flat data while preserving ordinary block observation.
+
+    Args:
+        instructions (tuple[CircuitInstruction, ...]): Replacement instructions.
+        has_return (bool): Replacement return flag.
+        return_value (CircuitValue): Replacement return expression.
+        owner (Any): Internal immutable native circuit projection.
+        scalars (tuple[CircuitValue, ...]): Checked scalar arena for that owner.
+    """
+
+    __slots__ = ("_owner", "_scalars", "_view", "_lock")
+
+    def __init__(
+        self,
+        instructions: tuple[CircuitInstruction, ...] = (),
+        has_return: bool = False,
+        return_value: CircuitValue = None,
+        *,
+        owner: Any = None,
+        scalars: tuple[CircuitValue, ...] = (),
+    ) -> None:
+        """Adopt native authority or construct a normal independent replacement.
+
+        Args:
+            instructions (tuple[CircuitInstruction, ...]): Replacement contents.
+            has_return (bool): Replacement return flag.
+            return_value (CircuitValue): Replacement return expression.
+            owner (Any): Checked native owner, exclusive with replacement fields.
+            scalars (tuple[CircuitValue, ...]): Owner's checked scalar values.
+
+        Raises:
+            TypeError: If ownership or argument shapes violate the bridge ABI.
+        """
+        if owner is not None and (
+            instructions
+            or has_return
+            or return_value is not None
+            or type(owner) is not getattr(native, "CircuitProjection", None)
+            or owner.has_flat_instructions is not True
+        ):
+            raise TypeError("native flat circuit ownership violates the Python ABI")
+        object.__setattr__(self, "_owner", owner)
+        object.__setattr__(self, "_scalars", scalars)
+        object.__setattr__(self, "_view", None)
+        object.__setattr__(self, "_lock", RLock())
+        super().__init__(instructions, has_return, return_value)
+
+    def __getattribute__(self, name: str) -> Any:
+        """Materialize ordinary instructions only on actual observation.
+
+        Args:
+            name (str): Requested attribute.
+
+        Returns:
+            Any: Native-backed contents or ordinary block metadata.
+        """
+        if name == "instructions":
+            owner = object.__getattribute__(self, "_owner")
+            if owner is not None:
+                with object.__getattribute__(self, "_lock"):
+                    view = object.__getattribute__(self, "_view")
+                    if view is None:
+                        view = _native_flat_instructions(
+                            owner.flat_instructions,
+                            object.__getattribute__(self, "_scalars"),
+                            owner.operation_count,
+                            owner.width,
+                            owner.measurement_count,
+                        )
+                        object.__setattr__(self, "_view", view)
+                    return view
+        return object.__getattribute__(self, name)
+
+    def __eq__(self, other: object) -> bool:
+        """Compare the same immutable contents as an ordinary block.
+
+        Args:
+            other (object): Comparison operand.
+
+        Returns:
+            bool: Content equality, or NotImplemented for unrelated types.
+        """
+        if not isinstance(other, CircuitBlock):
+            return NotImplemented
+        return (self.instructions, self.has_return, self.return_value) == (
+            other.instructions,
+            other.has_return,
+            other.return_value,
+        )
+
+    def __hash__(self) -> int:
+        """Hash observed immutable contents exactly as a regular block.
+
+        Returns:
+            int: Hash of the public fields.
+        """
+        return hash((self.instructions, self.has_return, self.return_value))
+
+    def __repr__(self) -> str:
+        """Display the same public fields as an ordinary block.
+
+        Returns:
+            str: Public block representation without native owner details.
+        """
+        return repr(CircuitBlock(self.instructions, self.has_return, self.return_value))
+
+    def __reduce__(self) -> tuple[object, tuple[object, ...]]:
+        """Persist ordinary contents without live native owners or locks.
+
+        Returns:
+            tuple: Public block factory and observed immutable fields.
+        """
+        return (CircuitBlock, (self.instructions, self.has_return, self.return_value))
+
+
+def _native_flat_transport(
+    program: CircuitProgram,
+) -> tuple[Any, tuple[CircuitValue, ...]] | None:
+    """Borrow checked flat transport for an unchanged native-backed block.
+
+    Args:
+        program (CircuitProgram): Public circuit projection to emit.
+
+    Returns:
+        tuple | None: Native projection owner and scalar arena, or None for
+        hand-built/replaced blocks or changed transport dimensions.
+
+    Raises:
+        TypeError: If the retained native transport capabilities are unavailable.
+    """
+    block = program.body
+    if type(block) is not _NativeCircuitBlock or block._owner is None:
+        return None
+    owner = block._owner
+    if (
+        program.width != owner.width
+        or program.measurement_count != owner.measurement_count
+        or program._native_operation_count != owner.operation_count
+    ):
+        return None
+    if not callable(getattr(owner, "flat_instruction_batch", None)) or not isinstance(
+        getattr(owner, "flat_instruction_signatures", None), list
+    ):
+        raise TypeError("native flat circuit streaming violates the Python ABI")
+    return owner, block._scalars
 
 
 @dataclass(frozen=True, slots=True)
@@ -1184,13 +1341,31 @@ def _circuit_from_native_projection(
                 if value.index in call_values:
                     raise TypeError("native circuit has duplicate call value slots")
                 call_values[value.index] = value
-        instructions = tuple(
-            _native_instruction(instruction, scalars, call_values)
-            for instruction in projection.instructions
-        )
         operation_count = projection.operation_count
         if type(operation_count) is not int or operation_count < 0:
             raise TypeError("native circuit has an invalid operation count")
+        if (
+            type(projection) is getattr(native, "CircuitProjection", None)
+            and getattr(projection, "has_flat_instructions", False) is True
+        ):
+            body: CircuitBlock = _NativeCircuitBlock(owner=projection, scalars=scalars)
+        else:
+            flat = getattr(projection, "flat_instructions", None)
+            instructions = (
+                tuple(
+                    _native_instruction(instruction, scalars, call_values)
+                    for instruction in projection.instructions
+                )
+                if flat is None
+                else _native_flat_instructions(
+                    flat,
+                    scalars,
+                    operation_count,
+                    projection.width,
+                    projection.measurement_count,
+                )
+            )
+            body = CircuitBlock(instructions)
         raw_angle_validation = projection.angle_validation
         if not isinstance(raw_angle_validation, list) or any(
             type(plan) is not bytes for plan in raw_angle_validation
@@ -1287,7 +1462,7 @@ def _circuit_from_native_projection(
             semantic_id=semantic_id,
             width=projection.width,
             measurement_count=projection.measurement_count,
-            body=CircuitBlock(instructions),
+            body=body,
             parameter_abi=projected_parameter_abi,
             result_abi=result_abi,
             result_value=result_value,
@@ -1349,6 +1524,58 @@ def _native_result_value(
             raise TypeError("native circuit result record has invalid fields")
         return CircuitRecordValue(tuple(zip(names, elements, strict=True)))
     raise TypeError(f"native circuit result has unknown kind {kind!r}")
+
+
+def _native_flat_instructions(
+    rows: Any,
+    scalars: tuple[CircuitValue, ...],
+    operation_count: int,
+    width: int,
+    measurement_count: int,
+) -> tuple[CircuitInstruction, ...]:
+    """Decode bounded flat native transport without per-field bridge calls.
+
+    Args:
+        rows (Any): Compact opcode/wires/angle/destination rows.
+        scalars (tuple[CircuitValue, ...]): Native scalar arena.
+        operation_count (int): Verified total instruction count.
+        width (int): Verified logical wire count.
+        measurement_count (int): Verified measurement storage width.
+
+    Returns:
+        tuple[CircuitInstruction, ...]: The ordinary public instruction facade.
+
+    Raises:
+        TypeError: If a compact row violates the native bridge ABI.
+    """
+    if type(rows) is not list or len(rows) != operation_count:
+        raise TypeError("native compact instruction count is inconsistent")
+    output = []
+    for row in rows:
+        if type(row) is not tuple or len(row) != 4:
+            raise TypeError("native compact instruction row is malformed")
+        opcode, qubits, angle, destination = row
+        if (
+            type(opcode) is not str
+            or not opcode
+            or type(qubits) is not list
+            or any(type(q) is not int or not 0 <= q < width for q in qubits)
+            or (angle is not None and destination is not None)
+        ):
+            raise TypeError("native compact instruction operands are malformed")
+        parameters: tuple[CircuitValue, ...]
+        if angle is not None:
+            if type(angle) is not int or not 0 <= angle < len(scalars):
+                raise TypeError("native compact instruction scalar is unavailable")
+            parameters = (scalars[angle],)
+        elif destination is not None:
+            if type(destination) is not int or not 0 <= destination < measurement_count:
+                raise TypeError("native compact instruction measurement is unavailable")
+            parameters = (destination,)
+        else:
+            parameters = ()
+        output.append(CircuitInstruction(opcode, tuple(qubits), parameters))
+    return tuple(output)
 
 
 def _native_instruction(
@@ -1512,45 +1739,49 @@ def _native_scalar_values(projection: Any) -> tuple[CircuitValue, ...]:
         tuple[CircuitValue, ...]: Scalar values indexed by native scalar ID.
 
     Raises:
-        TypeError: If a scalar node is malformed, references a forward node,
+        TypeError: If a scalar node is malformed, has an invalid or forward reference,
             or carries an unknown kind.
     """
 
     values: list[CircuitValue] = []
     for scalar in projection.scalars:
-        if scalar.kind == "current_shot":
+        kind = scalar.kind
+        if kind == "current_shot":
             value: CircuitValue = CurrentShotValue()
-        elif scalar.kind == "hidden_binding":
+        elif kind == "hidden_binding":
             if type(scalar.int_value) is not int or scalar.int_value < 0:
                 raise TypeError("invalid hidden numeric slot")
             value = HiddenBindingValue(scalar.int_value)
-        elif scalar.kind == "indexed":
+        elif kind == "indexed":
             value = ClassicalExpr(
                 "classical.index", tuple(values[index] for index in scalar.operands)
             )
-        elif scalar.kind == "bool":
+        elif kind == "bool":
             value = scalar.bool_value
-        elif scalar.kind == "int":
+        elif kind == "int":
             value = scalar.int_value
-        elif scalar.kind == "loop_index":
-            if scalar.int_value is None or scalar.int_value < 0:
+        elif kind == "loop_index":
+            loop_index = scalar.int_value
+            if loop_index is None or loop_index < 0:
                 raise TypeError("invalid native loop index")
-            value = LoopIndex(scalar.int_value)
-        elif scalar.kind == "real":
+            value = LoopIndex(loop_index)
+        elif kind == "real":
             value = scalar.real_value
-        elif scalar.kind == "measurement":
+        elif kind == "measurement":
+            measurement_index = scalar.measurement_index
             if (
-                isinstance(scalar.measurement_index, bool)
-                or not isinstance(scalar.measurement_index, int)
-                or scalar.measurement_index < 0
+                isinstance(measurement_index, bool)
+                or not isinstance(measurement_index, int)
+                or measurement_index < 0
             ):
                 raise TypeError("native measurement node has an invalid index")
-            value = MeasurementBit(scalar.measurement_index)
-        elif scalar.kind == "call_value":
+            value = MeasurementBit(measurement_index)
+        elif kind == "call_value":
+            call_index = scalar.call_index
             if (
-                isinstance(scalar.call_index, bool)
-                or not isinstance(scalar.call_index, int)
-                or scalar.call_index < 0
+                isinstance(call_index, bool)
+                or not isinstance(call_index, int)
+                or call_index < 0
             ):
                 raise TypeError("native call value node has an invalid index")
             scalar_type = {
@@ -1560,41 +1791,49 @@ def _native_scalar_values(projection: Any) -> tuple[CircuitValue, ...]:
             }.get(scalar.scalar_type)
             if scalar_type is None:
                 raise TypeError("native call value node has an invalid type")
-            value = CallValue(scalar.call_index, scalar_type)
-        elif scalar.kind == "parameter":
-            if not isinstance(scalar.name, str):
+            value = CallValue(call_index, scalar_type)
+        elif kind == "parameter":
+            name = scalar.name
+            if not isinstance(name, str):
                 raise TypeError("native parameter node has no name")
             path: list[int | str] = []
             for component in scalar.path:
-                if component.kind == "index":
+                component_kind = component.kind
+                if component_kind == "index":
+                    index = component.index
                     if (
-                        isinstance(component.index, bool)
-                        or not isinstance(component.index, int)
-                        or component.index < 0
+                        isinstance(index, bool)
+                        or not isinstance(index, int)
+                        or index < 0
                         or component.field is not None
                     ):
                         raise TypeError("native parameter path has an invalid index")
-                    path.append(component.index)
-                elif component.kind == "field":
+                    path.append(index)
+                elif component_kind == "field":
+                    field_name = component.field
                     if (
-                        not isinstance(component.field, str)
-                        or not component.field
+                        not isinstance(field_name, str)
+                        or not field_name
                         or component.index is not None
                     ):
                         raise TypeError("native parameter path has an invalid field")
-                    path.append(component.field)
+                    path.append(field_name)
                 else:
                     raise TypeError(
-                        f"unknown native parameter path kind {component.kind!r}"
+                        f"unknown native parameter path kind {component_kind!r}"
                     )
-            value = ParameterValue(scalar.name, tuple(path))
-        elif scalar.kind == "apply":
-            if not isinstance(scalar.opcode, str):
+            value = ParameterValue(name, tuple(path))
+        elif kind == "apply":
+            opcode = scalar.opcode
+            if not isinstance(opcode, str):
                 raise TypeError("native apply node has no opcode")
-            try:
-                operands = tuple(values[index] for index in scalar.operands)
-            except IndexError as error:
-                raise TypeError("native scalar DAG has a forward reference") from error
+            indices = scalar.operands
+            if any(
+                type(index) is not int or not 0 <= index < len(values)
+                for index in indices
+            ):
+                raise TypeError("native scalar DAG has an invalid or forward reference")
+            operands = tuple(values[index] for index in indices)
             attributes = tuple(
                 (attribute.name, _native_scalar_attribute_value(attribute))
                 for attribute in scalar.attributes
@@ -1604,12 +1843,12 @@ def _native_scalar_values(projection: Any) -> tuple[CircuitValue, ...]:
             if len(dict(attributes)) != len(attributes):
                 raise TypeError("native scalar attributes are not unique")
             value = ClassicalExpr(
-                scalar.opcode,
+                opcode,
                 operands,
                 FrozenMapping(attributes),
             )
         else:
-            raise TypeError(f"unknown native scalar kind {scalar.kind!r}")
+            raise TypeError(f"unknown native scalar kind {kind!r}")
         values.append(value)
     return tuple(values)
 
@@ -1703,14 +1942,44 @@ def scalar_parameters(abi: ParameterABI) -> tuple[ScalarParameter, ...]:
     may expose only scalar inputs, so Rust provides one bounded, row-major
     structural rule without weakening the public aggregate ABI.
 
+    Args:
+        abi (ParameterABI): Complete ordered launch contract to project.
+
+    Returns:
+        tuple[ScalarParameter, ...]: Immutable scalar metadata in native ABI order.
+
     Raises:
         CapabilityError: If the ABI has a dependent shape, an unsupported
             scalar representation, or exceeds the native work budget.
         TypeError: If the installed native compiler violates its bridge ABI.
     """
 
+    return tuple(
+        ScalarParameter(ParameterValue(name, path), ScalarType(scalar_name))
+        for name, path, scalar_name in _scalar_parameter_projection(abi).leaves
+    )
+
+
+def _scalar_parameter_projection(abi: ParameterABI) -> Any:
+    """Require the immutable native owner before exposing compact ABI leaves.
+
+    The native constructor validates the complete ABI and expansion budget.
+    Its final transport tuples carry checked paths; SDK consumers need not
+    recreate public scalar type facades to access those identities.
+
+    Args:
+        abi (ParameterABI): Complete ordered launch contract to project.
+
+    Returns:
+        Any: Native-only scalar projection with bounded immutable leaves.
+
+    Raises:
+        CapabilityError: If the native projection is unavailable or rejects the ABI.
+        TypeError: If an incompatible bridge returns an unowned projection.
+    """
     project = getattr(native, "project_scalar_parameters", None)
-    if not callable(project):
+    projection_type = getattr(native, "ScalarParameterProjection", None)
+    if not callable(project) or not isinstance(projection_type, type):
         raise CapabilityError(
             "Q7245: native circuit scalar parameter projection is unavailable"
         )
@@ -1718,18 +1987,9 @@ def scalar_parameters(abi: ParameterABI) -> tuple[ScalarParameter, ...]:
         projection = project(abi._to_bytes())
     except (OverflowError, TypeError, ValueError) as error:
         raise CapabilityError(str(error)) from error
-    try:
-        if type(projection) is not list:
-            raise TypeError("scalar parameter projection must be a list")
-        slot_names = {slot.name for slot in abi.slots}
-        seen: set[tuple[str, tuple[int | str, ...]]] = set()
-        return tuple(
-            _decode_scalar_parameter_row(row, slot_names, seen) for row in projection
-        )
-    except (TypeError, ValueError) as error:
-        raise TypeError(
-            "native scalar parameter projection violates the Python ABI"
-        ) from error
+    if type(projection) is not projection_type:
+        raise TypeError("native scalar parameter projection violates the Python ABI")
+    return projection
 
 
 def _decode_scalar_parameter_row(

@@ -10,7 +10,7 @@ from qamomile.qiskit import Aer
 
 
 @pytest.mark.parametrize("endpoint_type", [qm.Reference, Aer], ids=["reference", "aer"])
-@pytest.mark.parametrize("optimizer_name", ["default", "standard", "multilevel"])
+@pytest.mark.parametrize("optimizer_name", ["default", "off", "standard", "multilevel"])
 @pytest.mark.parametrize("result_type", ["Bool", "Unit"])
 @pytest.mark.parametrize("context_use", ["unused", "angle", "transitive"])
 def test_inverse_cancellation_preserves_contextual_completion(
@@ -51,14 +51,15 @@ def test_inverse_cancellation_preserves_contextual_completion(
     assert Requirement.LOGICAL_SHOT_CONTEXT in program.entry.requirements
     assert Effect.MEASUREMENT not in program.entry.effects
     assert Effect.PROBABILISTIC not in program.entry.effects
-    optimizer = {
-        "default": None,
-        "standard": OptimizationPipeline.standard(),
-        "multilevel": OptimizationPipeline.multilevel(family=False),
+    options = {
+        "default": {},
+        "off": {"optimizer": None},
+        "standard": {"optimizer": OptimizationPipeline.standard()},
+        "multilevel": {"optimizer": OptimizationPipeline.multilevel(family=False)},
     }[optimizer_name]
     endpoint = endpoint_type()
     artifact = deserialize(
-        serialize(qm.compile(program, to=endpoint.target, optimizer=optimizer))
+        serialize(qm.compile(program, to=endpoint.target, **options))
     )
     assert artifact.result_abi.per_shot
     assert Requirement.LOGICAL_SHOT_CONTEXT in artifact.execution_contract.requirements

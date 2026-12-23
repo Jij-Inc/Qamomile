@@ -353,7 +353,7 @@ fn inspect_exact_logical_counts(
     >,
 ) -> PyResult<LogicalCounts> {
     let owner = program_owner(payload)?;
-    let program = &owner.verified;
+    let program = owner.verified();
     let counts = program
         .exact_logical_counts()
         .map_err(|error| PyValueError::new_err(error.to_string()))?;
@@ -384,7 +384,7 @@ fn inspect_symbolic_logical_counts(
     >,
 ) -> PyResult<SymbolicLogicalCountsProjection> {
     let owner = program_owner(payload)?;
-    let program = &owner.verified;
+    let program = owner.verified();
     let counts = program
         .symbolic_logical_counts()
         .map_err(|error| PyValueError::new_err(error.to_string()))?;

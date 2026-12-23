@@ -11,8 +11,8 @@ from unittest.mock import Mock
 import pytest
 
 import qamomile as qm
+from qamomile._launch_materialization import _materialize_launch_artifact
 from qamomile._native import compiler as native
-from qamomile.compilation import _materialize_launch_artifact
 from qamomile.persistence import deserialize, serialize
 
 _LOOP = """
@@ -55,8 +55,63 @@ def test_launch_cache_keys_only_materialized_parameters(monkeypatch):
         assert [slot.name for slot in children[0].parameter_abi.slots] == ["theta"]
 
 
-def test_compilation_consumes_one_verified_owner(monkeypatch):
-    """Planning, analysis, ABI and emission receive handles, not source bytes."""
+@pytest.mark.parametrize("restore", [False, True])
+def test_launch_reuse_preserves_distinct_valid_optimization_receipts(restore):
+    """A shared recipe must not return another artifact's admitted provenance."""
+    from qamomile.compilation import OptimizationPipeline
+    from qamomile.qiskit import Qiskit
+
+    target = Qiskit()
+    program = qm.build_source(_LOOP).specialize("sample")
+    artifacts = [
+        qm.compile(
+            program, to=target, optimizer=OptimizationPipeline.standard(seed=seed)
+        )
+        for seed in (1, 2)
+    ]
+    if restore:
+        artifacts = [deserialize(serialize(artifact)) for artifact in artifacts]
+    first, second = artifacts
+    assert first.metadata != second.metadata
+    values = {"rounds": 2, "theta": 0.1}
+    old_child = _materialize_launch_artifact(first, values, target=target)
+    # Share both report and recipe so only metadata distinguishes the owners.
+    shared = replace(second, payload=first.payload, report=first.report)
+    child = _materialize_launch_artifact(shared, values, target=target)
+    assert child is not old_child
+    assert child.metadata != old_child.metadata
+    from qamomile._compiler_optimization import OPTIMIZATION_METADATA_KEY
+
+    receipt = OPTIMIZATION_METADATA_KEY
+    assert (
+        dict(child.metadata.entries)[receipt] == dict(second.metadata.entries)[receipt]
+    )
+    assert _materialize_launch_artifact(shared, values, target=target) is child
+
+
+def test_launch_reuse_preserves_report_without_resolving_resources(monkeypatch):
+    """Report identity isolates child evidence without observing lazy studies."""
+    from qamomile.qiskit import Qiskit
+
+    target = Qiskit()
+    artifact = qm.compile(qm.build_source(_LOOP).specialize("sample"), to=target)
+    monkeypatch.setattr(
+        qm.resources, "logical", Mock(side_effect=AssertionError("eager analysis"))
+    )
+    values = {"rounds": 2, "theta": 0.1}
+    old_child = _materialize_launch_artifact(artifact, values, target=target)
+    report = replace(artifact.report, stages=(*artifact.report.stages, "reviewed"))
+    shared = replace(artifact, report=report)
+    child = _materialize_launch_artifact(shared, values, target=target)
+    assert child is not old_child
+    assert "reviewed" in child.report.stages
+    assert (
+        child.report.resources._semantic_source() is report.resources._semantic_source()
+    )
+
+
+def test_compilation_shares_the_selected_owner_and_analyzes_the_source(monkeypatch):
+    """Planning, ABI and emission share one selection. Analysis retains the source."""
     from qamomile.qiskit import Qiskit
 
     program = qm.build_source(_LOOP.replace("range(rounds)", "range(2)")).specialize(
@@ -75,14 +130,28 @@ def test_compilation_consumes_one_verified_owner(monkeypatch):
         original = getattr(native, name)
 
         def inspect(value, *args, _name=name, _original=original):
-            assert value is owner, _name
-            seen.append(_name)
+            assert isinstance(value, native.VerifiedProgramHandle), _name
+            seen.append((_name, value))
             return _original(value, *args)
 
         monkeypatch.setattr(native, name, inspect)
-    qm.compile(program, to=Qiskit())
-    assert "inspect_symbolic_logical_counts" in seen
-    assert "inspect_static_circuit" in seen
+    artifact = qm.compile(program, to=Qiskit())
+    assert all(name != "inspect_symbolic_logical_counts" for name, _ in seen)
+    artifact.report.resources.metric(qm.resources.LOGICAL_GATES)
+    selected = next(value for name, value in seen if name == "plan_target_lowering")
+    assert selected is not owner
+    assert selected.optimization_stages() == ["rust-qcore-standard-optimization"]
+    for step in (
+        "plan_target_lowering",
+        "derive_artifact_abi",
+        "inspect_static_circuit",
+    ):
+        calls = [value for name, value in seen if name == step]
+        assert calls and all(value is selected for value in calls)
+    assert [
+        value for name, value in seen if name == "inspect_symbolic_logical_counts"
+    ] == [owner]
+    assert all(value is owner or value is selected for _, value in seen)
 
 
 def test_verified_owner_persistence_and_replacement():

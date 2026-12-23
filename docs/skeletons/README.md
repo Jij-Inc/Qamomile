@@ -6,11 +6,9 @@ synced, or executed by the documentation build.
 
 ## How to use
 
-Follow the [docs-authoring skill](../../.claude/skills/docs-authoring/SKILL.md)
-to write a page from a template. It covers choosing the section, copying the
-template pair, and the conventions every page follows. SDK and IR support pages
-have additional steps in
-[SDK and IR support pages](../../.claude/skills/docs-authoring/references/sdk-support-page.md).
+Choose a pair from the table below and follow the steps for [creating a new page](../README.md#creating-a-new-page). Replace the placeholders in both languages and keep the examples in sync.
+
+For SDK and IR support pages, name each execution target in the table and check its supported features against the examples. Replace the installation and setup placeholders, run the examples locally where supported, and identify targets that only export a program.
 
 ## Available skeletons
 

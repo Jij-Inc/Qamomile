@@ -44,7 +44,7 @@ def sample() -> qm.Shot[qm.Bit]:
 def test_fixed_loops_reuse_persisted_indexed_template(source, monkeypatch) -> None:
     """Loop-local nodes cannot escape into independent numeric launch plans."""
     pytest.importorskip("qiskit_aer")
-    import qamomile.compilation as compilation
+    import qamomile._launch_materialization as materialization
     import qamomile.qiskit._integration as integration
     from qamomile.qiskit import Aer
 
@@ -57,7 +57,7 @@ def test_fixed_loops_reuse_persisted_indexed_template(source, monkeypatch) -> No
     def forbidden(*args, **kwargs):
         raise AssertionError("fixed loops must reuse their compiled template")
 
-    monkeypatch.setattr(compilation, "compile", forbidden)
+    monkeypatch.setattr(materialization, "compile", forbidden)
     monkeypatch.setattr(integration, "_emit_circuit", forbidden)
     monkeypatch.setattr(integration, "_emit_for_target", forbidden)
     for shots in (5, 8, 5):

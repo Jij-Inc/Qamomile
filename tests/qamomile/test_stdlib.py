@@ -33,7 +33,6 @@ from qamomile.stdlib import (
     ekera_hastad_factoring_state,
     fqaoa_state,
     gf2_multiply_add,
-    grover_iteration_count,
     grover_search,
     has_duplicates_sorted,
     inverse_qft,
@@ -66,8 +65,6 @@ from qamomile.stdlib import (
     subtract_register_modulo,
     subtract_registers,
     suzuki_trotter,
-    synthesize_qsvt_polynomial,
-    uniformly_controlled_angles,
     uniformly_controlled_ry,
     uniformly_controlled_ry_from_angles,
     windowed_phase_estimation,
@@ -77,6 +74,9 @@ from qamomile.stdlib.arithmetic import (
     _add_constant_modulo_with_work as internal_add_constant_modulo,
     _subtract_constant_modulo_with_work as internal_subtract_constant_modulo,
 )
+from qamomile.stdlib.grover import grover_iteration_count
+from qamomile.stdlib.qsvt import synthesize_qsvt_polynomial
+from qamomile.stdlib.uniformly_controlled import uniformly_controlled_angles
 
 from .conftest import lower_adjoint_calls
 

@@ -36,6 +36,7 @@ def _require_optimization_api() -> Any:
         "restore_optimization",
         "optimization_receipt",
         "optimization_stages",
+        "optimization_source",
         "compilation_source_digest",
         "simplification_configuration",
         "simplify",
@@ -50,6 +51,10 @@ def _require_optimization_api() -> Any:
             "Q7802: installed native compiler lacks optimization pipeline support"
         )
     return constructor
+
+
+PassIdentity = tuple[str, str, bytes]
+"""Native pass identity row: name, version, and configuration."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -561,11 +566,11 @@ class OptimizationPipeline:
     passes: tuple[OptimizationPass, ...]
     seed: int
     max_work: int
-    _identities: tuple[tuple[str, str, bytes], ...] = field(repr=False)
+    _identities: tuple[PassIdentity, ...] = field(repr=False)
     family_passes: tuple[FamilyOptimizationPass, ...]
     realization: RealizationSelection | None
     circuit: CircuitSimplification | None
-    _family_identities: tuple[tuple[str, str, bytes], ...] = field(repr=False)
+    _family_identities: tuple[PassIdentity, ...] = field(repr=False)
 
     def __init__(
         self,
@@ -623,11 +628,11 @@ class OptimizationPipeline:
         constructor.validate_pipeline(list(self._all_identities))
 
     @property
-    def _late_identities(self) -> tuple[tuple[str, str, bytes], ...]:
+    def _late_identities(self) -> tuple[PassIdentity, ...]:
         """Project the portable late policies in their fixed driver order.
 
         Returns:
-            tuple[tuple[str, str, bytes], ...]: Realization then circuit identities.
+            tuple[PassIdentity, ...]: Realization then circuit identities.
         """
         return tuple(
             (policy.name, policy.version, policy.configuration)
@@ -636,11 +641,11 @@ class OptimizationPipeline:
         )
 
     @property
-    def _all_identities(self) -> tuple[tuple[str, str, bytes], ...]:
+    def _all_identities(self) -> tuple[PassIdentity, ...]:
         """Return every pass identity in driver order for native validation.
 
         Returns:
-            tuple[tuple[str, str, bytes], ...]: Family, specialized, then late identities.
+            tuple[PassIdentity, ...]: Family, specialized, then late identities.
         """
         return (*self._family_identities, *self._identities, *self._late_identities)
 
@@ -967,32 +972,37 @@ class OptimizationPipeline:
             )
         except (TypeError, ValueError) as error:
             raise ArtifactError(str(error)) from error
-        return _program_with_owner(owner)
+        from ._native_program_view import _NativeProgramView
+
+        return _NativeProgramView(owner=owner)
 
 
 def _identity(
     optimization_pass: OptimizationPass | FamilyOptimizationPass,
-) -> tuple[str, str, bytes]:
+) -> PassIdentity:
     """Snapshot the open extension protocol's portable identity fields.
 
     Args:
         optimization_pass (OptimizationPass): Installed implementation object.
 
     Returns:
-        tuple[str, str, bytes]: Namespaced ID, version, and deterministic configuration.
+        PassIdentity: Namespaced ID, version, and deterministic configuration.
 
     Raises:
         TypeError: If a protocol member has the wrong shape.
     """
-    if not isinstance(optimization_pass, OptimizationPass) or not callable(
-        optimization_pass.run
-    ):
+    if not callable(getattr(optimization_pass, "run", None)):
         raise TypeError("optimization passes must implement OptimizationPass")
-    identity = (
-        optimization_pass.name,
-        optimization_pass.version,
-        optimization_pass.configuration,
-    )
+    try:
+        identity = (
+            optimization_pass.name,
+            optimization_pass.version,
+            optimization_pass.configuration,
+        )
+    except AttributeError as error:
+        raise TypeError(
+            "optimization passes must implement OptimizationPass"
+        ) from error
     if (
         type(identity[0]) is not str
         or type(identity[1]) is not str
@@ -1040,9 +1050,9 @@ def _program_with_owner(owner: Any) -> Program:
     Returns:
         Program: Immutable facade of its selected QCore image.
     """
-    program = Program.from_bytes(owner.to_bytes())
-    object.__setattr__(program, "_owner", owner)
-    return program
+    from .serialization import _decode_owned_program
+
+    return _decode_owned_program(owner)
 
 
 def _target_optimization_stages(program: Program) -> tuple[str, ...]:

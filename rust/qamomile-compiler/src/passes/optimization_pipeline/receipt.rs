@@ -8,7 +8,10 @@ use crate::{MAX_QCORE_BYTES, VerifiedProgram};
 use sha2::{Digest, Sha256};
 
 const MAX_RECEIPT_BYTES: usize = MAX_QCORE_BYTES + 5 * 1024 * 1024;
-const MAGIC: &[u8; 8] = b"QAMOPT01";
+// Format 2 records the 32-byte SHA-256 of the UTF-8 target fingerprint.
+const MAGIC: &[u8; 8] = b"QAMOPT02";
+// Magic, source digest, seed, work limit, target digest, two lengths, checksum.
+const MIN_RECEIPT_BYTES: usize = MAGIC.len() + 32 + 8 + 8 + 32 + 4 + 4 + 32;
 
 pub(super) struct Decoded {
     pub(super) result: VerifiedProgram,
@@ -26,7 +29,7 @@ pub(super) fn encode(
     receipt.extend(source.semantic_digest());
     receipt.extend(policy.seed.to_le_bytes());
     receipt.extend(policy.max_work.to_le_bytes());
-    put_bytes(&mut receipt, policy.target.as_bytes());
+    receipt.extend(policy.target_digest);
     receipt.extend(
         u32::try_from(passes.len())
             .expect("validated pass count")
@@ -47,7 +50,7 @@ pub(super) fn decode(
     source: &VerifiedProgram,
     receipt: &[u8],
 ) -> Result<Decoded, OptimizationError> {
-    if receipt.len() > MAX_RECEIPT_BYTES || receipt.len() < 76 {
+    if !(MIN_RECEIPT_BYTES..=MAX_RECEIPT_BYTES).contains(&receipt.len()) {
         return Err(OptimizationError::invalid(
             "invalid optimization receipt size",
         ));
@@ -59,15 +62,20 @@ pub(super) fn decode(
         ));
     }
     let mut reader = Reader(body);
-    if reader.take(8)? != MAGIC || reader.take(32)? != source.semantic_digest() {
+    if reader.take(MAGIC.len())? != MAGIC {
+        return Err(OptimizationError::invalid(
+            "unsupported optimization receipt version; recompile from source",
+        ));
+    }
+    if reader.take(32)? != source.semantic_digest() {
         return Err(OptimizationError::invalid(
             "optimization receipt source mismatch",
         ));
     }
     let seed = reader.integer()?;
     let max_work = reader.integer()?;
-    let target = reader.string(4096)?;
-    let policy = OptimizationPolicy::new(seed, max_work, target)?;
+    let target_digest = reader.take(32)?.try_into().expect("32-byte target digest");
+    let policy = OptimizationPolicy::from_target_digest(seed, max_work, target_digest)?;
     let count = reader.length()?;
     if count > MAX_OPTIMIZATION_PASSES {
         return Err(OptimizationError::invalid("pipeline exceeds 64 passes"));

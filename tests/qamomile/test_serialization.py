@@ -63,12 +63,16 @@ def test_qcore_persistence_requires_native_sealing_and_preflight(
     )
     encoded = module.to_bytes()
     assert qm.Module.from_bytes(encoded).to_bytes() == encoded
-    assert sealed_calls > 0
+    assert sealed_calls == 0  # Already sealed native owners export their exact bytes.
     assert inspected_calls == 1
 
+    editable = qm.Module(module.module_name, module.functions, module.constants)
+    assert sealed_calls > 0
+
     monkeypatch.setattr(serialization.native, "seal_qcore_package", None)
+    assert module.to_bytes() == encoded
     with pytest.raises(qm.SerializationError, match="Q4002"):
-        module.to_bytes()
+        editable.to_bytes()
 
     monkeypatch.setattr(serialization.native, "seal_qcore_package", original_seal)
     monkeypatch.setattr(serialization.native, "inspect_qcore_envelope", None)

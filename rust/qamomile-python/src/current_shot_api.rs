@@ -251,7 +251,7 @@ fn inspect_indexed_circuit(
         realization_capabilities.as_deref(),
         lowering.as_deref(),
     )?;
-    let abi = program.verified.artifact_abi().map_err(value_error)?;
+    let abi = program.verified().artifact_abi().map_err(value_error)?;
     match program
         .prepared()?
         .indexed_circuit_plan(lowering)
@@ -259,8 +259,10 @@ fn inspect_indexed_circuit(
     {
         qamomile_compiler::ShotCircuitPlan::Recipe(_) => Ok(None),
         qamomile_compiler::ShotCircuitPlan::Template(owner) => {
-            let projection =
-                super::circuit_api::circuit_projection(owner.circuit(), abi.sampled_width())?;
+            let projection = super::circuit_api::circuit_projection(
+                owner.circuit().clone(),
+                abi.sampled_width(),
+            )?;
             Ok(Some(NativeShotCircuitTemplate {
                 owner: *owner,
                 projection: Some(projection),

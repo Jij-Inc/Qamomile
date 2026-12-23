@@ -35,7 +35,7 @@ class ProgramFamily:
     def __post_init__(self) -> None:
         """Resolve the entrypoint eagerly so ambiguity cannot persist."""
 
-        self.module.function(self.entrypoint)
+        self.module._resolve_entrypoint(self.entrypoint)
 
     @property
     def function(self) -> Function:

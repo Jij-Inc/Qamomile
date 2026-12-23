@@ -65,17 +65,17 @@ Build a QAOA circuit with `qaoa_state`.
 
     assert ":link:" not in rendered
     assert f":header: [**QAOA for MaxCut**]({link})" in rendered
-    assert '<a class="tag-chip" href="../tags/algorithm.md">algorithm</a>' in rendered
+    assert '<a class="tag-chip" href="/tags?tags=algorithm">algorithm</a>' in rendered
     assert (
-        '<a class="tag-chip" href="../tags/optimization.md">optimization</a>'
+        '<a class="tag-chip" href="/tags?tags=optimization">optimization</a>'
         in rendered
     )
     assert "tag-chip-static" not in rendered
     assert "<code>qaoa_state</code>" in rendered
 
 
-def test_tag_page_results_are_cards() -> None:
-    """Per-tag result pages should render article results as full cards."""
+def test_filter_page_results_are_cards_with_filter_chips() -> None:
+    """Filter page results render as full cards whose chips open the filter."""
     mod = _load_build_doc_tags()
     article = _article(
         mod,
@@ -83,11 +83,8 @@ def test_tag_page_results_are_cards() -> None:
         card_body="CSS construction with <code>qaoa_state</code> as inline code.",
     )
 
-    rendered = mod._render_tag_page(
-        "algorithm",
-        [article],
-        mod.STRINGS["en"],
-        ["algorithm", "optimization"],
+    rendered = mod._render_tags_index(
+        mod._tag_map([article]), [article], mod.STRINGS["en"]
     )
 
     assert "::::{grid} 1 1 1 1" in rendered
@@ -97,8 +94,7 @@ def test_tag_page_results_are_cards() -> None:
         in rendered
     )
     assert "CSS construction with <code>qaoa_state</code> as inline code." in rendered
-    assert '<a class="tag-chip" href="./algorithm.md">algorithm</a>' in rendered
-    assert '<a class="tag-chip" href="./optimization.md">optimization</a>' in rendered
+    assert '<a class="tag-chip" href="/tags?tags=algorithm">algorithm</a>' in rendered
     assert "### [" not in rendered
     assert "tag-chip-static" not in rendered
 
@@ -264,3 +260,206 @@ chips
     assert mod.BROWSE_BEGIN not in stripped
     assert mod.BROWSE_END not in stripped
     assert "::::{grid} 1 1 1 1" in stripped
+
+
+def _multi_tag_articles(mod):
+    """Three articles across two sections; the first two share several tags."""
+    root = PROJECT_ROOT / "docs" / "en"
+
+    def make(section: str, slug: str, title: str, tags: tuple[str, ...]):
+        return mod.Article(
+            section=section,
+            slug=slug,
+            title=title,
+            tags=tags,
+            thumbnail=None,
+            py_path=root / section / f"{slug}.py",
+        )
+
+    return [
+        make("usage", "b_usage", "Zeta usage", ("usage", "finance", "variational")),
+        make("algorithm", "z_algo", "Zulu algorithm", ("algorithm", "finance")),
+        make("algorithm", "a_algo", "Alpha algorithm", ("algorithm", "variational")),
+    ]
+
+
+def _render_index(mod, articles, locale: str = "en") -> str:
+    return mod._render_tags_index(mod._tag_map(articles), articles, mod.STRINGS[locale])
+
+
+def test_tags_index_lists_each_article_once_in_section_then_title_order() -> None:
+    """Multi-tag articles are one card each, ordered by section then title."""
+    mod = _load_build_doc_tags()
+    articles = _multi_tag_articles(mod)
+
+    rendered = _render_index(mod, articles)
+
+    headers = re.findall(r"^:header: \[\*\*(.+?)\*\*\]\((.+?)\)$", rendered, re.M)
+    assert [h[0] for h in headers] == [
+        "Alpha algorithm",
+        "Zulu algorithm",
+        "Zeta usage",
+    ]
+    assert [h[1] for h in headers] == [
+        "../algorithm/a_algo.ipynb",
+        "../algorithm/z_algo.ipynb",
+        "../usage/b_usage.ipynb",
+    ]
+    assert rendered.count(":::{card}") == len(articles)
+
+
+def test_tags_index_cards_sit_inside_the_results_grid() -> None:
+    """The filter script finds cards through the results grid class."""
+    mod = _load_build_doc_tags()
+    rendered = _render_index(mod, _multi_tag_articles(mod))
+
+    grid = re.search(
+        r"::::\{grid\} 1 1 1 1\n:class: qamomile-tag-filter-results\n(.*?)\n::::\n",
+        rendered,
+        re.S,
+    )
+    assert grid is not None
+    assert grid.group(1).count(":::{card}") == 3
+    # The empty-state message comes after the grid, never inside it.
+    assert "qamomile-tag-filter-empty" not in grid.group(1)
+    assert rendered.index("qamomile-tag-filter-empty") > grid.end() - 1
+
+
+def test_tags_index_has_chip_cloud_and_controls() -> None:
+    """The landing page carries a chip per tag and the match controls."""
+    mod = _load_build_doc_tags()
+    rendered = _render_index(mod, _multi_tag_articles(mod))
+
+    cloud = re.search(
+        r'<div class="qamomile-tag-filter-chips">(.*?)</div>', rendered, re.S
+    )
+    assert cloud is not None
+    assert re.findall(r'href="/tags\?tags=([a-z-]+)"', cloud.group(1)) == [
+        "algorithm",
+        "finance",
+        "usage",
+        "variational",
+    ]
+    controls = re.search(
+        r'<div class="qamomile-tag-filter-controls">(.*)</div>', rendered
+    )
+    assert controls is not None
+    for cls in (
+        "qamomile-tag-filter-match-all",
+        "qamomile-tag-filter-match-any",
+        "qamomile-tag-filter-clear",
+        "qamomile-tag-filter-count",
+    ):
+        assert cls in controls.group(1)
+    # The count span is empty: the script fills it through data-count.
+    assert '<span class="qamomile-tag-filter-count"></span>' in rendered
+    assert "Showing" in rendered and "of 3 articles" in rendered
+
+
+def test_tags_index_japanese_copy_is_localised() -> None:
+    """Japanese pages use Japanese control copy, not the English strings."""
+    mod = _load_build_doc_tags()
+    rendered = _render_index(mod, _multi_tag_articles(mod), locale="ja")
+
+    assert mod.STRINGS["ja"]["filter_match_any"] in rendered
+    assert "3 件中" in rendered
+    assert "Showing" not in rendered
+    assert "any tag" not in rendered
+
+
+def test_every_chip_links_to_the_filter_page_for_its_tag() -> None:
+    """A chip on any surface opens ``/tags?tags=<its own tag>``."""
+    mod = _load_build_doc_tags()
+    articles = _multi_tag_articles(mod)
+    surfaces = {
+        "article top": mod._build_chip_block(articles[0], mod.STRINGS["en"]),
+        "generated card": mod._render_article_card(articles[0], "../a/x.ipynb"),
+        "tags index": _render_index(mod, articles),
+    }
+    chip = re.compile(r'<a class="tag-chip" href="([^"]*)">([^<]*)</a>')
+
+    assert mod._chip("finance") == (
+        '<a class="tag-chip" href="/tags?tags=finance">finance</a>'
+    )
+    for surface, text in surfaces.items():
+        found = chip.findall(text)
+        assert found, surface
+        for href, tag in found:
+            assert href == f"/{mod.TAGS_INDEX_SLUG}?tags={tag}", (surface, href)
+
+
+def test_tags_landing_page_slug_is_the_chip_target() -> None:
+    """The landing page's frontmatter slug is the path every chip links to."""
+    mod = _load_build_doc_tags()
+    rendered = _render_index(mod, _multi_tag_articles(mod))
+
+    assert f"\nslug: {mod.TAGS_INDEX_SLUG}\n" in rendered
+    assert f'href="/{mod.TAGS_INDEX_SLUG}?tags=finance"' in rendered
+
+
+def test_section_browse_by_tag_cloud_chips_open_the_filter(tmp_path: Path) -> None:
+    """The browse-by-tag cloud injected into a section index links to the filter."""
+    mod = _load_build_doc_tags()
+    index = tmp_path / "index.md"
+    index.write_text("# Algorithms\n\n::::{grid} 1 1 1 1\n::::\n", encoding="utf-8")
+    articles = _multi_tag_articles(mod)
+
+    mod._inject_browse_by_tag(
+        index, "algorithm", mod._tag_map(articles), mod.STRINGS["en"]
+    )
+
+    text = index.read_text(encoding="utf-8")
+    assert mod.BROWSE_BEGIN in text
+    assert '<a class="tag-chip" href="/tags?tags=finance">finance</a>' in text
+    assert "../tags/" not in text
+
+
+def test_build_leaves_only_the_filter_page_in_tags_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A build writes ``tags/index.md`` only and deletes stale per-tag pages."""
+    mod = _load_build_doc_tags()
+    monkeypatch.setattr(mod, "DOCS_ROOT", tmp_path)
+    section = tmp_path / "en" / "algorithm"
+    section.mkdir(parents=True)
+    (section / "qaoa_maxcut.py").write_text(
+        "# %% [markdown]\n# ---\n# tags: [algorithm, finance]\n# ---\n"
+        "#\n# # An article\n",
+        encoding="utf-8",
+    )
+    tags_dir = tmp_path / "en" / "tags"
+    tags_dir.mkdir()
+    (tags_dir / "finance.md").write_text("# old per-tag page\n", encoding="utf-8")
+    (tags_dir / "retired-tag.md").write_text("# gone\n", encoding="utf-8")
+
+    _, removed = mod._build_for_locale("en")
+
+    assert sorted(p.name for p in tags_dir.iterdir()) == ["index.md"]
+    assert {p.name for p in removed} == {"finance.md", "retired-tag.md"}
+    assert '<a class="tag-chip" href="/tags?tags=finance">' in (
+        tags_dir / "index.md"
+    ).read_text(encoding="utf-8")
+
+
+def test_tag_filter_class_names_agree_across_renderer_script_and_css() -> None:
+    """Every shared class is emitted or defined, and every emitted one is used."""
+    mod = _load_build_doc_tags()
+    articles = _multi_tag_articles(mod)
+    pattern = re.compile(r"qamomile-tag-filter-[a-z]+(?:-[a-z]+)*")
+
+    emitted = set(pattern.findall(_render_index(mod, articles)))
+    emitted |= set(pattern.findall(mod._render_article_card(articles[0], "x.ipynb")))
+    script = set(
+        pattern.findall(
+            (PROJECT_ROOT / "docs" / "assets" / "tag-filter.js").read_text("utf-8")
+        )
+    )
+    styles = set(
+        pattern.findall(
+            (PROJECT_ROOT / "docs" / "assets" / "custom-theme.css").read_text("utf-8")
+        )
+    )
+
+    assert script, "tag-filter.js references no shared classes"
+    assert script <= emitted | styles, sorted(script - emitted - styles)
+    assert emitted <= script | styles, sorted(emitted - script - styles)

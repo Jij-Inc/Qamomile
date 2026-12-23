@@ -1,7 +1,9 @@
 //! Shared checked definitions. SDK gate expansion is an explicit consumer action.
 
+use std::sync::OnceLock;
+
 use super::{
-    Arc, BTreeSet, CircuitScalarNode, CircuitValue, Flow, HashMap, OnceLock, StaticCircuitError,
+    Arc, BTreeSet, CircuitScalarNode, CircuitValue, Flow, HashMap, StaticCircuitError,
     StaticInstruction, StaticLowerer, distribute_controls,
 };
 use crate::lowering::arithmetic_permutation::CheckedArithmeticPermutation;
@@ -193,7 +195,7 @@ fn remap_value(
     map: &HashMap<u64, u64>,
 ) -> Result<(), StaticCircuitError> {
     match value {
-        CircuitValue::Wires(wires) => remap_wires(wires, map)?,
+        CircuitValue::Wires(wires) => remap_wires(Arc::make_mut(wires), map)?,
         CircuitValue::Aggregate(values) => {
             for value in values {
                 remap_value(value, map)?;
@@ -355,10 +357,48 @@ impl StaticLowerer<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::CircuitDefinition;
+    use super::{Arc, CircuitDefinition, CircuitValue, HashMap, StaticCircuitError, remap_value};
     use crate::lowering::arithmetic_permutation::{
         ArithmeticOperation, CheckedArithmeticPermutation,
     };
+
+    #[test]
+    fn cached_flow_wire_maps_share_until_each_call_is_remapped() {
+        let wires: Arc<[u64]> = vec![7, 2, 11].into();
+        let original = CircuitValue::Aggregate(
+            vec![CircuitValue::Wires(Arc::clone(&wires))].into_boxed_slice(),
+        );
+        let mut first_call = original.clone();
+        let mut second_call = original.clone();
+        let addresses = |value: &CircuitValue| match value {
+            CircuitValue::Aggregate(values) => match &values[0] {
+                CircuitValue::Wires(wires) => Arc::clone(wires),
+                _ => panic!("wire result"),
+            },
+            _ => panic!("aggregate result"),
+        };
+        assert!(Arc::ptr_eq(&wires, &addresses(&first_call)));
+        assert!(Arc::ptr_eq(&wires, &addresses(&second_call)));
+        remap_value(
+            &mut first_call,
+            &HashMap::from([(7, 17), (2, 12), (11, 21)]),
+        )
+        .unwrap();
+        assert_eq!(addresses(&first_call).as_ref(), &[17, 12, 21]);
+        assert_eq!(addresses(&original).as_ref(), &[7, 2, 11]);
+        assert!(Arc::ptr_eq(&wires, &addresses(&second_call)));
+        remap_value(&mut second_call, &HashMap::from([(7, 3), (2, 8), (11, 5)])).unwrap();
+        assert_eq!(addresses(&second_call).as_ref(), &[3, 8, 5]);
+        assert_eq!(addresses(&first_call).as_ref(), &[17, 12, 21]);
+        assert_eq!(addresses(&original).as_ref(), &[7, 2, 11]);
+
+        let mut invalid_call = original.clone();
+        assert!(matches!(
+            remap_value(&mut invalid_call, &HashMap::from([(7, 0)])),
+            Err(StaticCircuitError::Missing(_))
+        ));
+        assert_eq!(addresses(&original).as_ref(), &[7, 2, 11]);
+    }
 
     #[test]
     fn arithmetic_owner_is_lazy_shared_and_materializes_once() {

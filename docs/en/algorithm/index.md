@@ -93,9 +93,21 @@ This example implements Quantum-enhanced MCMC (QeMCMC) with Qamomile. It runs Qe
 :::
 
 :::{card}
+:header: **Quantum-enhanced Markov chain Monte Carlo for combinatorial optimization**
+:link: qemcmc_for_optimization.ipynb
+Apply QeMCMC to solve combinatorial optimization problems.
+:::
+
+:::{card}
 :header: **Quantum Selected Configuration Interaction**
 :link: qsci
 Sample trial states, construct their subspace Hamiltonian, and solve for a variational energy.
+:::
+
+:::{card}
+:header: **Sample-based Krylov Quantum Diagonalization**
+:link: skqd.ipynb
+Estimate the ground-state energy of an eight-spin XXZ chain by sampling time-evolved states and diagonalizing the Hamiltonian in the sampled basis.
 :::
 
 :::{card}
@@ -105,9 +117,15 @@ Block encode a non-Hermitian matrix, apply a degree-two singular-value polynomia
 :::
 
 :::{card}
-:header: **Introduction to Quantum Error Correction**
-:link: quantum_error_correction
-Encode a logical state, detect a single bit flip, and correct it while preserving the logical amplitudes.
+:header: **Repetition Codes**
+:link: repetition_code.ipynb
+Implement a three-qubit repetition code and see how to correct a bit flip and a phase flip in separate examples.
+:::
+
+:::{card}
+:header: **Nine-Qubit Shor Code**
+:link: shor_code.ipynb
+Combine bit-flip and phase-flip encoding in the nine-qubit Shor code, and use the syndrome to correct a single-qubit Pauli error.
 :::
 
 :::{card}

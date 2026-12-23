@@ -5,7 +5,68 @@ from types import SimpleNamespace
 import pytest
 
 import qamomile as qm
-import qamomile.compilation as compilation
+import qamomile._launch_materialization as compilation
+
+
+def _indexed_program():
+    return qm.build_source("""
+import qamomile as qm
+@qm.qkernel
+def sample() -> qm.Shot[qm.Bit]:
+    state = qm.prepare(False)
+    if qm.get_current_shot() % 2 == 0:
+        state = qm.x(state)
+    state = qm.x(state)
+    return qm.measure(state)
+""").specialize("sample")
+
+
+@pytest.mark.parametrize("mode", ["default", "disabled", "multilevel"])
+def test_indexed_children_keep_parent_selection_after_restore(mode):
+    """Apply selected late passes at circuit emission and retain QCore stages once."""
+    pytest.importorskip("qiskit")
+    from qiskit.providers.basic_provider import BasicSimulator
+
+    from qamomile.compilation import OptimizationPipeline
+    from qamomile.persistence import deserialize, serialize
+    from qamomile.qiskit import QiskitBackend, load_circuit
+    from qamomile.qiskit._integration import _CAPABILITIES
+
+    # Keep Qiskit's own cancellation pass from masking the compiler's choices.
+    endpoint = QiskitBackend(
+        BasicSimulator(), requirements=_CAPABILITIES, optimization_level=0
+    )
+    options = {
+        "default": {},
+        "disabled": {"optimizer": None},
+        "multilevel": {"optimizer": OptimizationPipeline.multilevel(family=False)},
+    }[mode]
+    program = _indexed_program()
+    artifact = qm.compile(program, to=endpoint.target, **options)
+    assert qm.run(program, on=endpoint, shots=2, **options).result.counts == {
+        (0,): 1,
+        (1,): 1,
+    }
+    for parent in (artifact, deserialize(serialize(artifact))):
+        children = compilation._current_shot_children(
+            parent, endpoint, qm.Invocation.create(shots=2)
+        )
+        assert len(children) == 2
+        # Shot zero flips twice, shot one only once. Check the emitted circuits
+        # as well as the recorded parent stages after binding the shot number.
+        flips = [load_circuit(child).count_ops().get("x", 0) for child, _ in children]
+        assert flips == ([0, 1] if mode == "multilevel" else [2, 1])
+        for child, _ in children:
+            assert child.source_digest == parent.source_digest
+            stages = child.report.stages
+            assert stages.count("rust-qcore-standard-optimization") == int(
+                mode != "disabled"
+            )
+            for stage in (
+                "optimization:realization.minimum-selectors@1",
+                "optimization:circuit.exact-local@1",
+            ):
+                assert stages.count(stage) == int(mode == "multilevel")
 
 
 def _materialization_witness(monkeypatch, *, fail_preflight=False):
@@ -19,15 +80,7 @@ def _materialization_witness(monkeypatch, *, fail_preflight=False):
     backend = BasicSimulator()
     endpoint = QiskitBackend(backend, requirements=_CAPABILITIES)
     artifact = qm.compile(
-        qm.build_source("""
-import qamomile as qm
-@qm.qkernel
-def sample() -> qm.Shot[qm.Bit]:
-    state = qm.prepare(False)
-    if qm.get_current_shot() % 2 == 0:
-        state = qm.x(state)
-    return qm.measure(state)
-""").specialize("sample"),
+        _indexed_program(),
         to=endpoint.target,
     )
     recipe = artifact.execution_payload(compilation._LaunchMaterializerPayload)
@@ -53,12 +106,23 @@ def sample() -> qm.Shot[qm.Bit]:
         """Record the unchanged invocation-wide logical domain."""
         assert checked == [shots]
         indices.append((index, shots))
-        return SimpleNamespace(to_bytes=lambda: b"bound-source")
+        return child
 
-    owner = SimpleNamespace(check_indexed_invocation=preflight, bind_current_shot=bind)
-    monkeypatch.setattr(compilation.Program, "_native_program", lambda self: owner)
+    owner = SimpleNamespace(
+        check_indexed_invocation=preflight,
+        bind_current_shot=bind,
+        optimization_stages=lambda: None,
+    )
     monkeypatch.setattr(
-        compilation.Program, "from_bytes", staticmethod(lambda payload: recipe.program)
+        compilation,
+        "_decode_launch_materializer_program",
+        lambda *args, **kwargs: (
+            SimpleNamespace(_native_program=lambda: owner),
+            frozenset(),
+        ),
+    )
+    monkeypatch.setattr(
+        compilation, "_program_with_owner", lambda bound: recipe.program
     )
     monkeypatch.setattr(compilation, "compile", lambda *args, **kwargs: child)
     return artifact, endpoint, backend, child, checked, indices

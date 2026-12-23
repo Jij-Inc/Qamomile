@@ -14,6 +14,7 @@ from typing import Any
 from uuid import uuid4
 
 from ._compiler_optimization import OPTIMIZATION_METADATA_KEY, _restore_optimization
+from ._execution_driver import _ValidatedJob
 from ._execution_payload import ExecutablePayload
 from ._native import compiler as native
 from .compilation import (
@@ -30,7 +31,6 @@ from .compilation import (
     ParameterABI,
     ResultABI,
     SampleResult,
-    _ValidatedJob,
     compilation_report,
 )
 from .effects import Requirement
@@ -182,7 +182,12 @@ class ShotJob:
             source = self.artifact.report.resources._semantic_source()
             if not isinstance(receipt, bytes) or not isinstance(source, Program):
                 raise ExecutionError("Q7802: invalid optimization recipe")
-            self._program = _restore_optimization(source, self._program, receipt)
+            try:
+                self._program = _restore_optimization(source, self._program, receipt)
+            except ArtifactError as error:
+                raise ExecutionError(
+                    f"Q4470: shot recipe disagrees with its source: {error}"
+                ) from error
         if (
             self._program._native_program().compilation_source_digest()
             != self.artifact.source_digest

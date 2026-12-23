@@ -125,7 +125,7 @@ fn plan_boolean_lifts(
     >,
 ) -> PyResult<Vec<NamedBooleanLiftProjection>> {
     let owner = program_owner(payload)?;
-    let program = &owner.verified;
+    let program = owner.verified();
     Ok(program
         .boolean_lift_plans()
         .map(|(predicate, plan)| {

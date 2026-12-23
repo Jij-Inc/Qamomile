@@ -336,6 +336,10 @@ class Constant:
 class Module:
     """Represent an immutable, serializable typed Qamomile source module.
 
+    Native-built/restored modules retain eager verification and reflect ordinary
+    Python IR fields on observation. Explicit field construction and replacement
+    verify independent source values normally.
+
     Attributes:
         module_name (str): Stable semantic source-module name.
         functions (tuple[Function, ...]): Verified declarations in canonical
@@ -363,7 +367,40 @@ class Module:
         object.__setattr__(self, "functions", functions)
 
     def function(self, name: str) -> Function:
-        """Resolve a local or fully qualified function symbol through Rust."""
+        """Resolve a function through Rust and reflect its complete source body.
+
+        Args:
+            name (str): Local or fully qualified callable selector.
+
+        Returns:
+            Function: Verified declaration with its native callable contract.
+
+        Raises:
+            SpecializationError: If the selector is absent or ambiguous.
+            VerificationError: If native resolution or reflection is incompatible.
+        """
+
+        symbol = self._resolve_entrypoint(name)
+        matches = [function for function in self.functions if function.symbol == symbol]
+        if len(matches) != 1:
+            raise VerificationError(
+                "Q4002: native entrypoint resolution returned an unknown symbol"
+            )
+        return matches[0]
+
+    def _resolve_entrypoint(self, name: str) -> str:
+        """Resolve a selector without requiring a reflected function body.
+
+        Args:
+            name (str): Local or fully qualified source selector.
+
+        Returns:
+            str: Verified fully qualified callable symbol.
+
+        Raises:
+            SpecializationError: If native resolution is unavailable or ambiguous.
+            VerificationError: If the native result is incompatible.
+        """
 
         resolve = getattr(native, "resolve_module_entrypoint", None)
         if not callable(resolve):
@@ -378,12 +415,21 @@ class Module:
             raise VerificationError(
                 "Q4002: native entrypoint resolution returned a malformed symbol"
             )
-        matches = [function for function in self.functions if function.symbol == symbol]
-        if len(matches) != 1:
-            raise VerificationError(
-                "Q4002: native entrypoint resolution returned an unknown symbol"
-            )
-        return matches[0]
+        return symbol
+
+    def _parameter_types(self, entrypoint: str) -> dict[str, TypeSpec]:
+        """Project declaration types needed for portable host Const bindings.
+
+        Args:
+            entrypoint (str): Local or qualified source selector.
+
+        Returns:
+            dict[str, TypeSpec]: Declared types keyed by parameter name.
+        """
+        return {
+            parameter.name: parameter.value.type
+            for parameter in self.function(entrypoint).parameters
+        }
 
     def __getitem__(self, entrypoint: str) -> ProgramFamily:
         """Select one unspecialized entrypoint as a ProgramFamily."""
@@ -415,10 +461,8 @@ class Module:
         provided = dict(bindings)
         if any(not isinstance(name, str) for name in provided):
             raise SpecializationError("Q3003: Const binding names must be strings")
-        parameter_types = {
-            parameter.name: parameter.value.type
-            for parameter in self.function(entrypoint).parameters
-        }
+        self._resolve_entrypoint(entrypoint)
+        parameter_types = self._parameter_types(entrypoint) if provided else {}
         frozen_provided: dict[str, PortableValue] = {}
         for name, value in provided.items():
             try:
@@ -613,8 +657,50 @@ class Program:
 
         Returns:
             bytes: Integrity-sealed portable QCore; no process-local handles.
+
+        Raises:
+            VerificationError: If native inspection is missing or its header is malformed.
         """
+        self._verified_header()
         return self._native_program().to_bytes()
+
+    def _verified_header(self) -> Any:
+        """Inspect retained native authority without re-encoding the Python graph.
+
+        Returns:
+            Any: Native header checked against this immutable projection.
+
+        Raises:
+            VerificationError: If the inspection capability or header is invalid.
+        """
+        from .serialization import (
+            _validate_native_program_projection,
+            _verify_native_program,
+        )
+
+        try:
+            header = _verify_native_program(self._native_program())
+            _validate_native_program_projection(self, header)
+        except ValueError as error:
+            raise VerificationError(str(error)) from error
+        return header
+
+    @property
+    def canonical_digest(self) -> str:
+        """Return the native package digest including source metadata.
+
+        Unlike semantic identity, this digest distinguishes debug and intent
+        rows. The native owner computed it when verifying canonical input;
+        inspection neither re-encodes nor re-hashes the complete source graph.
+        Selected preparation receipts remain a separate compilation identity.
+
+        Returns:
+            str: Checked lowercase hexadecimal SHA-256 package identity.
+
+        Raises:
+            VerificationError: If native inspection is unavailable or malformed.
+        """
+        return self._verified_header().package_digest
 
     @classmethod
     def from_bytes(cls, payload: bytes) -> Program:
@@ -624,7 +710,8 @@ class Program:
             payload (bytes): Canonical integrity-sealed Program bytes.
 
         Returns:
-            Program: Verified closed program.
+            Program: Eagerly verified closed program. Python IR fields are
+                materialized on observation.
 
         Raises:
             SerializationError: If the payload is malformed or noncanonical.

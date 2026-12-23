@@ -21,13 +21,13 @@ def sample(offset: qm.Param[qm.Real]) -> tuple[qm.Shot[qm.Bit], qm.Shot[qm.Bool]
 
 def _forbid_compilation(monkeypatch):
     """Make any launch-time source compilation or SDK emission fail visibly."""
-    import qamomile.compilation as compilation
+    import qamomile._launch_materialization as materialization
     import qamomile.qiskit._integration as integration
 
     def forbidden(*args, **kwargs):
         raise AssertionError("execution must reuse its compiled SDK template")
 
-    monkeypatch.setattr(compilation, "compile", forbidden)
+    monkeypatch.setattr(materialization, "compile", forbidden)
     monkeypatch.setattr(integration, "_emit_circuit", forbidden)
     monkeypatch.setattr(integration, "_emit_for_target", forbidden)
 

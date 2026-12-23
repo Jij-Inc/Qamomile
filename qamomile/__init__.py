@@ -9,13 +9,19 @@ model internals live in their dedicated submodules instead of burdening normal
 application code. Circuit compilation can retain a native plan of closed quantum
 segments. Measurement rows remain correlated across those segments and determine
 the next shot populations; supporting classical computation stays compiler-owned.
-Compiler pass composition lives in ``qamomile.compilation``. An explicit
-``optimizer=`` selects optional symbolic, QCore, realization, and circuit
-optimizations while Qamomile retains verification, target emission, and execution
-ownership. Passes receive native-validated device facts as an immutable
-``TargetProfile`` when the target supplies one, and programs carry untrusted
+Compiler pass composition lives in ``qamomile.compilation``. Compiling source
+runs ``OptimizationPipeline.standard()`` by default. An explicit pipeline
+selects symbolic, QCore, realization, and circuit optimizations. Pass
+``optimizer=None`` to skip optional compiler passes. Qamomile retains
+verification, target emission, and execution ownership. Passes receive
+native-validated device facts as an immutable ``TargetProfile`` when the target
+supplies one, and programs carry untrusted
 ``intent`` rows (declaring kernel, docstring, problem and tolerance tags) that
 never change meaning or semantic identity.
+Native-built/restored Modules and restored Programs retain eager Rust verification
+while Python IR fields are decoded on observation. Module selection and request
+encoding preserve canonical source wire data; SDK compilation consumes the
+verified Program owner.
 The same ``run`` and ``execute`` operations support provider validation targets.
 They return a distinct ``ValidationResult`` instead of measurement samples for
 those targets. Asynchronous ``submit`` returns a ``SubmittedJob`` whose status,

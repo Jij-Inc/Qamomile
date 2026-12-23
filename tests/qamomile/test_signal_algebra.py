@@ -13,13 +13,13 @@ from qamomile.stdlib import (
     Signal,
     amplify,
     estimate_success,
-    inspect_schedule,
     interfere,
     response,
     sample,
     select,
     sequence,
 )
+from qamomile.stdlib.signals import inspect_schedule
 
 _reflection_angle = 2 * acos(0.3)
 

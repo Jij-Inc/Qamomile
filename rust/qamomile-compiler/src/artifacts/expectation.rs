@@ -9,7 +9,7 @@ use num_bigint::{BigInt, BigUint};
 use num_traits::{ToPrimitive, Zero};
 use thiserror::Error;
 
-use crate::observable::{Observable, Pauli};
+use crate::observable::{Observable, Pauli, extend_qwc_basis, word_is_qwc_with_basis};
 use crate::sample_counts::{MAX_SAMPLE_COUNT_BITS, SampleCountSummary, bigint_ratio};
 
 /// Maximum number of independently sampled Pauli terms in one estimate.
@@ -853,22 +853,6 @@ pub(crate) fn qwc_group_basis(
         }
     }
     Ok(basis.into_iter().collect())
-}
-
-fn word_is_qwc_with_basis(basis: &BTreeMap<u64, Pauli>, word: &[(u64, Pauli)]) -> bool {
-    word.iter().all(|(index, pauli)| {
-        basis
-            .get(index)
-            .is_none_or(|basis_pauli| basis_pauli == pauli)
-    })
-}
-
-fn extend_qwc_basis(basis: &mut BTreeMap<u64, Pauli>, word: &[(u64, Pauli)]) -> bool {
-    if !word_is_qwc_with_basis(basis, word) {
-        return false;
-    }
-    basis.extend(word.iter().copied());
-    true
 }
 
 const fn mix_seed(mut value: u64) -> u64 {

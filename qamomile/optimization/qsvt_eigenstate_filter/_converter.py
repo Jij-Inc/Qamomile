@@ -8,10 +8,7 @@ from collections.abc import Sequence
 import qamomile as qm
 from qamomile.stdlib import CertifiedQSVTPolynomial, QSVTPhases
 from qamomile.stdlib.pauli import pauli_block_encoding
-from qamomile.stdlib.qsvt_eigenstate_filter import (
-    qsvt_filter_probe,
-    synthesize_sign_filter,
-)
+from qamomile.stdlib.qsvt_eigenstate_filter import qsvt_filter_probe
 from qamomile.stdlib.signals import estimate_success
 
 from ..converter import (
@@ -22,6 +19,12 @@ from ..converter import (
     verify_unconstrained,
 )
 from ..model import DecodedSamples, VarType
+from ._synthesis import (
+    DEFAULT_POLYNOMIAL_DEGREE,
+    DEFAULT_POLYNOMIAL_SCALE,
+    DEFAULT_TRANSITION_WIDTH,
+    synthesize_sign_filter,
+)
 
 
 class QSVTEigenstateFilterConverter(
@@ -59,9 +62,9 @@ class QSVTEigenstateFilterConverter(
         mu: float,
         polynomial: CertifiedQSVTPolynomial | None = None,
         phases: Sequence[float] | QSVTPhases | None = None,
-        degree: int = 61,
-        delta: float = 20.0,
-        scale: float = 1.10,
+        degree: int = DEFAULT_POLYNOMIAL_DEGREE,
+        delta: float = DEFAULT_TRANSITION_WIDTH,
+        scale: float = DEFAULT_POLYNOMIAL_SCALE,
     ) -> qm.Program:
         """Prepare a uniform input, apply the filter, then sample success and payload.
 

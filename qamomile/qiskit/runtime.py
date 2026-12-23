@@ -394,7 +394,7 @@ class IBMRuntime:
             circuits = ()
             bit_maps = ()
         elif context["kind"] == "indexed_sample":
-            from qamomile.compilation import _current_shot_children
+            from qamomile._launch_materialization import _current_shot_children
 
             children = _current_shot_children(artifact, self, invocation)
             circuits = indexed_circuits(children, invocation, backend=self.backend)

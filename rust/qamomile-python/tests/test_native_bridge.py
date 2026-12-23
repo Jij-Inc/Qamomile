@@ -2538,6 +2538,16 @@ def answer(value: qm.Param[qm.Int]) -> qm.Int:
     with pytest.raises(ValueError, match="Q7102.*malformed classical.add"):
         lower_hir(reseal(forged_stage))
 
+    # Literal sharing must not discard a malformed producer's operands. The
+    # nested literal has the same value, so an unchecked interner could hide it.
+    forged_literal = hir_wire.HIRPackageProto.FromString(original)
+    literal = forged_literal.functions[0].body.statements[0].expression.operands[1]
+    operand = hir_wire.HIRExpressionProto()
+    operand.CopyFrom(literal)
+    literal.operands.add().CopyFrom(operand)
+    with pytest.raises(ValueError, match="Q7102.*constant"):
+        lower_hir(reseal(forged_literal))
+
 
 def test_native_hir_lowers_straight_line_classical_source_without_python() -> None:
     """The migrated classical subset does not invoke Python ownership lowering."""
@@ -3063,10 +3073,10 @@ def test_source_build_automatically_crosses_the_native_module_boundary(
 ) -> None:
     """Successful source compilation is accepted by Rust before it returns."""
 
-    calls: list[bytes] = []
+    calls: list[object] = []
     inspect_module = native.inspect_module
 
-    def recording_inspection(payload: bytes) -> object:
+    def recording_inspection(payload: object) -> object:
         """Record and delegate one native module inspection."""
 
         calls.append(payload)
@@ -3084,11 +3094,16 @@ def answer() -> qm.Int:
         module_name="native_build_boundary",
     )
 
-    assert calls == [module.to_bytes()]
+    assert len(calls) == 1
+    assert isinstance(calls[0], native.VerifiedModuleHandle)
+    payload = module.to_bytes()
+    assert calls[0].to_bytes() == payload
     calls.clear()
-    restored = qm.Module.from_bytes(module.to_bytes())
+    restored = qm.Module.from_bytes(payload)
+    assert len(calls) == 1
+    assert isinstance(calls[0], native.VerifiedModuleHandle)
+    assert calls[0].to_bytes() == payload
     assert restored == module
-    assert calls == [module.to_bytes()]
 
 
 def test_source_module_has_no_python_contract_inference() -> None:
@@ -7264,7 +7279,6 @@ def sample(enabled: qm.Param[qm.Bool]) -> qm.Bits[1]:
     ).specialize("sample")
 
     counts = native.inspect_symbolic_logical_counts(program.to_bytes())
-    kinds = {node.kind for node in counts.expressions}
     opcode_counts = {item.opcode: item.count for item in counts.opcodes}
     family_counts = {item.family: item.count for item in counts.families}
 
@@ -7272,7 +7286,11 @@ def sample(enabled: qm.Param[qm.Bool]) -> qm.Bits[1]:
     assert counts.work.upper is not None
     assert counts.measurements is not None and counts.measurements.exact is True
     assert counts.resets is not None and counts.resets.exact is True
-    assert {"minimum", "maximum"}.issubset(kinds)
+    # Concrete extrema fold, while the dynamic branch retains its enclosure.
+    assert counts.expressions[counts.work.lower].literal == "2"
+    assert counts.expressions[counts.work.upper].literal == "3"
+    assert counts.expressions[opcode_counts["quantum.h"].lower].literal == "0"
+    assert counts.expressions[opcode_counts["quantum.h"].upper].literal == "1"
     assert opcode_counts["quantum.h"].exact is False
     assert family_counts["clifford_gates"].exact is False
     assert all(
@@ -8961,3 +8979,34 @@ def test_native_bridge_validates_and_canonicalizes_target_profiles() -> None:
         native.validate_target_profile(message.SerializeToString(deterministic=True))
     with pytest.raises(ValueError, match="Q7030"):
         native.validate_target_profile(b"\xff")
+
+
+def test_live_preparation_reuse_preserves_receipt_and_source_validation() -> None:
+    """A live selection shares verified state; changed/expired receipts still replay."""
+    import gc
+
+    source = qm.build_source(
+        "import qamomile as qm\n@qm.qkernel\ndef sample() -> qm.Bits[1]:\n"
+        "    return qm.measure(qm.x(qm.qubits(1)))\n"
+    ).specialize("sample")
+    owner = source._native_program()
+    selected = owner.with_optimization(owner, [], 7, 1000, "target")
+    receipt = selected.optimization_receipt()
+    assert owner.restore_optimization(receipt).optimization_receipt() == receipt
+    corrupted = bytearray(receipt)
+    corrupted[-1] ^= 1
+    with pytest.raises(ValueError, match="Q7802"):
+        owner.restore_optimization(bytes(corrupted))
+    unrelated = qm.build_source(
+        "import qamomile as qm\n@qm.qkernel\ndef sample() -> qm.Bits[1]:\n"
+        "    return qm.measure(qm.h(qm.qubits(1)))\n"
+    ).specialize("sample")
+    with pytest.raises(ValueError, match="Q7802"):
+        unrelated._native_program().restore_optimization(receipt)
+    # Replacing the sole weak slot does not invalidate another portable receipt.
+    other = owner.with_optimization(owner, [], 8, 1000, "target")
+    assert other.optimization_receipt() != receipt
+    assert owner.restore_optimization(receipt).optimization_receipt() == receipt
+    del selected, other
+    gc.collect()
+    assert owner.restore_optimization(receipt).optimization_receipt() == receipt

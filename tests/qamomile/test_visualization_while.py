@@ -57,6 +57,7 @@ def test_while_body_shows_predicate_next_carries_and_separate_final_values():
         is not None
     )
     assert root.find(f'.//{ns}g[@data-edge="control-summary"]') is not None
+    assert any("dotted: possible loop result" in t.text for t in root.iter(f"{ns}text"))
 
 
 @pytest.mark.parametrize("rounds", [0, 3])
@@ -79,6 +80,7 @@ def test_counted_while_draws_each_taken_body_then_else(rounds):
         assert iteration.outputs == next_check.inputs
     assert loop.children[-2].outputs[1:] == loop.children[-1].inputs
     svg = expanded.to_svg()
+    assert "dotted: possible loop result" not in svg
     assert svg.count('data-opcode="quantum.x"') == rounds
     assert svg.count('data-opcode="quantum.h"') == 1
 
@@ -200,3 +202,36 @@ def test_measured_branch_can_make_the_next_while_count_unknown():
     program = qm.build_source(source).specialize("flip", rounds=4)
     with pytest.raises(qm.CapabilityError, match="Q7402.*while"):
         draw(program, loops="expanded")
+
+
+def test_while_condition_returns_its_predicate_and_carry_on_distinct_pins():
+    """The same measured bit occupies two native result positions."""
+    diagram = draw(qm.build_source(_MEASURED).specialize("feedback"))
+    loop = next(node for node in diagram.nodes if node.opcode == "qcore.while")
+    condition = loop.children[0]
+    bit = condition.outputs[0]
+    assert bit == condition.outputs[1]
+    root = ET.fromstring(diagram.to_svg())
+    guard = root.find('.//{*}g[@data-opcode="while.condition"]')
+    bindings = guard.findall(
+        f'{{*}}g[@data-edge="result-binding"][@data-result-value="{bit}"]'
+    )
+    pins = guard.findall(f'{{*}}g[@role="button"][@data-value="{bit}"]/{{*}}circle')
+    outputs = {float(pin.get("cy")) for pin in pins if float(pin.get("cx")) > 0}
+    assert len(outputs) == len(bindings) == 2
+    assert {float(edge.get("data-to-y")) for edge in bindings} == outputs
+    assert len({edge.get("data-from-y") for edge in bindings}) == 2
+    # The scope between the yield and the guard also preserves both positions.
+    scope = guard.find("{*}g[@transform]")
+    right = max(
+        float(e.get("data-to-x")) for e in scope.findall('{*}g[@data-edge="dataflow"]')
+    )
+    exits = [
+        e
+        for e in scope.findall(f'{{*}}g[@data-value="{bit}"][@data-edge="dataflow"]')
+        if float(e.get("data-to-x")) == right
+    ]
+    assert len({edge.get("data-from-y") for edge in exits}) == 2
+    assert {edge.get("data-from-y") for edge in exits} == {
+        edge.get("data-to-y") for edge in exits
+    }

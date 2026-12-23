@@ -171,9 +171,8 @@ fn canonical_complements_have_exact_total_and_marginal_bounds() {
         assert_eq!(total.upper, Some(total.lower));
         let marginal = project(&mut proofs, left, &mut arena);
         assert!(!marginal.exact);
-        assert!(
-            matches!(arena.node(marginal.lower), Some(Node::Minimum { arguments, .. }) if arguments.iter().any(|id| arena.is_literal(*id, "0")) && arguments.iter().any(|id| arena.is_literal(*id, "1")))
-        );
+        assert!(arena.is_literal(marginal.lower, "0"));
+        assert!(arena.is_literal(marginal.upper.expect("upper"), "1"));
     }
 }
 
@@ -234,9 +233,8 @@ fn different_atoms_and_repeated_predicates_keep_enclosures() {
         let sum = left.then(&right, &mut arena).expect("sum");
         let result = project(&mut proofs, sum, &mut arena);
         assert!(!result.exact);
-        assert!(
-            matches!(arena.node(result.upper.expect("upper")), Some(Node::Maximum { arguments, .. }) if arguments.iter().any(|id| arena.is_literal(*id, "2")))
-        );
+        assert!(arena.is_literal(result.lower, "0"));
+        assert!(arena.is_literal(result.upper.expect("upper"), "2"));
     }
 }
 
@@ -930,9 +928,7 @@ fn final_projection_covers_every_published_metric_and_source_fact() {
         fact.resets.as_ref().expect("fact resets"),
     ] {
         assert!(!count.exact);
-        assert!(matches!(
-            arena.node(count.lower),
-            Some(Node::Minimum { .. })
-        ));
+        assert!(arena.is_literal(count.lower, "0"));
+        assert!(arena.is_literal(count.upper.expect("upper"), "1"));
     }
 }

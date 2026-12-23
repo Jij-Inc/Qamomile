@@ -11,7 +11,7 @@ from typing import Generic, TypeVar
 from qamomile.observable import Hamiltonian, _hamiltonian_from_native_header
 
 from .._pauli_readout import ExpectationVector, expectation_values
-from ..model import BinaryModel, DecodedSample, DecodedSamples, VarType
+from ..model import BinaryModel, DecodedSamples, VarType
 
 _Domain = TypeVar("_Domain", bound=VarType)
 
@@ -138,16 +138,23 @@ class QRACEncoding(Generic[_Domain]):
         return self._decoded_samples(decode(rows))
 
     def _decoded_samples(self, projection: object) -> DecodedSamples[_Domain]:
-        """Validate and expose one native decoded-sample projection."""
+        """Decode QRAC rows in the original model domain.
 
-        samples = _decode_native_samples(
-            projection,
+        Args:
+            projection (object): Aggregated rows returned by the QRAC plan.
+
+        Returns:
+            DecodedSamples[_Domain]: Assignments with energies and counts.
+
+        Raises:
+            TypeError: If the native plan returned malformed rows.
+        """
+        return DecodedSamples._from_native_rows(
+            self.model.vartype,
             self.model.variables,
+            projection,
+            diagnostic="Q7587: malformed native QRAC plan",
         )
-        try:
-            return DecodedSamples(self.model.vartype, samples)
-        except (TypeError, ValueError) as error:
-            raise TypeError("Q7587: malformed native QRAC plan") from error
 
     def __reduce__(self) -> tuple[object, tuple[object, ...]]:
         """Reconstruct the private native plan from stable public inputs."""
@@ -234,36 +241,6 @@ def _decode_native_plan(
         row_limit,
         cell_limit,
     )
-
-
-def _decode_native_samples(
-    projection: object,
-    variables: tuple[int, ...],
-) -> tuple[DecodedSample, ...]:
-    """Validate one aggregated native QRAC decode projection."""
-
-    if not isinstance(projection, list):
-        raise TypeError("Q7587: malformed native QRAC plan")
-    samples: list[DecodedSample] = []
-    for row in projection:
-        if (
-            not isinstance(row, tuple)
-            or len(row) != 3
-            or not isinstance(row[0], list)
-            or len(row[0]) != len(variables)
-            or any(type(value) is not int for value in row[0])
-            or not isinstance(row[1], float)
-            or type(row[2]) is not int
-        ):
-            raise TypeError("Q7587: malformed native QRAC plan")
-        samples.append(
-            DecodedSample._from_native(
-                tuple(zip(variables, row[0], strict=True)),
-                row[1],
-                row[2],
-            )
-        )
-    return tuple(samples)
 
 
 def _spins(values: object, width: int) -> tuple[int, ...]:

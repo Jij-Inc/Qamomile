@@ -8,9 +8,11 @@ from qamomile.compilation import OptimizationPipeline
 from qamomile.persistence import deserialize, serialize
 
 PIPELINES = [
-    None,
-    OptimizationPipeline.standard(),
-    OptimizationPipeline.multilevel(family=False),
+    pytest.param({}, id="default"),
+    pytest.param({"optimizer": OptimizationPipeline.standard()}, id="standard"),
+    pytest.param(
+        {"optimizer": OptimizationPipeline.multilevel(family=False)}, id="multilevel"
+    ),
 ]
 
 SOURCE = """import qamomile as qm
@@ -24,8 +26,8 @@ def sample(i: qm.Param[qm.Int]) -> qm.Shot[qm.Bits[1]]:
 """
 
 
-@pytest.mark.parametrize("optimizer", PIPELINES)
-def test_unproved_call_pair_cancels_before_runtime_binding(optimizer):
+@pytest.mark.parametrize("options", PIPELINES)
+def test_unproved_call_pair_cancels_before_runtime_binding(options):
     """An unknown selector does not require a proof of the callable's domain."""
     program = qm.build_source(SOURCE).specialize("sample")
     prepared = qm.Program.from_bytes(
@@ -33,18 +35,18 @@ def test_unproved_call_pair_cancels_before_runtime_binding(optimizer):
     )
     assert "qcore.call" not in prepared.entry.inspect()
     assert "qcore.adjoint_call" not in prepared.entry.inspect()
-    artifact = deserialize(
-        serialize(qm.compile(program, to=qm.Reference(), optimizer=optimizer))
-    )
+    artifact = deserialize(serialize(qm.compile(program, to=qm.Reference(), **options)))
     for i in (0, 2):
         assert qm.execute(
             artifact, on=qm.Reference(), parameters={"i": i}, shots=2
         ).counts == {(0,): 2}
 
 
-@pytest.mark.parametrize("optimizer", [*PIPELINES, OptimizationPipeline()])
+@pytest.mark.parametrize(
+    "options", [*PIPELINES, {"optimizer": None}, {"optimizer": OptimizationPipeline()}]
+)
 @pytest.mark.parametrize("i", [-1, 1, 3])
-def test_known_invalid_callee_selector_is_a_compile_error(optimizer, i):
+def test_known_invalid_callee_selector_is_a_compile_error(options, i):
     """Actual argument values and dependent owner widths reach callee diagnostics."""
     source = SOURCE.replace("def sample(i: qm.Param[qm.Int])", "def sample()")
     source = source.replace("action(qm.qubits(1), i)", f"action(qm.qubits(1), {i})")
@@ -53,7 +55,7 @@ def test_known_invalid_callee_selector_is_a_compile_error(optimizer, i):
     )
     program = qm.build_source(source).specialize("sample")
     with pytest.raises(qm.QamomileError, match="Q7804.*module.action.*quantum.x"):
-        qm.compile(program, to=qm.Reference(), optimizer=optimizer)
+        qm.compile(program, to=qm.Reference(), **options)
 
 
 @pytest.mark.parametrize("enabled", [False, True])

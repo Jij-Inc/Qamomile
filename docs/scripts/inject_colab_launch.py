@@ -2,11 +2,11 @@
 """Post-build HTML patches for the Qamomile docs.
 
 Originally just a colab-launch script-tag injector; the script has
-since absorbed five more passes that all run against the same set of
+since absorbed six more passes that all run against the same set of
 ``docs/<lang>/_build/html/*.html`` (and ``*.json``) files, so they live
 together for a single rglob walk.
 
-The six passes:
+The seven passes:
 
 1. Rewrite build-dir paths in GitHub URLs (HTML + JSON). ``./build.sh
    build`` runs mystmd from ``docs/_build_src/<lang>/`` so the
@@ -57,7 +57,13 @@ The six passes:
    MutationObserver so client-side navigations also pick up freshly
    hydrated outputs.
 
-6. Sanitize bibliography ``<li id="cite-…">`` ids so the SSR ``id``
+6. Inject the tag-filter ``<script>`` tag right before ``</head>`` on
+   every HTML. The script makes the tags landing page a multi-tag
+   all/any filter over its article cards; it does nothing on pages that
+   lack the filter's results grid. It only sets classes and attributes,
+   so it cannot disturb React hydration.
+
+7. Sanitize bibliography ``<li id="cite-…">`` ids so the SSR ``id``
    matches what React computes on the client. mystmd renders
    DOI-resolved citations with HTML ids containing ``/`` / ``:`` /
    ``.``, which makes SSR disagree with the client computation and
@@ -88,6 +94,11 @@ SCRIPT_FILE_NAME = "colab-launch.js"
 # wrapper boilerplate.
 LIGHTBOX_TAG_ID = "qamomile-lightbox-script"
 LIGHTBOX_FILE_NAME = "lightbox.js"
+
+# Tags landing page multi-tag filter. Same copy/inject mechanism again;
+# see docs/assets/tag-filter.js for what it does.
+TAG_FILTER_TAG_ID = "qamomile-tag-filter-script"
+TAG_FILTER_FILE_NAME = "tag-filter.js"
 
 # Match ``<head>`` even if it grows attributes (e.g. ``<head prefix="og: ...">``).
 # We anchor on the literal ``<head`` followed by a word boundary so we don't
@@ -508,15 +519,15 @@ def init_theme_script(html_path: Path) -> bool:
     return True
 
 
-def inject_script_tag(html_path: Path, script_src: str) -> bool:
-    """Insert the colab-launch ``<script>`` tag right before ``</head>``.
+def _inject_deferred_script_tag(html_path: Path, script_src: str, tag_id: str) -> bool:
+    """Insert ``<script defer src=... id=tag_id>`` right before ``</head>``.
 
     Returns True when a tag was added. Returns False if the page already
-    carries the tag (idempotency) or if the page has no ``</head>`` to
-    anchor against (e.g. a 404 stub).
+    carries ``tag_id`` (idempotency) or has no ``</head>`` to anchor
+    against (e.g. a 404 stub).
     """
     content = html_path.read_text(encoding="utf-8")
-    if SCRIPT_TAG_ID in content:
+    if tag_id in content:
         return False
 
     closing_head = "</head>"
@@ -524,21 +535,30 @@ def inject_script_tag(html_path: Path, script_src: str) -> bool:
         return False
 
     script_tag = (
-        f'<script defer src="{script_src}" id="{SCRIPT_TAG_ID}"></script>{closing_head}'
+        f'<script defer src="{script_src}" id="{tag_id}"></script>{closing_head}'
     )
     updated = content.replace(closing_head, script_tag, 1)
     html_path.write_text(updated, encoding="utf-8")
     return True
 
 
+def inject_script_tag(html_path: Path, script_src: str) -> bool:
+    """Insert the colab-launch ``<script>`` tag right before ``</head>``.
+
+    Returns True when a tag was added. Returns False if the page already
+    carries the tag (idempotency) or if the page has no ``</head>`` to
+    anchor against (e.g. a 404 stub).
+    """
+    return _inject_deferred_script_tag(html_path, script_src, SCRIPT_TAG_ID)
+
+
 def inject_lightbox_script_tag(html_path: Path, script_src: str) -> bool:
     """Insert the lightbox ``<script>`` tag right before ``</head>``.
 
     Mirrors :func:`inject_script_tag` but for ``lightbox.js``, using a
-    distinct id (``LIGHTBOX_TAG_ID``) so the two injections are
-    independent and idempotent. Returns True when a tag was added; False
-    when the page already carries the tag or has no ``</head>`` to
-    anchor against.
+    distinct id (``LIGHTBOX_TAG_ID``) so the injections are independent
+    and idempotent. Returns True when a tag was added; False when the
+    page already carries the tag or has no ``</head>`` to anchor against.
 
     Args:
         html_path (Path): The HTML file to patch in place.
@@ -548,21 +568,24 @@ def inject_lightbox_script_tag(html_path: Path, script_src: str) -> bool:
     Returns:
         bool: True if the file was rewritten, False otherwise.
     """
-    content = html_path.read_text(encoding="utf-8")
-    if LIGHTBOX_TAG_ID in content:
-        return False
+    return _inject_deferred_script_tag(html_path, script_src, LIGHTBOX_TAG_ID)
 
-    closing_head = "</head>"
-    if closing_head not in content:
-        return False
 
-    script_tag = (
-        f'<script defer src="{script_src}" id="{LIGHTBOX_TAG_ID}"></script>'
-        f"{closing_head}"
-    )
-    updated = content.replace(closing_head, script_tag, 1)
-    html_path.write_text(updated, encoding="utf-8")
-    return True
+def inject_tag_filter_script_tag(html_path: Path, script_src: str) -> bool:
+    """Insert the tag-filter ``<script>`` tag right before ``</head>``.
+
+    Same behaviour as :func:`inject_lightbox_script_tag` for
+    ``tag-filter.js``, keyed on ``TAG_FILTER_TAG_ID``.
+
+    Args:
+        html_path (Path): The HTML file to patch in place.
+        script_src (str): Relative URL (from the HTML page) at which the
+            tag-filter script is served.
+
+    Returns:
+        bool: True if the file was rewritten, False otherwise.
+    """
+    return _inject_deferred_script_tag(html_path, script_src, TAG_FILTER_TAG_ID)
 
 
 # mystmd's SSR bibliography lives in ``<section ... class="…myst-
@@ -1188,7 +1211,7 @@ def rewrite_build_src_paths(target_path: Path, language: str) -> bool:
 
 def patch_language_build(
     docs_root: Path, language: str
-) -> tuple[int, int, int, int, int, int, int, int]:
+) -> tuple[int, int, int, int, int, int, int, int, int]:
     """Run all post-build patches for one language's build output.
 
     Patches applied:
@@ -1209,7 +1232,11 @@ def patch_language_build(
        on every ``*.html`` (see :func:`inject_lightbox_script_tag`)
        so wide cell-output images become click-to-zoom modals on the
        rendered page.
-    6. Sanitize bibliography ``<li id="cite-…">`` ids to
+    6. Inject the tag-filter ``<script>`` tag right before ``</head>``
+       on every ``*.html`` (see :func:`inject_tag_filter_script_tag`)
+       so the tags landing page can filter its article cards by
+       several tags at once.
+    7. Sanitize bibliography ``<li id="cite-…">`` ids to
        ``[A-Za-z0-9_-]`` (see :func:`sanitize_cite_ids`). DOI-resolved
        citations otherwise carry ids whose ``/`` / ``:`` chars cause
        React hydration to fail-and-recover in a cascade visible as a
@@ -1224,12 +1251,12 @@ def patch_language_build(
             rewrite needle.
 
     Returns:
-        tuple[int, int, int, int, int, int, int, int]: An 8-tuple of
+        tuple[int, int, int, int, int, int, int, int, int]: A 9-tuple of
             counters in the form ``(injected_count, rewritten_count,
             css_inlined_count, theme_init_count, lightbox_count,
-            cite_sanitized_count, total_html, total_json)``. The
-            first six are how many files each pass actually rewrote;
-            the last two are the universe sizes the passes iterated
+            tag_filter_count, cite_sanitized_count, total_html,
+            total_json)``. The first seven are how many files each pass
+            actually rewrote; the last two are the universe sizes the passes iterated
             over (every ``*.html`` / ``*.json`` under the build
             output) and are reported alongside so the audit print in
             ``main`` can render ``X/Y`` ratios.
@@ -1237,7 +1264,7 @@ def patch_language_build(
     Raises:
         RuntimeError: If the language's build directory or one of the
             source asset scripts (``colab-launch.js`` /
-            ``lightbox.js``) is missing.
+            ``lightbox.js`` / ``tag-filter.js``) is missing.
     """
     html_root = docs_root / language / "_build" / "html"
     if not html_root.exists():
@@ -1257,6 +1284,12 @@ def patch_language_build(
     output_lightbox = html_root / "build" / LIGHTBOX_FILE_NAME
     shutil.copy2(source_lightbox, output_lightbox)
 
+    source_tag_filter = docs_root / "assets" / TAG_FILTER_FILE_NAME
+    if not source_tag_filter.exists():
+        raise RuntimeError(f"Missing source script: {source_tag_filter}")
+    output_tag_filter = html_root / "build" / TAG_FILTER_FILE_NAME
+    shutil.copy2(source_tag_filter, output_tag_filter)
+
     theme_css = _read_theme_css(docs_root)
 
     html_files = sorted(html_root.rglob("*.html"))
@@ -1266,6 +1299,7 @@ def patch_language_build(
     css_inlined_count = 0
     theme_init_count = 0
     lightbox_count = 0
+    tag_filter_count = 0
     cite_sanitized_count = 0
 
     # Rewrite build-dir paths across HTML + JSON. JSON is the SPA's data
@@ -1299,6 +1333,10 @@ def patch_language_build(
         relative_lightbox = Path(relative_lightbox).as_posix()
         if inject_lightbox_script_tag(html_file, relative_lightbox):
             lightbox_count += 1
+        relative_tag_filter = os.path.relpath(output_tag_filter, html_file.parent)
+        relative_tag_filter = Path(relative_tag_filter).as_posix()
+        if inject_tag_filter_script_tag(html_file, relative_tag_filter):
+            tag_filter_count += 1
         if sanitize_cite_ids(html_file):
             cite_sanitized_count += 1
 
@@ -1308,6 +1346,7 @@ def patch_language_build(
         css_inlined_count,
         theme_init_count,
         lightbox_count,
+        tag_filter_count,
         cite_sanitized_count,
         len(html_files),
         len(json_files),
@@ -1326,6 +1365,7 @@ def main() -> int:
             css_inlined_count,
             theme_init_count,
             lightbox_count,
+            tag_filter_count,
             cite_sanitized_count,
             total_html,
             total_json,
@@ -1333,6 +1373,7 @@ def main() -> int:
         print(
             f"{language}: injected script tag into {injected_count}/{total_html} HTML, "
             f"injected lightbox script into {lightbox_count}/{total_html} HTML, "
+            f"injected tag-filter script into {tag_filter_count}/{total_html} HTML, "
             f"inlined theme CSS into {css_inlined_count}/{total_html} HTML, "
             f"injected theme-init script into {theme_init_count}/{total_html} HTML, "
             f"sanitized cite ids in {cite_sanitized_count}/{total_html} HTML, "

@@ -100,7 +100,7 @@ fn validate_execution_interface(
     #[gen_stub(override_type(type_repr = "bytes"))] result: &[u8],
 ) -> PyResult<()> {
     program_owner(payload)?
-        .verified
+        .verified()
         .validate_execution_interface(parameters, result)
         .map_err(|error| PyValueError::new_err(error.to_string()))
 }

@@ -5,7 +5,7 @@ use super::circuit_api::{
     CircuitDispatchDecision, CircuitDispatchParameter, circuit_dispatch_decision,
     circuit_dispatch_parameter,
 };
-use crate::program_owner::program_owner;
+use crate::program_owner::{module_owner, program_owner};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict};
@@ -22,9 +22,7 @@ use qamomile_compiler::{
     inspect_program_local_verification_work as inspect_native_program_local_verification_work,
     inspect_qcore_envelope as inspect_native_qcore_envelope,
     inspect_qcore_envelope_with_work as inspect_native_qcore_envelope_with_work,
-    module_semantic_digest as native_module_semantic_digest,
-    resolve_module_entrypoint as resolve_native_module_entrypoint,
-    seal_artifact as seal_native_artifact,
+    module_semantic_digest as native_module_semantic_digest, seal_artifact as seal_native_artifact,
     seal_artifact_family_payload as seal_native_artifact_family_payload,
     seal_execution_snapshot as seal_native_execution_snapshot,
     seal_hir_package as seal_native_hir_package,
@@ -388,7 +386,7 @@ fn program_semantic_digest<'py>(
 ) -> PyResult<Bound<'py, PyBytes>> {
     Ok(PyBytes::new(
         py,
-        &program_owner(payload)?.verified.semantic_digest(),
+        &program_owner(payload)?.verified().semantic_digest(),
     ))
 }
 
@@ -397,10 +395,15 @@ fn program_semantic_digest<'py>(
 #[cfg_attr(not(feature = "stub-gen"), pyo3_stub_gen_derive::remove_gen_stub)]
 #[pyfunction]
 fn resolve_module_entrypoint(
-    #[gen_stub(override_type(type_repr = "bytes"))] payload: &[u8],
+    #[gen_stub(override_type(type_repr = "bytes | VerifiedModuleHandle"))] payload: &Bound<
+        '_,
+        PyAny,
+    >,
     selector: &str,
 ) -> PyResult<String> {
-    resolve_native_module_entrypoint(payload, selector)
+    module_owner(payload)?
+        .resolve_entrypoint(selector)
+        .map(str::to_owned)
         .map_err(|error| PyValueError::new_err(error.to_string()))
 }
 

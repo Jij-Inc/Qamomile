@@ -243,6 +243,12 @@ impl ShotExecutionRequest {
     pub const fn circuit(&self) -> &StaticCircuit {
         &self.circuit
     }
+
+    /// Transfer the checked child circuit after observing its request metadata.
+    #[must_use]
+    pub fn into_circuit(self) -> StaticCircuit {
+        self.circuit
+    }
     /// Return the number of logical trajectories in this request.
     #[must_use]
     pub const fn shots(&self) -> u64 {

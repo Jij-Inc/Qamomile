@@ -127,9 +127,11 @@ def test_inverse_normalizes_nested_and_fallthrough_terminal_returns():
 
 
 @pytest.mark.parametrize(
-    "optimizer", [None, OptimizationPipeline.multilevel(family=False)]
+    "options",
+    [{}, {"optimizer": OptimizationPipeline.multilevel(family=False)}],
+    ids=["default", "multilevel"],
 )
-def test_recursive_inverse_pair_does_not_require_termination_proof(optimizer):
+def test_recursive_inverse_pair_does_not_require_termination_proof(options):
     """Inverse derivation is finite, and algebraic cancellation needs no termination proof."""
     source = """import qamomile as qm
 @qm.qkernel
@@ -143,22 +145,26 @@ def sample() -> qm.Shot[qm.Bits[1]]:
     program = qm.build_source(source).specialize("sample")
     lowered = lower_adjoint_calls(program)
     assert len(lowered.functions) == 3
-    assert qm.run(
-        program, on=qm.Reference(), optimizer=optimizer, shots=1
-    ).result.counts == {(0,): 1}
+    assert qm.run(program, on=qm.Reference(), shots=1, **options).result.counts == {
+        (0,): 1
+    }
 
 
 @pytest.mark.hugr
 @pytest.mark.parametrize(
-    "optimizer",
+    "options",
     [
-        None,
-        OptimizationPipeline(),
-        OptimizationPipeline.multilevel(family=False, realization=None, circuit=None),
+        {},
+        {"optimizer": OptimizationPipeline()},
+        {
+            "optimizer": OptimizationPipeline.multilevel(
+                family=False, realization=None, circuit=None
+            )
+        },
     ],
     ids=["default", "empty", "multilevel"],
 )
-def test_hugr_executes_retained_inverse_functions(optimizer):
+def test_hugr_executes_retained_inverse_functions(options):
     """Every preset executes retained QFT, recursive, and multi-input inverses."""
     pytest.importorskip("hugr")
     from qamomile.hugr import Selene
@@ -176,7 +182,7 @@ def test_hugr_executes_retained_inverse_functions(optimizer):
     endpoint = Selene(timeout=30.0)
     for program, expected in witnesses:
         restored = qm.Program.from_bytes(program.to_bytes())
-        artifact = qm.compile(restored, to=endpoint.target, optimizer=optimizer)
+        artifact = qm.compile(restored, to=endpoint.target, **options)
         artifact = deserialize(serialize(artifact))
         assert qm.execute(artifact, on=endpoint, shots=4, seed=7).counts == {
             expected: 4

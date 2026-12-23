@@ -134,7 +134,7 @@ fn project_visualization(
         family.algorithm_display(loops, inline_depth, max_nodes)
     } else {
         program_owner(source)?
-            .verified
+            .verified()
             .algorithm_display(loops, inline_depth, max_nodes)
     };
     result

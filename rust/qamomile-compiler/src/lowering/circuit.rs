@@ -6,51 +6,43 @@
 //! specialization-time scalar semantics used by resource analysis.
 //! Bounded measurement-driven loop exits become scalar selects and conditional
 //! instruction blocks at projection, preserving carry values and loop-else flow.
+//! Transient values share immutable logical wire-address maps across carries.
+//! Shared-definition remapping detaches a map before changing its addresses;
+//! this metadata sharing does not relax verified quantum linear ownership.
 
-use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
-
-use super::shot_execution::{CircuitScalarCheck, ClosedQuantumFrontier};
-use std::sync::{Arc, OnceLock};
-
-#[path = "circuit/boolean_store.rs"]
 mod boolean_store;
-#[path = "circuit/deferred.rs"]
 mod deferred;
+pub(crate) use scalars::compact_circuit_scalars;
+pub(crate) use scalars::scalar_depends_on_current_shot;
+use scalars::{
+    compact_retained_result_scalars, scalar_available_at_branch_entry,
+    scalar_depends_on_loop_index, scalar_depends_on_measurement, scalar_identifier,
+};
+mod arithmetic_gates;
+mod calls;
+mod control_flow;
 mod optimization;
+mod pauli;
+mod scalars;
 pub use deferred::CircuitDefinition;
 use deferred::{CallCacheEntry, CallCacheKey};
 
+use super::shot_execution::{CircuitScalarCheck, ClosedQuantumFrontier};
+use crate::lowering::modular_realization::ModularRequest;
+use crate::lowering::realization::{
+    ConfiguredRealization, LoweringConfig, Realization, RealizationCapabilities, RealizationError,
+};
+use crate::operations::{PrimitiveGateSpec, QuantumOpcode, primitive_gate_spec};
+use crate::static_values::{StaticScalar, StaticValue, normalize_aggregate_index};
+use crate::types::{Dimension, ScalarType, SemanticType, TypeArena, TypeId};
+use crate::{phase_lifting, static_values, wire};
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 use prost::Message;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 use thiserror::Error;
-
-use crate::contracts::requires_launch_scalar_evaluation;
-use crate::control_state::ControlState;
-use crate::lowering::arithmetic::plan_addition;
-use crate::lowering::arithmetic_permutation::{ArithmeticOperation, plan_arithmetic_permutation};
-use crate::lowering::modular_realization::{
-    ModularGatePlan, ModularRealizationPlan, ModularRequest, plan_mod_multi_pow, plan_mod_pow,
-    plan_schoolbook_mod_mul, plan_schoolbook_mod_mul_add,
-};
-use crate::lowering::realization::{
-    ConfiguredRealization, LoweringConfig, Realization, RealizationCapabilities, RealizationError,
-    RealizationFamily,
-};
-use crate::numeric_values::NumericEvaluationError;
-use crate::operations::{PrimitiveGateSpec, QuantumOpcode, primitive_gate_spec};
-use crate::pauli_evolution::{
-    PauliEvolutionError, PauliEvolutionGate, plan_pauli_evolution_with_capabilities,
-    validate_pauli_evolution,
-};
-use crate::phase_lifting;
-use crate::static_values::{
-    self, StaticScalar, StaticValue, normalize_aggregate_index, range_len as static_range_len,
-    truth as static_truth,
-};
-use crate::types::{Dimension, ScalarType, SemanticType, TypeArena, TypeId};
-use crate::wire;
 
 const MAX_STATIC_CIRCUIT_INSTRUCTIONS: usize = 1_000_000;
 const MAX_STATIC_LOOP_ITERATIONS: u128 = 1_000_000;
@@ -641,6 +633,12 @@ impl StaticCircuitVariant {
     pub const fn circuit(&self) -> &StaticCircuit {
         &self.circuit
     }
+
+    /// Transfer the checked circuit without cloning its concrete body.
+    #[must_use]
+    pub fn into_circuit(self) -> StaticCircuit {
+        self.circuit
+    }
 }
 
 /// A finite target-neutral family for launch-time host dispatch.
@@ -686,6 +684,12 @@ impl StaticCircuitFamily {
     #[must_use]
     pub fn variants(&self) -> &[StaticCircuitVariant] {
         &self.variants
+    }
+
+    /// Transfer leaves in canonical order after consuming dispatch metadata.
+    #[must_use]
+    pub fn into_variants(self) -> impl ExactSizeIterator<Item = StaticCircuitVariant> {
+        self.variants.into_vec().into_iter()
     }
 }
 
@@ -1056,7 +1060,8 @@ enum CircuitValue {
         type_id: TypeId,
     },
     Aggregate(Box<[CircuitValue]>),
-    Wires(Box<[u64]>),
+    // Addresses only; quantum state and source ownership remain in verified QCore.
+    Wires(Arc<[u64]>),
     Unit,
 }
 
@@ -1792,10 +1797,10 @@ pub(crate) fn instruction_count(instructions: &[StaticInstruction]) -> usize {
 }
 
 #[allow(clippy::too_many_lines)]
-fn project_with_host_decisions(
-    checked: &crate::CheckedProgramGraph,
+fn project_with_host_decisions<'a>(
+    checked: &'a crate::CheckedProgramGraph,
     lowering: LoweringConfig,
-    host_decisions: &[bool],
+    host_decisions: &'a [bool],
     launch_scalars: &HashMap<LaunchScalarKey, StaticValue>,
 ) -> Result<(StaticCircuit, Vec<CircuitDispatchPredicate>, u128), StaticCircuitError> {
     let package = &checked.package;
@@ -2031,325 +2036,132 @@ impl StaticLowerer<'_> {
             .wire_type(&mut self.parameter_types, source)
     }
 
-    fn literal_value(
-        &mut self,
-        literal: &wire::LiteralProto,
-        type_spec: &wire::TypeProto,
-    ) -> Result<CircuitValue, StaticCircuitError> {
-        let value = static_values::typed_value_literal(literal, type_spec).ok_or_else(|| {
-            StaticCircuitError::Unsupported("circuit literal/type relation".to_owned())
-        })?;
-        self.static_value_to_circuit(&value)
-    }
-
-    fn static_value_to_circuit(
-        &mut self,
-        value: &StaticValue,
-    ) -> Result<CircuitValue, StaticCircuitError> {
-        match value {
-            StaticValue::Unit => Ok(CircuitValue::Unit),
-            StaticValue::Scalar(value) => Ok(CircuitValue::Scalar(
-                self.intern_literal(&static_values::to_literal(*value))?,
-            )),
-            StaticValue::Aggregate(values) => Ok(CircuitValue::Aggregate(
-                values
-                    .iter()
-                    .map(|value| {
-                        value
-                            .as_ref()
-                            .ok_or_else(|| {
-                                StaticCircuitError::Missing(
-                                    "complete circuit aggregate literal".to_owned(),
-                                )
-                            })
-                            .and_then(|value| self.static_value_to_circuit(value))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
-                    .into_boxed_slice(),
-            )),
-            StaticValue::Record(fields) => Ok(CircuitValue::Aggregate(
-                fields
-                    .iter()
-                    .map(|(_, value)| {
-                        value
-                            .as_ref()
-                            .ok_or_else(|| {
-                                StaticCircuitError::Missing(
-                                    "complete circuit record literal".to_owned(),
-                                )
-                            })
-                            .and_then(|value| self.static_value_to_circuit(value))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
-                    .into_boxed_slice(),
-            )),
-            StaticValue::Mapping(_) => {
-                let literal = static_values::value_to_literal(value).ok_or_else(|| {
-                    StaticCircuitError::Missing("complete Hamiltonian literal".to_owned())
-                })?;
-                Ok(CircuitValue::Hamiltonian(
-                    literal.encode_to_vec().into_boxed_slice(),
-                ))
+    fn parameter_position(&self, type_id: TypeId, index: i64) -> Result<usize, StaticCircuitError> {
+        let extent = match ParameterType::of(&self.parameter_types, type_id)? {
+            Some(ParameterType::Array(extent)) => {
+                usize::try_from(extent).map_err(|_| StaticCircuitError::Overflow)?
             }
-            StaticValue::BigInt(_)
-            | StaticValue::ComplexBits(_, _)
-            | StaticValue::String(_)
-            | StaticValue::Bytes(_) => Ok(CircuitValue::Portable(value.clone())),
-        }
-    }
-
-    fn parameter_value(
-        &mut self,
-        name: String,
-        path: Box<[CircuitParameterPath]>,
-        type_id: TypeId,
-    ) -> Result<CircuitValue, StaticCircuitError> {
-        let parameter_type = ParameterType::of(&self.parameter_types, type_id)?;
-        let launch_value = self
-            .launch_scalars
-            .get(&LaunchScalarKey {
-                name: name.clone(),
-                path: path.clone(),
-            })
-            .cloned();
-        match parameter_type {
-            Some(ParameterType::Scalar(scalar_type)) => {
-                let identifier = self.intern_scalar(CircuitScalarNode::Parameter {
-                    name,
-                    path,
-                    scalar_type,
-                })?;
-                if let Some(value) = launch_value {
-                    if circuit_scalar_type_for_value(&value) != Some(scalar_type) {
-                        return Err(StaticCircuitError::Unsupported(
-                            "launch binding scalar type disagrees with the entrypoint ABI"
-                                .to_owned(),
-                        ));
-                    }
-                    self.known_scalars.insert(identifier, value);
-                }
-                Ok(CircuitValue::Scalar(identifier))
-            }
-            Some(ParameterType::Complex) => {
-                let value = launch_value.ok_or_else(|| {
-                    StaticCircuitError::Unsupported(
-                        "Complex circuit parameters require exact launch materialization"
-                            .to_owned(),
-                    )
-                })?;
-                if !matches!(value, StaticValue::ComplexBits(_, _)) {
-                    return Err(StaticCircuitError::Unsupported(
-                        "Complex launch value disagrees with the entrypoint ABI".to_owned(),
-                    ));
-                }
-                self.static_value_to_circuit(&value)
-            }
-            Some(
-                ParameterType::Array(_) | ParameterType::Product(_) | ParameterType::Record(_),
-            ) => Ok(CircuitValue::Parameter {
-                name,
-                path,
-                type_id,
-            }),
-            None => {
-                let source = self
-                    .parameter_types
-                    .encode_wire_type(type_id)
-                    .map_err(StaticCircuitError::Missing)?;
-                Err(StaticCircuitError::Unsupported(format!(
-                    "circuit parameter with type {:?}",
-                    display_type(&source)
-                )))
-            }
-        }
-    }
-
-    fn intern_scalar(
-        &mut self,
-        node: CircuitScalarNode,
-    ) -> Result<CircuitScalarId, StaticCircuitError> {
-        if let Some(identifier) = self.scalar_ids.get(&node) {
-            return Ok(*identifier);
-        }
-        let index = u32::try_from(self.scalars.len()).map_err(|_| StaticCircuitError::Overflow)?;
-        let identifier = CircuitScalarId(index);
-        self.scalars.push(node.clone());
-        self.scalar_ids.insert(node, identifier);
-        Ok(identifier)
-    }
-
-    fn intern_literal(
-        &mut self,
-        literal: &wire::LiteralProto,
-    ) -> Result<CircuitScalarId, StaticCircuitError> {
-        use wire::literal_proto::Value;
-
-        let node = match literal.value.as_ref() {
-            Some(Value::BoolValue(value)) => CircuitScalarNode::Bool(*value),
-            Some(Value::IntValue(value)) => CircuitScalarNode::Int(*value),
-            Some(Value::RealValue(value)) => CircuitScalarNode::RealBits(value.to_bits()),
+            Some(ParameterType::Product(extent)) => extent,
+            Some(ParameterType::Record(fields)) => fields.len(),
             _ => {
-                return Err(StaticCircuitError::Unsupported(
-                    "non-scalar circuit literal".to_owned(),
+                return Err(StaticCircuitError::Missing(
+                    "aggregate parameter type".to_owned(),
                 ));
             }
         };
-        let value = match &node {
-            CircuitScalarNode::Bool(value) => StaticScalar::Bool(*value),
-            CircuitScalarNode::Int(value) => StaticScalar::Int(*value),
-            CircuitScalarNode::RealBits(value) => StaticScalar::RealBits(*value),
-            _ => unreachable!("literal nodes are closed scalar values"),
-        };
-        let identifier = self.intern_scalar(node)?;
-        self.known_scalars
-            .insert(identifier, StaticValue::Scalar(value));
-        Ok(identifier)
+        normalize_aggregate_index(extent, &BigInt::from(index)).ok_or_else(|| {
+            StaticCircuitError::InvalidSelector(format!(
+                "parameter index {index} is outside extent {extent}"
+            ))
+        })
     }
 
-    fn scalar_node(&self, identifier: CircuitScalarId) -> Option<&CircuitScalarNode> {
-        self.scalars.get(usize::try_from(identifier.0).ok()?)
-    }
-
-    fn static_value(&self, value: &CircuitValue) -> Option<StaticValue> {
-        let identifier = match value {
-            CircuitValue::Portable(value) => return Some(value.clone()),
-            CircuitValue::Hamiltonian(payload) => {
-                let literal = wire::LiteralProto::decode(payload.as_ref()).ok()?;
-                return static_values::value_literal(&literal);
-            }
-            CircuitValue::Aggregate(values) => {
-                return Some(StaticValue::Aggregate(
-                    values
-                        .iter()
-                        .map(|value| self.static_value(value).map(Some))
-                        .collect::<Option<Vec<_>>>()?
-                        .into(),
-                ));
-            }
-            CircuitValue::Scalar(identifier) => identifier,
-            _ => return None,
-        };
-        if let Some(value) = self.known_scalars.get(identifier) {
-            return Some(value.clone());
-        }
-        match self.scalar_node(*identifier)? {
-            CircuitScalarNode::Bool(value) => Some(StaticValue::Scalar(StaticScalar::Bool(*value))),
-            CircuitScalarNode::Int(value) => Some(StaticValue::Scalar(StaticScalar::Int(*value))),
-            CircuitScalarNode::RealBits(value) => {
-                Some(StaticValue::Scalar(StaticScalar::RealBits(*value)))
-            }
-            CircuitScalarNode::CurrentShot
-            | CircuitScalarNode::HiddenBinding(_)
-            | CircuitScalarNode::Indexed { .. }
-            | CircuitScalarNode::LoopIndex(_)
-            | CircuitScalarNode::Measurement(_)
-            | CircuitScalarNode::CallValue { .. }
-            | CircuitScalarNode::Parameter { .. }
-            | CircuitScalarNode::Apply { .. } => None,
-        }
-    }
-
-    fn static_int(&self, value: &CircuitValue) -> Option<i64> {
-        match self.static_value(value)? {
-            StaticValue::Scalar(StaticScalar::Int(value)) => Some(value),
-            StaticValue::BigInt(value) => BigInt::from_signed_bytes_be(&value).to_i64(),
-            _ => None,
-        }
-    }
-
-    fn literal_bits(&self, value: &CircuitValue) -> Option<Vec<bool>> {
-        match value {
-            CircuitValue::Scalar(_) => match self.static_value(value)? {
-                StaticValue::Scalar(StaticScalar::Bool(value)) => Some(vec![value]),
-                StaticValue::Scalar(StaticScalar::Int(value @ (0 | 1))) => Some(vec![value == 1]),
-                _ => None,
-            },
-            CircuitValue::Aggregate(values) => values
-                .iter()
-                .map(|value| match self.static_value(value)? {
-                    StaticValue::Scalar(StaticScalar::Bool(value)) => Some(value),
-                    StaticValue::Scalar(StaticScalar::Int(value @ (0 | 1))) => Some(value == 1),
-                    _ => None,
-                })
-                .collect(),
-            CircuitValue::Parameter {
-                name,
-                path,
-                type_id,
-            } => (0..ParameterType::array_extent(&self.parameter_types, *type_id)?)
-                .map(|index| {
-                    let mut component_path = Vec::with_capacity(path.len() + 1);
-                    component_path.extend_from_slice(path);
-                    component_path.push(CircuitParameterPath::Index(index));
-                    match self.launch_scalars.get(&LaunchScalarKey {
-                        name: name.clone(),
-                        path: component_path.into_boxed_slice(),
-                    })? {
-                        StaticValue::Scalar(StaticScalar::Bool(value)) => Some(*value),
-                        StaticValue::Scalar(StaticScalar::Int(value @ (0 | 1))) => {
-                            Some(*value == 1)
-                        }
-                        _ => None,
-                    }
-                })
-                .collect(),
-            _ => None,
-        }
-    }
-
-    fn host_dispatch_decision(
+    fn take_scalar_checks(
         &mut self,
-        condition: CircuitScalarId,
-    ) -> Result<bool, StaticCircuitError> {
-        let predicate = compact_dispatch_predicate(condition, &self.scalars)?;
-        let predicate_position = self
-            .dispatch_predicates
-            .iter()
-            .position(|known| known == &predicate);
-        let decision = if let Some(position) = predicate_position {
-            self.host_decisions.get(position).copied()
-        } else {
-            let position = self.dispatch_predicates.len();
-            let decision = self.host_decisions.get(position).copied();
-            self.dispatch_predicates.push(predicate.clone());
-            decision
-        };
-        decision.ok_or(StaticCircuitError::HostDispatch(predicate))
+        check_start: usize,
+        instruction_start: usize,
+    ) -> Box<[CircuitScalarCheck]> {
+        let mut checks = self.scalar_checks.split_off(check_start);
+        for check in &mut checks {
+            check.instruction_index -= instruction_start;
+        }
+        checks.into_boxed_slice()
     }
 
-    fn prepare_bits(&mut self, value: &CircuitValue) -> Result<Vec<bool>, StaticCircuitError> {
-        if let Some(bits) = self.literal_bits(value) {
-            return Ok(bits);
-        }
-        let CircuitValue::Parameter {
-            name,
-            path,
-            type_id,
-        } = value
-        else {
-            return Err(StaticCircuitError::Unsupported(
-                "non-static quantum.prepare data".to_owned(),
-            ));
-        };
-        let name = name.clone();
-        let path = path.clone();
-        let width =
-            ParameterType::array_extent(&self.parameter_types, *type_id).ok_or_else(|| {
-                StaticCircuitError::Unsupported("non-static quantum.prepare data".to_owned())
-            })?;
-        (0..width)
-            .map(|index| {
-                let mut component_path = Vec::with_capacity(path.len() + 1);
-                component_path.extend_from_slice(&path);
-                component_path.push(CircuitParameterPath::Index(index));
-                let condition = self.intern_scalar(CircuitScalarNode::Parameter {
-                    name: name.clone(),
-                    path: component_path.into_boxed_slice(),
-                    scalar_type: CircuitScalarType::Bool,
-                })?;
-                self.host_dispatch_decision(condition)
+    fn take_unconsumed_gate_checks(
+        &mut self,
+        check_start: usize,
+        instruction_start: usize,
+    ) -> Box<[CircuitScalarCheck]> {
+        let mut scalar_checks = self
+            .take_scalar_checks(check_start, instruction_start)
+            .into_vec();
+        let mut roots_by_instruction = HashMap::<usize, HashSet<CircuitScalarId>>::new();
+        scalar_checks.retain(|check| {
+            let Some(instruction) = self
+                .instructions
+                .get(instruction_start + check.instruction_index)
+            else {
+                return true;
+            };
+            if QuantumOpcode::parse_name(&instruction.opcode).is_none()
+                || self
+                    .scalar_node(check.root)
+                    .is_some_and(|node| node.scalar_type() == CircuitScalarType::Bool)
+            {
+                return true;
+            }
+            let roots = roots_by_instruction
+                .entry(check.instruction_index)
+                .or_insert_with(|| {
+                    let mut pending = instruction
+                        .parameters
+                        .iter()
+                        .filter_map(|parameter| {
+                            if let CircuitParameter::Scalar(root) = parameter {
+                                Some(*root)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    let mut roots = HashSet::new();
+                    while let Some(root) = pending.pop() {
+                        if roots.insert(root)
+                            && let Some(CircuitScalarNode::Apply {
+                                opcode, operands, ..
+                            }) = self.scalar_node(root)
+                            && opcode != "classical.select"
+                        {
+                            pending.extend(operands.iter().copied());
+                        }
+                    }
+                    roots
+                });
+            !roots.contains(&check.root)
+        });
+        scalar_checks.into_boxed_slice()
+    }
+
+    fn retain_unconsumed_gate_checks(&mut self, check_start: usize, instruction_start: usize) {
+        let checks = self.take_unconsumed_gate_checks(check_start, instruction_start);
+        self.scalar_checks
+            .extend(checks.into_vec().into_iter().map(|mut check| {
+                check.instruction_index += instruction_start;
+                check
+            }));
+    }
+
+    fn hoist_entry_checks(
+        &mut self,
+        checks: Box<[CircuitScalarCheck]>,
+        instruction_start: usize,
+        measurement_prefix: u64,
+        call_prefix: u64,
+    ) -> Box<[CircuitScalarCheck]> {
+        checks
+            .into_vec()
+            .into_iter()
+            .filter(|check| {
+                if check.instruction_index == 0
+                    && scalar_available_at_branch_entry(
+                        check.root,
+                        &self.scalars,
+                        measurement_prefix,
+                        call_prefix,
+                    )
+                {
+                    self.scalar_checks.push(CircuitScalarCheck {
+                        instruction_index: instruction_start,
+                        root: check.root,
+                    });
+                    false
+                } else {
+                    true
+                }
             })
-            .collect()
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
     }
 
     fn emit_function(
@@ -2506,229 +2318,6 @@ impl StaticLowerer<'_> {
         Ok(flow)
     }
 
-    fn take_scalar_checks(
-        &mut self,
-        check_start: usize,
-        instruction_start: usize,
-    ) -> Box<[CircuitScalarCheck]> {
-        let mut checks = self.scalar_checks.split_off(check_start);
-        for check in &mut checks {
-            check.instruction_index -= instruction_start;
-        }
-        checks.into_boxed_slice()
-    }
-
-    fn take_unconsumed_gate_checks(
-        &mut self,
-        check_start: usize,
-        instruction_start: usize,
-    ) -> Box<[CircuitScalarCheck]> {
-        let mut scalar_checks = self
-            .take_scalar_checks(check_start, instruction_start)
-            .into_vec();
-        let mut roots_by_instruction = HashMap::<usize, HashSet<CircuitScalarId>>::new();
-        scalar_checks.retain(|check| {
-            let Some(instruction) = self
-                .instructions
-                .get(instruction_start + check.instruction_index)
-            else {
-                return true;
-            };
-            if QuantumOpcode::parse_name(&instruction.opcode).is_none()
-                || self
-                    .scalar_node(check.root)
-                    .is_some_and(|node| node.scalar_type() == CircuitScalarType::Bool)
-            {
-                return true;
-            }
-            let roots = roots_by_instruction
-                .entry(check.instruction_index)
-                .or_insert_with(|| {
-                    let mut pending = instruction
-                        .parameters
-                        .iter()
-                        .filter_map(|parameter| {
-                            if let CircuitParameter::Scalar(root) = parameter {
-                                Some(*root)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    let mut roots = HashSet::new();
-                    while let Some(root) = pending.pop() {
-                        if roots.insert(root)
-                            && let Some(CircuitScalarNode::Apply {
-                                opcode, operands, ..
-                            }) = self.scalar_node(root)
-                            && opcode != "classical.select"
-                        {
-                            pending.extend(operands.iter().copied());
-                        }
-                    }
-                    roots
-                });
-            !roots.contains(&check.root)
-        });
-        scalar_checks.into_boxed_slice()
-    }
-
-    fn retain_unconsumed_gate_checks(&mut self, check_start: usize, instruction_start: usize) {
-        let checks = self.take_unconsumed_gate_checks(check_start, instruction_start);
-        self.scalar_checks
-            .extend(checks.into_vec().into_iter().map(|mut check| {
-                check.instruction_index += instruction_start;
-                check
-            }));
-    }
-
-    fn hoist_entry_checks(
-        &mut self,
-        checks: Box<[CircuitScalarCheck]>,
-        instruction_start: usize,
-        measurement_prefix: u64,
-        call_prefix: u64,
-    ) -> Box<[CircuitScalarCheck]> {
-        checks
-            .into_vec()
-            .into_iter()
-            .filter(|check| {
-                if check.instruction_index == 0
-                    && scalar_available_at_branch_entry(
-                        check.root,
-                        &self.scalars,
-                        measurement_prefix,
-                        call_prefix,
-                    )
-                {
-                    self.scalar_checks.push(CircuitScalarCheck {
-                        instruction_index: instruction_start,
-                        root: check.root,
-                    });
-                    false
-                } else {
-                    true
-                }
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice()
-    }
-
-    fn guard_instructions(
-        &mut self,
-        start: usize,
-        check_start: usize,
-        condition: CircuitScalarId,
-        measurement_prefix: u64,
-        call_prefix: u64,
-    ) -> Result<(), StaticCircuitError> {
-        if (self.instructions.len() == start && self.scalar_checks.len() == check_start)
-            || matches!(
-                self.scalar_node(condition),
-                Some(CircuitScalarNode::Bool(true))
-            )
-        {
-            return Ok(());
-        }
-        let instructions = self.instructions.split_off(start);
-        let mut scalar_checks = self.take_scalar_checks(check_start, start);
-        for check in &mut scalar_checks {
-            let node = match self
-                .scalar_node(check.root)
-                .map(CircuitScalarNode::scalar_type)
-            {
-                Some(CircuitScalarType::Bool) => CircuitScalarNode::Bool(false),
-                Some(CircuitScalarType::Int) => CircuitScalarNode::Int(0),
-                Some(CircuitScalarType::Real) => CircuitScalarNode::RealBits(0.0_f64.to_bits()),
-                None => {
-                    return Err(StaticCircuitError::Missing(
-                        "guarded scalar check".to_owned(),
-                    ));
-                }
-            };
-            let neutral = self.intern_scalar(node)?;
-            check.root = self.select_scalar(condition, check.root, neutral)?;
-        }
-        let scalar_checks =
-            self.hoist_entry_checks(scalar_checks, start, measurement_prefix, call_prefix);
-        if instructions.is_empty() && scalar_checks.is_empty() {
-            return Ok(());
-        }
-        let mut returns = Vec::new();
-        collect_runtime_returns(&instructions, &mut returns);
-        let (exit_checks, scalar_checks): (Vec<_>, Vec<_>) = scalar_checks
-            .into_vec()
-            .into_iter()
-            .partition(|check| returns.is_empty() && check.instruction_index == instructions.len());
-        let scalar_checks = scalar_checks.into_boxed_slice();
-        if self.instruction_count >= MAX_STATIC_CIRCUIT_INSTRUCTIONS {
-            return Err(StaticCircuitError::Unsupported(format!(
-                "more than {MAX_STATIC_CIRCUIT_INSTRUCTIONS} circuit instructions"
-            )));
-        }
-        self.instruction_count += 1;
-        self.instructions.push(StaticInstruction {
-            opcode: "if".to_owned(),
-            qubits: Box::new([]),
-            parameters: Box::new([]),
-            controls: Box::new([]),
-            condition: Some(condition),
-            regions: vec![
-                StaticBlock {
-                    scalar_checks,
-                    instructions: instructions.into_boxed_slice(),
-                    return_value: None,
-                },
-                StaticBlock {
-                    scalar_checks: Box::new([]),
-                    instructions: Box::new([]),
-                    return_value: None,
-                },
-            ]
-            .into_boxed_slice(),
-        });
-        self.scalar_checks
-            .extend(exit_checks.into_iter().map(|mut check| {
-                check.instruction_index = self.instructions.len();
-                check
-            }));
-        Ok(())
-    }
-
-    fn select_scalar(
-        &mut self,
-        condition: CircuitScalarId,
-        when_true: CircuitScalarId,
-        when_false: CircuitScalarId,
-    ) -> Result<CircuitScalarId, StaticCircuitError> {
-        let value = self.merge_dynamic_if_value(
-            condition,
-            &CircuitValue::Scalar(when_true),
-            &CircuitValue::Scalar(when_false),
-        )?;
-        Self::scalar_value_identifier(&value, "loop predicate")
-    }
-
-    fn record_expanded_loop_exit(&mut self, flow: &Flow) -> Result<(), StaticCircuitError> {
-        if !matches!(flow.kind.as_str(), "break" | "continue") {
-            return Ok(());
-        }
-        let Some(mut frame) = self.expanded_loops.pop() else {
-            return Err(StaticCircuitError::Missing(
-                "expanded loop exit scope".to_owned(),
-            ));
-        };
-        let inactive = self.intern_scalar(CircuitScalarNode::Bool(false))?;
-        frame.exit_values =
-            self.merge_dynamic_if_values(frame.continuing, &flow.values, &frame.exit_values)?;
-        if flow.kind == "break" {
-            frame.running = self.select_scalar(frame.continuing, inactive, frame.running)?;
-        }
-        frame.continuing = inactive;
-        self.expanded_loops.push(frame);
-        Ok(())
-    }
-
     fn retain_coherent_region(
         &mut self,
         start: usize,
@@ -2778,62 +2367,6 @@ impl StaticLowerer<'_> {
         let instruction = self.instructions.last_mut().expect("region was inserted");
         instruction.controls = controls.into_boxed_slice();
         Ok(())
-    }
-
-    fn emit_retained_callable(
-        &mut self,
-        callee: &wire::FunctionProto,
-        arguments: &[CircuitValue],
-        mut frame: CircuitCallFrame,
-    ) -> Result<Flow, StaticCircuitError> {
-        self.bind_integer_arguments(&mut frame, callee, arguments)?;
-        let callee_name = callee.symbol.as_str();
-        if !self
-            .lowering
-            .capabilities
-            .contains(RealizationCapabilities::COHERENT_REGIONS)
-        {
-            return self.emit_function(callee, arguments, frame);
-        }
-        let cache_key = self.call_cache_key(callee_name, arguments, &frame.dimensions);
-        if let Some((key, wires)) = &cache_key
-            && let Some(entry) = self.call_cache.get(key).cloned()
-        {
-            return self.replay_cached_call(&entry, wires);
-        }
-        let start_wire = self.next_wire;
-        let start_measurement = self.next_measurement;
-        let start_workspace = self.schoolbook_workspace.len();
-        let controls = std::mem::take(&mut self.controls);
-        let start = self.instructions.len();
-        let check_start = self.scalar_checks.len();
-        let result = self.emit_function(callee, arguments, frame);
-        let flow = result?;
-        self.retain_unconsumed_gate_checks(check_start, start);
-        if coherent_instructions(&self.instructions[start..]) {
-            if contains_structured_loop(&self.instructions[start..])
-                || self.scalar_checks.len() != check_start
-            {
-                distribute_controls(&mut self.instructions[start..], &controls)?;
-            } else if !self.instructions[start..].is_empty() {
-                let label = named_call_label(callee_name).unwrap_or_else(|| callee_name.to_owned());
-                self.retain_coherent_region(start, &label, controls.clone())?;
-            }
-        } else if !controls.is_empty() {
-            return Err(StaticCircuitError::Unsupported(
-                "nonunitary controlled callable".to_owned(),
-            ));
-        }
-        self.controls = controls;
-        if self.next_wire.checked_sub(start_wire)
-            == u64::try_from(self.schoolbook_workspace.len() - start_workspace).ok()
-            && self.next_measurement == start_measurement
-            && self.scalar_checks.len() == check_start
-            && let Some((key, wires)) = cache_key
-        {
-            self.cache_call(key, &wires, start, &flow);
-        }
-        Ok(flow)
     }
 
     fn emit_operation(
@@ -3010,7 +2543,7 @@ impl StaticLowerer<'_> {
                 self.coherent_partitions
                     .insert(wires.clone().into_boxed_slice(), widths.into_boxed_slice());
             }
-            return Ok(vec![CircuitValue::Wires(wires.into_boxed_slice())]);
+            return Ok(vec![CircuitValue::Wires(wires.into())]);
         }
         if let (CircuitValue::Wires(source_wires), Some(arity)) =
             (source, product_of_quantum_arity(target_type))
@@ -3034,7 +2567,7 @@ impl StaticLowerer<'_> {
                         StaticCircuitError::Missing("qcore.reshape partition width".to_owned())
                     })?;
                     offset = end;
-                    Ok(CircuitValue::Wires(part.to_vec().into_boxed_slice()))
+                    Ok(CircuitValue::Wires(part.into()))
                 })
                 .collect::<Result<Vec<_>, StaticCircuitError>>()?;
             if offset == source_wires.len() {
@@ -3159,14 +2692,14 @@ impl StaticLowerer<'_> {
         {
             self.push_instruction(
                 "xor_oracle",
-                source_wires.iter().chain(target_wires).copied(),
+                source_wires.iter().chain(target_wires.iter()).copied(),
                 [CircuitParameter::BooleanPlan(plan.clone())],
             )?;
             return Ok(vec![CircuitValue::Aggregate(
                 vec![source.clone(), target.clone()].into_boxed_slice(),
             )]);
         }
-        for (output, target_wire) in plan.outputs().iter().zip(target_wires) {
+        for (output, target_wire) in plan.outputs().iter().zip(target_wires.iter()) {
             for monomial in output.monomials() {
                 let controls = monomial
                     .variables()
@@ -3402,1891 +2935,6 @@ impl StaticLowerer<'_> {
         result
     }
 
-    fn charge_aggregate_projection(&mut self, items: usize) -> Result<(), StaticCircuitError> {
-        self.aggregate_projection_work = self
-            .aggregate_projection_work
-            .checked_add(items)
-            .ok_or(StaticCircuitError::Overflow)?;
-        if self.aggregate_projection_work > MAX_STATIC_CIRCUIT_INSTRUCTIONS {
-            return Err(StaticCircuitError::Unsupported(
-                "aggregate projection exceeds its total work budget".to_owned(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn collection_extent(&self, source: &CircuitValue) -> Result<usize, StaticCircuitError> {
-        match source {
-            CircuitValue::Aggregate(values) => Ok(values.len()),
-            CircuitValue::Parameter { type_id, .. }
-                if let Some(extent) =
-                    ParameterType::array_extent(&self.parameter_types, *type_id) =>
-            {
-                usize::try_from(extent).map_err(|_| StaticCircuitError::Overflow)
-            }
-            _ => Err(StaticCircuitError::Unsupported(
-                "classical collection projection".to_owned(),
-            )),
-        }
-    }
-
-    fn collection_element(
-        &mut self,
-        source: &CircuitValue,
-        index: usize,
-    ) -> Result<CircuitValue, StaticCircuitError> {
-        match source {
-            CircuitValue::Aggregate(values) => values
-                .get(index)
-                .cloned()
-                .ok_or(StaticCircuitError::Overflow),
-            CircuitValue::Parameter {
-                name,
-                path,
-                type_id,
-            } => self.project_parameter(name, path, *type_id, index),
-            _ => Err(StaticCircuitError::Unsupported(
-                "classical collection projection".to_owned(),
-            )),
-        }
-    }
-
-    fn emit_classical_slice(
-        &mut self,
-        operation: &wire::OperationProto,
-        operands: &[CircuitValue],
-    ) -> Result<Vec<CircuitValue>, StaticCircuitError> {
-        use crate::core::slice_shape::{SliceBound, operation_bounds};
-        let source = operands
-            .first()
-            .ok_or_else(|| StaticCircuitError::Missing("slice source".to_owned()))?;
-        let descriptors = operation_bounds(operation).map_err(StaticCircuitError::Missing)?;
-        let mut supplied = operands.iter().skip(1);
-        let mut bounds = Vec::new();
-        for descriptor in descriptors {
-            if descriptor == SliceBound::Omitted {
-                bounds.push(None);
-            } else {
-                let value = supplied
-                    .next()
-                    .and_then(|v| self.static_int(v))
-                    .ok_or(StaticCircuitError::DynamicClassicalAggregateIndex)?;
-                bounds.push(Some(BigInt::from(value)));
-            }
-        }
-        let positions = static_values::normalize_aggregate_slice(
-            self.collection_extent(source)?,
-            bounds[0].as_ref(),
-            bounds[1].as_ref(),
-            bounds[2].as_ref(),
-        )
-        .map_err(|e| StaticCircuitError::Unsupported(e.to_string()))?;
-        self.charge_aggregate_projection(positions.len())?;
-        let values = positions
-            .iter()
-            .map(|i| self.collection_element(source, *i))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(vec![CircuitValue::Aggregate(values.into_boxed_slice())])
-    }
-
-    fn emit_classical_update(
-        &mut self,
-        operands: &[CircuitValue],
-    ) -> Result<Vec<CircuitValue>, StaticCircuitError> {
-        let [source, index, replacement] = operands else {
-            return Err(StaticCircuitError::Missing("update operands".to_owned()));
-        };
-        let extent = self.collection_extent(source)?;
-        if extent > static_values::MAX_AGGREGATE_SLICE_ITEMS {
-            return Err(StaticCircuitError::Unsupported(
-                "aggregate update exceeds its item budget".to_owned(),
-            ));
-        }
-        let index = self
-            .static_int(index)
-            .ok_or(StaticCircuitError::DynamicClassicalAggregateIndex)?;
-        let position =
-            normalize_aggregate_index(extent, &BigInt::from(index)).ok_or_else(|| {
-                StaticCircuitError::InvalidSelector(
-                    "aggregate update index is out of bounds".to_owned(),
-                )
-            })?;
-        self.charge_aggregate_projection(extent)?;
-        let mut values = Vec::with_capacity(extent);
-        for i in 0..extent {
-            values.push(if i == position {
-                replacement.clone()
-            } else {
-                self.collection_element(source, i)?
-            });
-        }
-        Ok(vec![CircuitValue::Aggregate(values.into_boxed_slice())])
-    }
-
-    fn emit_parameter_index(
-        &mut self,
-        operation: &wire::OperationProto,
-        operands: &[CircuitValue],
-    ) -> Result<Vec<CircuitValue>, StaticCircuitError> {
-        let [parameter, selector] = operands else {
-            return Err(StaticCircuitError::Missing(
-                "classical.index operand ABI".to_owned(),
-            ));
-        };
-        let Some(index) = self.static_int(selector) else {
-            let index = Self::scalar_value_identifier(selector, "classical.index")?;
-            if !scalar_depends_on_current_shot(index, &self.scalars) {
-                return Err(StaticCircuitError::DynamicClassicalAggregateIndex);
-            }
-            let extent = self.collection_extent(parameter)?;
-            self.charge_aggregate_projection(extent)?;
-            let mut elements = Vec::with_capacity(extent);
-            for position in 0..extent {
-                let element = self.collection_element(parameter, position)?;
-                elements.push(Self::scalar_value_identifier(
-                    &element,
-                    "indexed scalar element",
-                )?);
-            }
-            let scalar_type = operation
-                .results
-                .first()
-                .and_then(|result| result.r#type.as_ref())
-                .and_then(circuit_scalar_type)
-                .ok_or_else(|| {
-                    StaticCircuitError::Unsupported("indexed aggregate result".into())
-                })?;
-            return Ok(vec![CircuitValue::Scalar(self.intern_scalar(
-                CircuitScalarNode::Indexed {
-                    index,
-                    elements: elements.into_boxed_slice(),
-                    scalar_type,
-                },
-            )?)]);
-        };
-        match parameter {
-            CircuitValue::Aggregate(values) => {
-                Ok(vec![aggregate_value_at(values, index, "classical.index")?])
-            }
-            CircuitValue::Parameter {
-                name,
-                path,
-                type_id,
-            } => {
-                let position = self.parameter_position(*type_id, index)?;
-                Ok(vec![
-                    self.project_parameter(name, path, *type_id, position)?,
-                ])
-            }
-            _ => self.emit_symbolic_classical(operation, operands),
-        }
-    }
-
-    fn emit_parameter_project(
-        &mut self,
-        operation: &wire::OperationProto,
-        operands: &[CircuitValue],
-    ) -> Result<Vec<CircuitValue>, StaticCircuitError> {
-        let [source] = operands else {
-            return Err(StaticCircuitError::Missing(
-                "classical.project operand ABI".to_owned(),
-            ));
-        };
-        let position = int_attribute(operation, "position").ok_or_else(|| {
-            StaticCircuitError::Missing("parameter projection position".to_owned())
-        })?;
-        match source {
-            CircuitValue::Aggregate(values) => Ok(vec![aggregate_value_at(
-                values,
-                position,
-                "classical.project",
-            )?]),
-            CircuitValue::Parameter {
-                name,
-                path,
-                type_id,
-            } => {
-                let position = self.parameter_position(*type_id, position)?;
-                Ok(vec![
-                    self.project_parameter(name, path, *type_id, position)?,
-                ])
-            }
-            _ => self.emit_symbolic_classical(operation, operands),
-        }
-    }
-
-    fn parameter_position(&self, type_id: TypeId, index: i64) -> Result<usize, StaticCircuitError> {
-        let extent = match ParameterType::of(&self.parameter_types, type_id)? {
-            Some(ParameterType::Array(extent)) => {
-                usize::try_from(extent).map_err(|_| StaticCircuitError::Overflow)?
-            }
-            Some(ParameterType::Product(extent)) => extent,
-            Some(ParameterType::Record(fields)) => fields.len(),
-            _ => {
-                return Err(StaticCircuitError::Missing(
-                    "aggregate parameter type".to_owned(),
-                ));
-            }
-        };
-        normalize_aggregate_index(extent, &BigInt::from(index)).ok_or_else(|| {
-            StaticCircuitError::InvalidSelector(format!(
-                "parameter index {index} is outside extent {extent}"
-            ))
-        })
-    }
-
-    fn project_parameter(
-        &mut self,
-        name: &str,
-        path: &[CircuitParameterPath],
-        type_id: TypeId,
-        position: usize,
-    ) -> Result<CircuitValue, StaticCircuitError> {
-        let types = &mut self.parameter_types;
-        let (component, element) = match ParameterType::of(types, type_id)? {
-            Some(ParameterType::Array(_)) => (
-                CircuitParameterPath::Index(position as u64),
-                types.sequence_element(type_id),
-            ),
-            Some(ParameterType::Product(_)) => (
-                CircuitParameterPath::Index(position as u64),
-                types.aggregate_element_at(type_id, position),
-            ),
-            Some(ParameterType::Record(fields)) => {
-                let (field, _) = fields
-                    .get(position)
-                    .ok_or_else(|| StaticCircuitError::Missing("record field name".to_owned()))?;
-                (
-                    CircuitParameterPath::Field(field.clone()),
-                    types.aggregate_element_at(type_id, position),
-                )
-            }
-            _ => {
-                return Err(StaticCircuitError::Missing(
-                    "aggregate parameter type".to_owned(),
-                ));
-            }
-        };
-        let element = element
-            .map_err(StaticCircuitError::Missing)?
-            .ok_or_else(|| StaticCircuitError::Missing("projected parameter element".to_owned()))?;
-        let mut projected_path = Vec::with_capacity(path.len() + 1);
-        projected_path.extend_from_slice(path);
-        projected_path.push(component);
-        self.parameter_value(name.to_owned(), projected_path.into_boxed_slice(), element)
-    }
-
-    fn emit_symbolic_classical(
-        &mut self,
-        operation: &wire::OperationProto,
-        operands: &[CircuitValue],
-    ) -> Result<Vec<CircuitValue>, StaticCircuitError> {
-        let opcode = operation.opcode.as_str();
-        let scalar_environment = operation
-            .operands
-            .iter()
-            .zip(operands)
-            .map(|(operand, value)| (*operand, self.static_value(value)))
-            .collect::<HashMap<_, _>>();
-        let static_result = self.evaluate_static_classical(operation, &scalar_environment)?;
-        if let Some(value) = static_result.as_ref().and_then(StaticValue::scalar) {
-            let node = match value {
-                StaticScalar::Bool(value) => CircuitScalarNode::Bool(value),
-                StaticScalar::Int(value) => CircuitScalarNode::Int(value),
-                StaticScalar::RealBits(value) => CircuitScalarNode::RealBits(value),
-            };
-            return Ok(vec![CircuitValue::Scalar(self.intern_scalar(node)?)]);
-        }
-        if requires_launch_scalar_evaluation(operation)
-            && self.measurement_guards.is_empty()
-            && operation
-                .results
-                .first()
-                .and_then(|result| result.r#type.as_ref())
-                .is_some_and(|result| {
-                    result.kind() == wire::type_proto::Kind::Staged && result.name == "Param"
-                })
-        {
-            let reason = if opcode == "classical.sqrt" {
-                "sqrt operands for native domain validation"
-            } else if string_attribute(operation, "target") == Some("Bit") {
-                "integer preparation for native binary validation"
-            } else {
-                "Real cast operands for native numeric conversion"
-            };
-            return Err(StaticCircuitError::LaunchMaterialization(reason.to_owned()));
-        }
-        let result_type = operation
-            .results
-            .first()
-            .and_then(|result| result.r#type.as_ref())
-            .and_then(circuit_scalar_type);
-        if result_type.is_none()
-            && let Some(value) = &static_result
-        {
-            return Ok(vec![self.static_value_to_circuit(value)?]);
-        }
-        let scalar_operands = operands
-            .iter()
-            .map(|value| Self::scalar_value_identifier(value, opcode))
-            .collect::<Result<Vec<_>, _>>();
-        if scalar_operands.is_err()
-            && let Some(value) = &static_result
-        {
-            return Ok(vec![self.static_value_to_circuit(value)?]);
-        }
-        let scalar_operands = scalar_operands?;
-        let result_type = result_type.ok_or_else(|| {
-            StaticCircuitError::Missing(format!("scalar result type for {opcode:?}"))
-        })?;
-        let identifier = self.intern_scalar(CircuitScalarNode::Apply {
-            opcode: opcode.to_owned(),
-            result_type,
-            attributes: circuit_scalar_attributes(operation)?,
-            operands: scalar_operands.into_boxed_slice(),
-        })?;
-        if let Some(value) = static_result {
-            self.known_scalars.insert(identifier, value);
-        }
-        if result_type != CircuitScalarType::Bool
-            || (opcode == "classical.cast" && string_attribute(operation, "target") == Some("Bit"))
-            || matches!(opcode, "classical.index" | "classical.map_get")
-        {
-            let neutral = self.intern_scalar(match result_type {
-                CircuitScalarType::Real => CircuitScalarNode::RealBits(0.0_f64.to_bits()),
-                CircuitScalarType::Int => CircuitScalarNode::Int(0),
-                CircuitScalarType::Bool => CircuitScalarNode::Bool(false),
-            })?;
-            let mut root = identifier;
-            for (condition, when_true) in self.measurement_guards.clone().into_iter().rev() {
-                root = if when_true {
-                    self.select_scalar(condition, root, neutral)?
-                } else {
-                    self.select_scalar(condition, neutral, root)?
-                };
-            }
-            self.scalar_checks.push(CircuitScalarCheck {
-                instruction_index: self.instructions.len(),
-                root,
-            });
-        }
-        Ok(vec![CircuitValue::Scalar(identifier)])
-    }
-
-    fn evaluate_static_classical(
-        &self,
-        operation: &wire::OperationProto,
-        environment: &HashMap<u64, Option<StaticValue>>,
-    ) -> Result<Option<StaticValue>, StaticCircuitError> {
-        // Successful concrete evaluation is safe even on an untaken path and
-        // keeps dependent shapes static. Leave undefined or excessive evaluations
-        // to the native lazy evaluator so their guards still control failure.
-        if !self.measurement_guards.is_empty() {
-            return Ok(static_values::evaluate_value(operation, environment));
-        }
-        if operation.opcode == "classical.map_get" || requires_launch_scalar_evaluation(operation) {
-            static_values::evaluate_value_checked(operation, environment).map_err(|error| {
-                let reason = match error {
-                    NumericEvaluationError::Undefined(reason)
-                    | NumericEvaluationError::Limit(reason) => reason,
-                };
-                StaticCircuitError::Unsupported(reason.to_owned())
-            })
-        } else {
-            Ok(static_values::evaluate_value(operation, environment))
-        }
-    }
-
-    fn scalar_value_identifier(
-        value: &CircuitValue,
-        opcode: &str,
-    ) -> Result<CircuitScalarId, StaticCircuitError> {
-        match value {
-            CircuitValue::Scalar(identifier) => Ok(*identifier),
-            _ => Err(StaticCircuitError::Unsupported(format!(
-                "non-scalar symbolic classical operation {opcode:?}"
-            ))),
-        }
-    }
-
-    fn emit_call(
-        &mut self,
-        operation: &wire::OperationProto,
-        operands: &[CircuitValue],
-    ) -> Result<Vec<CircuitValue>, StaticCircuitError> {
-        let callee_name = string_attribute(operation, "callee")
-            .ok_or_else(|| StaticCircuitError::Missing("callee".to_owned()))?;
-        let callee = self
-            .functions
-            .get(callee_name)
-            .copied()
-            .ok_or_else(|| StaticCircuitError::Missing(format!("callable {callee_name:?}")))?;
-        let start = self.instructions.len();
-        let check_start = self.scalar_checks.len();
-        let flow =
-            self.emit_retained_callable(callee, operands, self.callee_frame(operation, callee)?)?;
-        if flow.kind != "return" {
-            return Err(StaticCircuitError::Missing(format!(
-                "return terminator in {callee_name:?}"
-            )));
-        }
-        let instructions = self.instructions.split_off(start);
-        let scalar_checks = self.take_scalar_checks(check_start, start);
-        let mut runtime_returns = Vec::new();
-        collect_runtime_returns(&instructions, &mut runtime_returns);
-        if runtime_returns.is_empty() {
-            if let Some(label) = named_call_label(callee_name).filter(|_| {
-                self.lowering.capabilities.supports_named_call()
-                    && !self
-                        .lowering
-                        .capabilities
-                        .contains(RealizationCapabilities::COHERENT_REGIONS)
-            }) {
-                if self.instruction_count >= MAX_STATIC_CIRCUIT_INSTRUCTIONS {
-                    return Err(StaticCircuitError::Unsupported(format!(
-                        "more than {MAX_STATIC_CIRCUIT_INSTRUCTIONS} circuit instructions"
-                    )));
-                }
-                self.instruction_count += 1;
-                let mut qubits = std::collections::BTreeSet::new();
-                collect_instruction_wires(&instructions, &mut qubits);
-
-                self.instructions.push(StaticInstruction {
-                    opcode: format!("box:{label}"),
-                    qubits: qubits.into_iter().collect::<Vec<_>>().into_boxed_slice(),
-                    parameters: Box::new([]),
-                    controls: Box::new([]),
-                    condition: None,
-                    regions: vec![StaticBlock {
-                        scalar_checks,
-                        instructions: instructions.into_boxed_slice(),
-                        return_value: None,
-                    }]
-                    .into_boxed_slice(),
-                });
-                return Ok(flow.values);
-            }
-            self.scalar_checks
-                .extend(scalar_checks.into_vec().into_iter().map(|mut check| {
-                    check.instruction_index += start;
-                    check
-                }));
-            self.instructions.extend(instructions);
-            return Ok(flow.values);
-        }
-        let result = self.operation_result_type(operation)?;
-        let result_type = result.as_ref();
-        let [normal_value] = flow.values.as_slice() else {
-            return Err(StaticCircuitError::Unsupported(
-                "runtime call result ABI".to_owned(),
-            ));
-        };
-        let normal_result = retain_result_value(normal_value, result_type).ok_or_else(|| {
-            StaticCircuitError::Unsupported("runtime call result type".to_owned())
-        })?;
-        for runtime_return in runtime_returns {
-            if !runtime_results_compatible(&normal_result, runtime_return, &self.scalars) {
-                return Err(StaticCircuitError::Unsupported(
-                    "runtime call return alternatives".to_owned(),
-                ));
-            }
-        }
-        let mut parameters = Vec::new();
-        let value = self.runtime_call_value(normal_value, &mut parameters)?;
-        if self.instruction_count >= MAX_STATIC_CIRCUIT_INSTRUCTIONS {
-            return Err(StaticCircuitError::Unsupported(format!(
-                "more than {MAX_STATIC_CIRCUIT_INSTRUCTIONS} circuit instructions"
-            )));
-        }
-        self.instruction_count += 1;
-        self.instructions.push(StaticInstruction {
-            opcode: "call".to_owned(),
-            qubits: Box::new([]),
-            parameters: parameters.into_boxed_slice(),
-            controls: Box::new([]),
-            condition: None,
-            regions: vec![StaticBlock {
-                scalar_checks,
-                instructions: instructions.into_boxed_slice(),
-                return_value: Some(normal_result),
-            }]
-            .into_boxed_slice(),
-        });
-        Ok(vec![value])
-    }
-
-    fn runtime_call_value(
-        &mut self,
-        value: &CircuitValue,
-        parameters: &mut Vec<CircuitParameter>,
-    ) -> Result<CircuitValue, StaticCircuitError> {
-        match value {
-            CircuitValue::Scalar(identifier) => {
-                let scalar_type = self
-                    .scalar_node(*identifier)
-                    .map(CircuitScalarNode::scalar_type)
-                    .ok_or_else(|| StaticCircuitError::Missing("call result scalar".to_owned()))?;
-                let index = self.next_call_value;
-                self.next_call_value = self
-                    .next_call_value
-                    .checked_add(1)
-                    .ok_or(StaticCircuitError::Overflow)?;
-                parameters.push(CircuitParameter::CallResult {
-                    target: index,
-                    scalar_type,
-                });
-                Ok(CircuitValue::Scalar(self.intern_scalar(
-                    CircuitScalarNode::CallValue { index, scalar_type },
-                )?))
-            }
-            CircuitValue::Portable(value) => Ok(CircuitValue::Portable(value.clone())),
-            CircuitValue::Aggregate(values) => Ok(CircuitValue::Aggregate(
-                values
-                    .iter()
-                    .map(|value| self.runtime_call_value(value, parameters))
-                    .collect::<Result<Vec<_>, _>>()?
-                    .into_boxed_slice(),
-            )),
-            CircuitValue::Unit => Ok(CircuitValue::Unit),
-            CircuitValue::Wires(wires) => Ok(CircuitValue::Wires(wires.clone())),
-            CircuitValue::Hamiltonian(_) | CircuitValue::Parameter { .. } => Err(
-                StaticCircuitError::Unsupported("runtime call result type".to_owned()),
-            ),
-        }
-    }
-
-    fn emit_control_call(
-        &mut self,
-        operation: &wire::OperationProto,
-        operands: &[CircuitValue],
-    ) -> Result<Vec<CircuitValue>, StaticCircuitError> {
-        let callee_name = string_attribute(operation, "callee")
-            .ok_or_else(|| StaticCircuitError::Missing("controlled callee".to_owned()))?;
-        let callee = self
-            .functions
-            .get(callee_name)
-            .copied()
-            .ok_or_else(|| StaticCircuitError::Missing(format!("callable {callee_name:?}")))?;
-        let offset = operands
-            .len()
-            .checked_sub(callee.parameters.len())
-            .filter(|offset| matches!(offset, 1 | 2))
-            .ok_or_else(|| {
-                StaticCircuitError::Missing("controlled callable argument ABI".to_owned())
-            })?;
-        let all_controls = require_wires(operands.first(), "qcore.control_call")?;
-        let selected_controls = if offset == 2 {
-            let component = operands
-                .get(1)
-                .and_then(|value| self.static_int(value))
-                .ok_or_else(|| {
-                    StaticCircuitError::Unsupported("dynamic controlled-call component".to_owned())
-                })?;
-            vec![wire_at(
-                all_controls,
-                component,
-                "controlled-call component",
-            )?]
-        } else {
-            all_controls.to_vec()
-        };
-        let control_state = attribute(operation, "control_state")
-            .and_then(ControlState::decode)
-            .ok_or_else(|| StaticCircuitError::Missing("controlled basis state".to_owned()))?;
-        let result = self.emit_controlled_callee(
-            operation,
-            callee,
-            &selected_controls,
-            &control_state,
-            &operands[offset..],
-        )?;
-        Ok(vec![CircuitValue::Aggregate(
-            vec![CircuitValue::Wires(all_controls.into()), result].into_boxed_slice(),
-        )])
-    }
-
-    fn emit_select_call(
-        &mut self,
-        operation: &wire::OperationProto,
-        operands: &[CircuitValue],
-    ) -> Result<Vec<CircuitValue>, StaticCircuitError> {
-        let index = require_wires(operands.first(), "qcore.select_call")?;
-        let mut current = operands
-            .get(1)
-            .cloned()
-            .ok_or_else(|| StaticCircuitError::Missing("selected callable state".to_owned()))?;
-        let classical = operands.get(2..).unwrap_or_default();
-        let callees = string_tuple_attribute(operation, "callees")
-            .ok_or_else(|| StaticCircuitError::Missing("selected callable table".to_owned()))?;
-        for (control_state, callee_name) in callees.into_iter().enumerate() {
-            let callee =
-                self.functions.get(callee_name).copied().ok_or_else(|| {
-                    StaticCircuitError::Missing(format!("callable {callee_name:?}"))
-                })?;
-            let mut arguments = Vec::with_capacity(classical.len() + 1);
-            arguments.push(current);
-            arguments.extend(classical.iter().cloned());
-            current = self.emit_controlled_callee(
-                operation,
-                callee,
-                index,
-                &ControlState::exact_u64(
-                    u64::try_from(control_state).map_err(|_| StaticCircuitError::Overflow)?,
-                ),
-                &arguments,
-            )?;
-        }
-        Ok(vec![CircuitValue::Aggregate(
-            vec![CircuitValue::Wires(index.into()), current].into_boxed_slice(),
-        )])
-    }
-
-    fn emit_controlled_callee(
-        &mut self,
-        operation: &wire::OperationProto,
-        callee: &wire::FunctionProto,
-        controls: &[u64],
-        control_state: &ControlState,
-        arguments: &[CircuitValue],
-    ) -> Result<CircuitValue, StaticCircuitError> {
-        let callee_name = &callee.symbol;
-        if !control_state
-            .fits(u64::try_from(controls.len()).map_err(|_| StaticCircuitError::Overflow)?)
-        {
-            return Err(StaticCircuitError::InvalidSelector(format!(
-                "controlled basis state {control_state}"
-            )));
-        }
-        let zero_controls = controls
-            .iter()
-            .enumerate()
-            .filter_map(|(index, wire)| {
-                (!control_state.component_is_active(index)).then_some(*wire)
-            })
-            .collect::<Vec<_>>();
-        for wire in &zero_controls {
-            self.push_instruction("x", [*wire], [])?;
-        }
-        let outer_control_count = self.controls.len();
-        self.controls.extend(controls.iter().copied());
-        let flow =
-            self.emit_retained_callable(callee, arguments, self.callee_frame(operation, callee)?);
-        self.controls.truncate(outer_control_count);
-        let flow = flow?;
-        for wire in zero_controls.iter().rev() {
-            self.push_instruction("x", [*wire], [])?;
-        }
-        if flow.kind != "return" || flow.values.len() != 1 {
-            return Err(StaticCircuitError::Missing(format!(
-                "controlled return ABI for {callee_name:?}"
-            )));
-        }
-        Ok(flow
-            .values
-            .into_iter()
-            .next()
-            .expect("one controlled result was checked"))
-    }
-
-    fn emit_adjoint_call(
-        &mut self,
-        operation: &wire::OperationProto,
-        operands: &[CircuitValue],
-    ) -> Result<Vec<CircuitValue>, StaticCircuitError> {
-        let callee_name = string_attribute(operation, "callee")
-            .ok_or_else(|| StaticCircuitError::Missing("adjoint callee".to_owned()))?;
-        let callee = self
-            .functions
-            .get(callee_name)
-            .copied()
-            .ok_or_else(|| StaticCircuitError::Missing(format!("callable {callee_name:?}")))?;
-        let frame = self.callee_frame(operation, callee)?;
-        let packed = operands
-            .first()
-            .ok_or_else(|| StaticCircuitError::Missing("adjoint packed state".to_owned()))?;
-        let mut wires = Vec::new();
-        flatten_coherent_wires(packed, &mut wires)?;
-        let linear_parameters = callee
-            .parameters
-            .iter()
-            .filter(|parameter| {
-                parameter
-                    .value
-                    .as_ref()
-                    .is_some_and(|definition| definition.has_region)
-            })
-            .collect::<Vec<_>>();
-        let direct_quantum_adjoint = linear_parameters.len() == 1
-            && linear_parameters.first().is_some_and(|parameter| {
-                parameter
-                    .value
-                    .as_ref()
-                    .and_then(|definition| definition.r#type.as_ref())
-                    .is_some_and(is_top_level_quantum_type)
-            })
-            && matches!(packed, CircuitValue::Wires(_));
-        let mut wire_position = 0_usize;
-        let mut classical = operands.get(1..).unwrap_or_default().iter();
-        let arguments = callee
-            .parameters
-            .iter()
-            .map(|parameter| {
-                let definition = parameter.value.as_ref().ok_or_else(|| {
-                    StaticCircuitError::Missing(format!("parameter value in {callee_name:?}"))
-                })?;
-                if definition.has_region {
-                    if direct_quantum_adjoint {
-                        wire_position = wires.len();
-                        return Ok(packed.clone());
-                    }
-                    let parameter_type = definition.r#type.as_ref().ok_or_else(|| {
-                        StaticCircuitError::Missing(format!(
-                            "linear parameter type in {callee_name:?}"
-                        ))
-                    })?;
-                    pack_coherent_wires(
-                        frame
-                            .wire_type(&mut self.parameter_types, parameter_type)?
-                            .as_ref(),
-                        &wires,
-                        &mut wire_position,
-                    )
-                } else {
-                    classical.next().cloned().ok_or_else(|| {
-                        StaticCircuitError::Missing(format!(
-                            "classical adjoint argument in {callee_name:?}"
-                        ))
-                    })
-                }
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if wire_position != wires.len() || classical.next().is_some() {
-            return Err(StaticCircuitError::Missing(format!(
-                "adjoint argument ABI for {callee_name:?}"
-            )));
-        }
-        let instruction_start = self.instructions.len();
-        let flow = self.emit_retained_callable(callee, &arguments, frame)?;
-        if flow.kind != "return" || flow.values.len() != 1 {
-            return Err(StaticCircuitError::Missing(format!(
-                "adjoint return ABI for {callee_name:?}"
-            )));
-        }
-        let forward = self.instructions.split_off(instruction_start);
-        let inverse = forward
-            .into_iter()
-            .rev()
-            .map(|instruction| self.invert_instruction(instruction))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.instructions.extend(inverse);
-        let result = self.operation_result_type(operation)?;
-        let result_type = result.as_ref();
-        if direct_quantum_adjoint && is_top_level_quantum_type(result_type) {
-            return Ok(vec![packed.clone()]);
-        }
-        let mut result_position = 0_usize;
-        let result = pack_coherent_wires(result_type, &wires, &mut result_position)?;
-        if result_position != wires.len() {
-            return Err(StaticCircuitError::Missing(
-                "adjoint result width equation".to_owned(),
-            ));
-        }
-        Ok(vec![result])
-    }
-
-    fn emit_adjoint(
-        &mut self,
-        operation: &wire::OperationProto,
-        operands: &[CircuitValue],
-    ) -> Result<Vec<CircuitValue>, StaticCircuitError> {
-        let original = string_attribute(operation, "original")
-            .ok_or_else(|| StaticCircuitError::Missing("adjoint original".to_owned()))?;
-        if matches!(original, "qcore.control_call" | "qcore.select_call") {
-            self.emit_coherent_adjoint(operation, operands, original)?;
-            return operands
-                .first()
-                .cloned()
-                .map(|value| vec![value])
-                .ok_or_else(|| StaticCircuitError::Missing("adjoint state".to_owned()));
-        }
-        let synthetic = adjoint_original_operation(operation, original)?;
-        if matches!(
-            original,
-            "qcore.phase_by" | "qcore.xor_by" | "qcore.permute_by"
-        ) {
-            return if original == "qcore.phase_by" {
-                self.emit_phase_by(&synthetic, operands)
-            } else if original == "qcore.permute_by" {
-                self.emit_permute_by(&synthetic, operands, true)
-            } else {
-                self.emit_xor_by(&synthetic, operands)
-            };
-        }
-        let instruction_start = self.instructions.len();
-        let results = self.emit_quantum(&synthetic, operands)?;
-        let forward = self.instructions.split_off(instruction_start);
-        let inverse = forward
-            .into_iter()
-            .rev()
-            .map(|instruction| self.invert_instruction(instruction))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.instructions.extend(inverse);
-        Ok(results)
-    }
-
-    fn emit_coherent_adjoint(
-        &mut self,
-        operation: &wire::OperationProto,
-        operands: &[CircuitValue],
-        original: &str,
-    ) -> Result<(), StaticCircuitError> {
-        let parts = match operands.first() {
-            Some(CircuitValue::Aggregate(parts)) if parts.len() == 2 => parts,
-            _ => {
-                return Err(StaticCircuitError::Missing(
-                    "coherent adjoint packed state".to_owned(),
-                ));
-            }
-        };
-        let selector = require_wires(parts.first(), original)?;
-        let target = parts
-            .get(1)
-            .cloned()
-            .ok_or_else(|| StaticCircuitError::Missing("coherent adjoint target".to_owned()))?;
-        let classical = operands.get(1..).unwrap_or_default();
-        if original == "qcore.control_call" {
-            let callee_name = mapping_string_attribute(operation, "original_attributes", "callee")
-                .ok_or_else(|| {
-                    StaticCircuitError::Missing("controlled adjoint callee".to_owned())
-                })?;
-            let callee =
-                self.functions.get(callee_name).copied().ok_or_else(|| {
-                    StaticCircuitError::Missing(format!("callable {callee_name:?}"))
-                })?;
-            let offset = classical
-                .len()
-                .checked_add(2)
-                .and_then(|count| count.checked_sub(callee.parameters.len()))
-                .filter(|offset| matches!(offset, 1 | 2))
-                .ok_or_else(|| {
-                    StaticCircuitError::Missing("controlled adjoint argument ABI".to_owned())
-                })?;
-            let selected = if offset == 2 {
-                let component = classical
-                    .first()
-                    .and_then(|value| self.static_int(value))
-                    .ok_or_else(|| {
-                        StaticCircuitError::Unsupported(
-                            "dynamic controlled-adjoint component".to_owned(),
-                        )
-                    })?;
-                vec![wire_at(
-                    selector,
-                    component,
-                    "controlled-adjoint component",
-                )?]
-            } else {
-                selector.to_vec()
-            };
-            let control_state = mapping_entry(operation, "original_attributes", "control_state")
-                .and_then(ControlState::decode)
-                .ok_or_else(|| {
-                    StaticCircuitError::Missing("controlled adjoint state".to_owned())
-                })?;
-            let mut arguments = Vec::with_capacity(classical.len() - (offset - 1) + 1);
-            arguments.push(target);
-            arguments.extend(classical[offset - 1..].iter().cloned());
-            return self.emit_controlled_adjoint_callee(
-                operation,
-                callee,
-                &selected,
-                &control_state,
-                &arguments,
-            );
-        }
-        let callees =
-            mapping_string_tuple_attribute(operation, "original_attributes", "callees")
-                .ok_or_else(|| StaticCircuitError::Missing("selected adjoint table".to_owned()))?;
-        for (control_state, callee_name) in callees.into_iter().enumerate().rev() {
-            let callee =
-                self.functions.get(callee_name).copied().ok_or_else(|| {
-                    StaticCircuitError::Missing(format!("callable {callee_name:?}"))
-                })?;
-            let mut arguments = Vec::with_capacity(classical.len() + 1);
-            arguments.push(target.clone());
-            arguments.extend(classical.iter().cloned());
-            self.emit_controlled_adjoint_callee(
-                operation,
-                callee,
-                selector,
-                &ControlState::exact_u64(
-                    u64::try_from(control_state).map_err(|_| StaticCircuitError::Overflow)?,
-                ),
-                &arguments,
-            )?;
-        }
-        Ok(())
-    }
-
-    fn emit_controlled_adjoint_callee(
-        &mut self,
-        operation: &wire::OperationProto,
-        callee: &wire::FunctionProto,
-        controls: &[u64],
-        control_state: &ControlState,
-        arguments: &[CircuitValue],
-    ) -> Result<(), StaticCircuitError> {
-        let callee_name = &callee.symbol;
-        if !control_state
-            .fits(u64::try_from(controls.len()).map_err(|_| StaticCircuitError::Overflow)?)
-        {
-            return Err(StaticCircuitError::InvalidSelector(format!(
-                "controlled adjoint basis state {control_state}"
-            )));
-        }
-        let zero_controls = controls
-            .iter()
-            .enumerate()
-            .filter_map(|(index, wire)| {
-                (!control_state.component_is_active(index)).then_some(*wire)
-            })
-            .collect::<Vec<_>>();
-        for wire in &zero_controls {
-            self.push_instruction("x", [*wire], [])?;
-        }
-        let outer_control_count = self.controls.len();
-        self.controls.extend(controls.iter().copied());
-        let instruction_start = self.instructions.len();
-        let flow =
-            self.emit_retained_callable(callee, arguments, self.callee_frame(operation, callee)?);
-        self.controls.truncate(outer_control_count);
-        let flow = flow?;
-        if flow.kind != "return" || flow.values.len() != 1 {
-            return Err(StaticCircuitError::Missing(format!(
-                "controlled adjoint return ABI for {callee_name:?}"
-            )));
-        }
-        let forward = self.instructions.split_off(instruction_start);
-        let inverse = forward
-            .into_iter()
-            .rev()
-            .map(|instruction| self.invert_instruction(instruction))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.instructions.extend(inverse);
-        for wire in zero_controls.iter().rev() {
-            self.push_instruction("x", [*wire], [])?;
-        }
-        Ok(())
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Keep exhaustive structured and primitive adjoint dispatch together"
-    )]
-    fn invert_instruction(
-        &mut self,
-        instruction: StaticInstruction,
-    ) -> Result<StaticInstruction, StaticCircuitError> {
-        if self
-            .lowering
-            .capabilities
-            .contains(RealizationCapabilities::COHERENT_REGIONS)
-            && (instruction.opcode.starts_with("box:") || instruction.opcode == "deferred")
-        {
-            let mut instruction = instruction;
-            instruction.opcode = format!("inverse:{}", instruction.opcode);
-            return Ok(instruction);
-        }
-        if instruction.opcode == "inverse:deferred" {
-            return Ok(StaticInstruction {
-                opcode: "deferred".to_owned(),
-                ..instruction
-            });
-        }
-        if let Some(opcode) = instruction.opcode.strip_prefix("inverse:box:") {
-            let opcode = format!("box:{opcode}");
-            return Ok(StaticInstruction {
-                opcode,
-                ..instruction
-            });
-        }
-        if instruction.opcode == "for" && instruction.condition.is_none() {
-            let mut instruction = instruction;
-            let bounds = instruction
-                .parameters
-                .iter()
-                .take(3)
-                .map(|parameter| match parameter {
-                    CircuitParameter::Scalar(id) => Ok(*id),
-                    _ => Err(StaticCircuitError::Missing("loop bound".to_owned())),
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let bounds: [CircuitScalarId; 3] = bounds
-                .try_into()
-                .map_err(|_| StaticCircuitError::Missing("loop bounds".to_owned()))?;
-            for (slot, value) in instruction
-                .parameters
-                .iter_mut()
-                .zip(self.reverse_for_bounds(&bounds)?)
-            {
-                *slot = CircuitParameter::Scalar(value);
-            }
-            for block in &mut instruction.regions {
-                block.instructions = std::mem::take(&mut block.instructions)
-                    .into_vec()
-                    .into_iter()
-                    .rev()
-                    .map(|item| self.invert_instruction(item))
-                    .collect::<Result<Vec<_>, _>>()?
-                    .into_boxed_slice();
-            }
-            return Ok(instruction);
-        }
-        if instruction.condition.is_some() || !instruction.regions.is_empty() {
-            return Err(StaticCircuitError::Unsupported(
-                "adjoint structured circuit instruction".to_owned(),
-            ));
-        }
-        if matches!(instruction.opcode.as_str(), "phase_oracle" | "xor_oracle") {
-            return Ok(instruction);
-        }
-        if matches!(
-            instruction.opcode.as_str(),
-            "linear_function" | "linear_function_inverse"
-        ) {
-            let opcode = if instruction.opcode == "linear_function" {
-                "linear_function_inverse"
-            } else {
-                "linear_function"
-            }
-            .to_owned();
-            return Ok(StaticInstruction {
-                opcode,
-                ..instruction
-            });
-        }
-        let operation = QuantumOpcode::parse_name(&instruction.opcode).ok_or_else(|| {
-            StaticCircuitError::Unsupported(format!(
-                "adjoint circuit instruction {:?}",
-                instruction.opcode
-            ))
-        })?;
-        let opcode = operation
-            .exact_adjoint()
-            .ok_or_else(|| {
-                StaticCircuitError::Unsupported(format!(
-                    "adjoint circuit instruction {:?}",
-                    instruction.opcode
-                ))
-            })?
-            .name()
-            .to_owned();
-        let parameters = if operation == QuantumOpcode::PauliEvolution {
-            let [hamiltonian, CircuitParameter::Scalar(time)] = instruction.parameters.as_ref()
-            else {
-                return Err(StaticCircuitError::Missing(
-                    "adjoint Pauli evolution operands".to_owned(),
-                ));
-            };
-            vec![
-                hamiltonian.clone(),
-                CircuitParameter::Scalar(self.negate_scalar(*time)?),
-            ]
-            .into_boxed_slice()
-        } else if operation.adjoint_negates_parameter() {
-            let [CircuitParameter::Scalar(identifier)] = instruction.parameters.as_ref() else {
-                return Err(StaticCircuitError::Missing(format!(
-                    "adjoint angle for {:?}",
-                    instruction.opcode
-                )));
-            };
-            vec![CircuitParameter::Scalar(self.negate_scalar(*identifier)?)].into_boxed_slice()
-        } else {
-            instruction.parameters
-        };
-        Ok(StaticInstruction {
-            opcode,
-            qubits: instruction.qubits,
-            parameters,
-            controls: instruction.controls,
-            condition: instruction.condition,
-            regions: instruction.regions,
-        })
-    }
-
-    fn negate_scalar(
-        &mut self,
-        identifier: CircuitScalarId,
-    ) -> Result<CircuitScalarId, StaticCircuitError> {
-        let node = match self.scalar_node(identifier) {
-            Some(node) if node.scalar_type() == CircuitScalarType::Real => {
-                CircuitScalarNode::Apply {
-                    opcode: "classical.neg".to_owned(),
-                    result_type: CircuitScalarType::Real,
-                    attributes: Box::new([]),
-                    operands: vec![identifier].into_boxed_slice(),
-                }
-            }
-            _ => {
-                return Err(StaticCircuitError::Missing("real adjoint angle".to_owned()));
-            }
-        };
-        self.intern_scalar(node)
-    }
-
-    fn emit_if(
-        &mut self,
-        operation: &wire::OperationProto,
-        operands: &[CircuitValue],
-    ) -> Result<OperationFlow, StaticCircuitError> {
-        let adjoint_body = string_attribute(operation, "body_mode") == Some("adjoint");
-        let condition_value = operands
-            .first()
-            .ok_or_else(|| StaticCircuitError::Missing("qcore.if condition".to_owned()))?;
-        if let Some(condition) = self
-            .static_value(condition_value)
-            .and_then(|value| value.scalar())
-            .map(static_truth)
-        {
-            return self.emit_static_if(operation, operands, condition, adjoint_body);
-        }
-        let condition = Self::scalar_value_identifier(condition_value, "qcore.if")?;
-        if scalar_depends_on_parameter(condition, &self.scalars)
-            && !scalar_depends_on_current_shot(condition, &self.scalars)
-            && !scalar_depends_on_measurement(condition, &self.scalars)
-        {
-            let decision = self.host_dispatch_decision(condition)?;
-            return self.emit_static_if(operation, operands, decision, adjoint_body);
-        }
-        if !scalar_depends_on_measurement(condition, &self.scalars)
-            && !scalar_depends_on_current_shot(condition, &self.scalars)
-        {
-            return Err(StaticCircuitError::Unsupported(
-                "dynamic qcore.if condition without a device measurement".to_owned(),
-            ));
-        }
-        if !self.controls.is_empty() {
-            return Err(StaticCircuitError::Unsupported(
-                "measurement control inside a coherent controlled call".to_owned(),
-            ));
-        }
-        self.emit_dynamic_if(operation, operands, condition, adjoint_body)
-    }
-
-    fn emit_dynamic_if(
-        &mut self,
-        operation: &wire::OperationProto,
-        operands: &[CircuitValue],
-        condition: CircuitScalarId,
-        adjoint_body: bool,
-    ) -> Result<OperationFlow, StaticCircuitError> {
-        let captures = operands.get(1..).unwrap_or_default();
-        let mut blocks = Vec::with_capacity(operation.regions.len());
-        let mut flows = Vec::with_capacity(operation.regions.len());
-        let branch_wire_start = self.next_wire;
-        let mut branch_wire_end = branch_wire_start;
-        let outer_loops = self.expanded_loops.clone();
-        let mut branch_loops = Vec::with_capacity(operation.regions.len());
-        for (index, region) in operation.regions.iter().enumerate() {
-            self.next_wire = branch_wire_start;
-            self.expanded_loops.clone_from(&outer_loops);
-            self.measurement_guards.push((condition, index == 0));
-            let branch = self.emit_dynamic_if_branch(region, captures, adjoint_body);
-            self.measurement_guards.pop();
-            let (block, flow) = branch?;
-            branch_wire_end = branch_wire_end.max(self.next_wire);
-            blocks.push(block);
-            flows.push(flow);
-            branch_loops.push(self.expanded_loops.clone());
-        }
-        self.next_wire = branch_wire_end;
-        self.expanded_loops = outer_loops;
-        if let [when_true, when_false] = branch_loops.as_slice() {
-            self.expanded_loops = self.merge_expanded_loops(condition, when_true, when_false)?;
-        }
-        if scalar_depends_on_current_shot(condition, &self.scalars)
-            && blocks.iter().any(|block| !block.instructions.is_empty())
-        {
-            return Err(StaticCircuitError::Unsupported(
-                "logical index selects quantum instruction topology".into(),
-            ));
-        }
-        let returning = flows.iter().filter(|flow| flow.kind == "return").count();
-        if returning != 0 && returning != flows.len() {
-            let result_type = self
-                .frames
-                .last()
-                .map(|frame| &frame.result_type)
-                .ok_or_else(|| StaticCircuitError::Missing("function result type".to_owned()))?;
-            for (block, flow) in blocks.iter_mut().zip(&flows) {
-                if flow.kind != "return" {
-                    continue;
-                }
-                let [value] = flow.values.as_slice() else {
-                    return Err(StaticCircuitError::Unsupported(
-                        "runtime return value ABI".to_owned(),
-                    ));
-                };
-                block.return_value =
-                    Some(retain_result_value(value, result_type).ok_or_else(|| {
-                        StaticCircuitError::Unsupported("runtime return value type".to_owned())
-                    })?);
-            }
-        }
-        let outcome = self.merge_dynamic_if_flows(condition, captures, &flows, adjoint_body)?;
-        if blocks.iter().all(|block| {
-            block.instructions.is_empty()
-                && block.scalar_checks.is_empty()
-                && block.return_value.is_none()
-        }) && (flows.iter().all(|flow| flow.kind == "yield")
-            || flows.iter().all(|flow| flow.kind == "return"))
-        {
-            return Ok(outcome);
-        }
-        if self.instruction_count >= MAX_STATIC_CIRCUIT_INSTRUCTIONS {
-            return Err(StaticCircuitError::Unsupported(format!(
-                "more than {MAX_STATIC_CIRCUIT_INSTRUCTIONS} circuit instructions"
-            )));
-        }
-        self.instruction_count += 1;
-        self.instructions.push(StaticInstruction {
-            opcode: "if".to_owned(),
-            qubits: Box::new([]),
-            parameters: Box::new([]),
-            controls: Box::new([]),
-            condition: Some(condition),
-            regions: blocks.into_boxed_slice(),
-        });
-        Ok(outcome)
-    }
-
-    fn merge_expanded_loops(
-        &mut self,
-        condition: CircuitScalarId,
-        when_true: &[ExpandedLoop],
-        when_false: &[ExpandedLoop],
-    ) -> Result<Vec<ExpandedLoop>, StaticCircuitError> {
-        if when_true.len() != when_false.len() {
-            return Err(StaticCircuitError::Missing("branch loop scopes".to_owned()));
-        }
-        when_true
-            .iter()
-            .zip(when_false)
-            .map(|(when_true, when_false)| {
-                Ok(ExpandedLoop {
-                    running: self.select_scalar(
-                        condition,
-                        when_true.running,
-                        when_false.running,
-                    )?,
-                    continuing: self.select_scalar(
-                        condition,
-                        when_true.continuing,
-                        when_false.continuing,
-                    )?,
-                    exit_values: self.merge_dynamic_if_values(
-                        condition,
-                        &when_true.exit_values,
-                        &when_false.exit_values,
-                    )?,
-                })
-            })
-            .collect()
-    }
-
-    fn merge_dynamic_if_flows(
-        &mut self,
-        condition: CircuitScalarId,
-        captures: &[CircuitValue],
-        flows: &[Flow],
-        adjoint_body: bool,
-    ) -> Result<OperationFlow, StaticCircuitError> {
-        if flows.len() != 2
-            || flows.iter().any(|flow| {
-                !matches!(
-                    flow.kind.as_str(),
-                    "yield" | "return" | "break" | "continue" | "dynamic_exit"
-                )
-            })
-        {
-            return Err(StaticCircuitError::Unsupported(
-                "dynamic qcore.if branch terminator".to_owned(),
-            ));
-        }
-        let yielding = flows
-            .iter()
-            .filter(|flow| flow.kind == "yield")
-            .collect::<Vec<_>>();
-        if adjoint_body && yielding.len() != 2 {
-            return Err(StaticCircuitError::Unsupported(
-                "dynamic qcore.if branch terminator".to_owned(),
-            ));
-        }
-        if adjoint_body {
-            return Ok(OperationFlow::Values(captures.to_vec()));
-        }
-        match yielding.as_slice() {
-            [when_true, when_false] => self
-                .merge_dynamic_if_values(condition, &when_true.values, &when_false.values)
-                .map(OperationFlow::Values),
-            [flow] => Ok(OperationFlow::Values(flow.values.clone())),
-            [] if flows.iter().all(|flow| flow.kind == "return") => self
-                .merge_dynamic_if_values(condition, &flows[0].values, &flows[1].values)
-                .map(|values| {
-                    OperationFlow::Exit(Flow {
-                        kind: "return".to_owned(),
-                        values,
-                    })
-                }),
-            [] if flows.iter().all(|flow| flow.kind != "return") => Ok(OperationFlow::Exit(Flow {
-                kind: "dynamic_exit".to_owned(),
-                values: Vec::new(),
-            })),
-            _ => Err(StaticCircuitError::Unsupported(
-                "dynamic qcore.if branch terminator".to_owned(),
-            )),
-        }
-    }
-
-    fn emit_dynamic_if_branch(
-        &mut self,
-        region: &wire::RegionProto,
-        captures: &[CircuitValue],
-        adjoint_body: bool,
-    ) -> Result<(StaticBlock, Flow), StaticCircuitError> {
-        let block = region
-            .blocks
-            .first()
-            .ok_or_else(|| StaticCircuitError::Missing("qcore.if branch".to_owned()))?;
-        let start = self.instructions.len();
-        let check_start = self.scalar_checks.len();
-        let measurement_prefix = self.next_measurement;
-        let call_prefix = self.next_call_value;
-        let flow = self.emit_block(block, &HashMap::new(), captures)?;
-        let instructions = if adjoint_body {
-            self.take_adjoint_instructions(start)?
-        } else {
-            self.instructions.split_off(start)
-        };
-        let scalar_checks = self.take_scalar_checks(check_start, start);
-        let scalar_checks =
-            self.hoist_entry_checks(scalar_checks, start, measurement_prefix, call_prefix);
-        Ok((
-            StaticBlock {
-                scalar_checks,
-                instructions: instructions.into_boxed_slice(),
-                return_value: None,
-            },
-            flow,
-        ))
-    }
-
-    fn merge_dynamic_if_values(
-        &mut self,
-        condition: CircuitScalarId,
-        when_true: &[CircuitValue],
-        when_false: &[CircuitValue],
-    ) -> Result<Vec<CircuitValue>, StaticCircuitError> {
-        if when_true.len() != when_false.len() {
-            return Err(dynamic_if_result_error());
-        }
-        when_true
-            .iter()
-            .zip(when_false)
-            .map(|(when_true, when_false)| {
-                self.merge_dynamic_if_value(condition, when_true, when_false)
-            })
-            .collect()
-    }
-
-    fn merge_dynamic_if_value(
-        &mut self,
-        condition: CircuitScalarId,
-        when_true: &CircuitValue,
-        when_false: &CircuitValue,
-    ) -> Result<CircuitValue, StaticCircuitError> {
-        if let Some(CircuitScalarNode::Bool(selected)) = self.scalar_node(condition) {
-            return Ok(if *selected { when_true } else { when_false }.clone());
-        }
-        if when_true == when_false {
-            return Ok(when_true.clone());
-        }
-        match (when_true, when_false) {
-            (CircuitValue::Scalar(when_true), CircuitValue::Scalar(when_false)) => {
-                let true_type = self
-                    .scalar_node(*when_true)
-                    .map(CircuitScalarNode::scalar_type);
-                let false_type = self
-                    .scalar_node(*when_false)
-                    .map(CircuitScalarNode::scalar_type);
-                if true_type.is_none() || true_type != false_type {
-                    return Err(dynamic_if_result_error());
-                }
-                let identifier = self.intern_scalar(CircuitScalarNode::Apply {
-                    opcode: "classical.select".to_owned(),
-                    result_type: true_type.expect("checked equal scalar types"),
-                    attributes: Box::new([]),
-                    operands: vec![condition, *when_true, *when_false].into_boxed_slice(),
-                })?;
-                Ok(CircuitValue::Scalar(identifier))
-            }
-            (CircuitValue::Aggregate(when_true), CircuitValue::Aggregate(when_false)) => self
-                .merge_dynamic_if_values(condition, when_true, when_false)
-                .map(|values| CircuitValue::Aggregate(values.into_boxed_slice())),
-            _ => Err(dynamic_if_result_error()),
-        }
-    }
-
-    fn emit_static_if(
-        &mut self,
-        operation: &wire::OperationProto,
-        operands: &[CircuitValue],
-        condition: bool,
-        adjoint_body: bool,
-    ) -> Result<OperationFlow, StaticCircuitError> {
-        let region = operation
-            .regions
-            .get(usize::from(!condition))
-            .and_then(|region| region.blocks.first())
-            .ok_or_else(|| StaticCircuitError::Missing("qcore.if branch".to_owned()))?;
-        let instruction_start = self.instructions.len();
-        let flow = self.emit_block(
-            region,
-            &HashMap::new(),
-            operands.get(1..).unwrap_or_default(),
-        )?;
-        if flow.kind != "yield" {
-            if adjoint_body {
-                return Err(StaticCircuitError::Unsupported(format!(
-                    "adjoint qcore.if branch terminator {:?}",
-                    flow.kind
-                )));
-            }
-            return Ok(OperationFlow::Exit(flow));
-        }
-        if adjoint_body {
-            let inverse = self.take_adjoint_instructions(instruction_start)?;
-            self.instructions.extend(inverse);
-            return Ok(OperationFlow::Values(
-                operands.get(1..).unwrap_or_default().to_vec(),
-            ));
-        }
-        Ok(OperationFlow::Values(flow.values))
-    }
-
-    fn take_adjoint_instructions(
-        &mut self,
-        start: usize,
-    ) -> Result<Vec<StaticInstruction>, StaticCircuitError> {
-        if self
-            .scalar_checks
-            .iter()
-            .any(|check| check.instruction_index > start)
-        {
-            return Err(StaticCircuitError::Unsupported(
-                "ordered classical checks inside an adjoint region".to_owned(),
-            ));
-        }
-        self.instructions
-            .split_off(start)
-            .into_iter()
-            .rev()
-            .map(|instruction| self.invert_instruction(instruction))
-            .collect()
-    }
-
-    fn emit_static_loop_block(
-        &mut self,
-        block: &wire::BlockProto,
-        arguments: &[CircuitValue],
-    ) -> Result<Flow, StaticCircuitError> {
-        self.emit_block(block, &HashMap::new(), arguments)
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Keep structured-loop eligibility and exact fallback together"
-    )]
-    fn emit_for(
-        &mut self,
-        operation: &wire::OperationProto,
-        operands: &[CircuitValue],
-    ) -> Result<OperationFlow, StaticCircuitError> {
-        let [lower, upper, stride] = self.static_for_bounds(operands)?;
-        let trip_count = static_range_len(lower, upper, stride)
-            .ok_or_else(|| StaticCircuitError::Missing("non-zero qcore.for step".to_owned()))?;
-        if trip_count > MAX_STATIC_LOOP_ITERATIONS {
-            return Err(StaticCircuitError::Unsupported(format!(
-                "qcore.for expansion of {trip_count} iterations"
-            )));
-        }
-        let reverse = bool_attribute(operation, "reverse").unwrap_or(false);
-        let adjoint_body = string_attribute(operation, "body_mode") == Some("adjoint");
-        let body = operation
-            .regions
-            .first()
-            .and_then(|region| region.blocks.first())
-            .ok_or_else(|| StaticCircuitError::Missing("qcore.for body".to_owned()))?;
-        let mut carries = operands.get(3..).unwrap_or_default().to_vec();
-        if trip_count > 0
-            && self.lowering.capabilities.supports_native_for()
-            && operands.get(..3).is_some_and(|bounds| {
-                bounds
-                    .iter()
-                    .all(|value| !circuit_value_depends_on_parameter(value, &self.scalars))
-            })
-            && (native_for_body_eligible(operation, body)
-                || (self
-                    .lowering
-                    .capabilities
-                    .contains(RealizationCapabilities::INDEXED_FOR)
-                    && structured_for_body_eligible(operation, body)))
-        {
-            if !self
-                .lowering
-                .capabilities
-                .contains(RealizationCapabilities::INDEXED_FOR)
-            {
-                return self.emit_native_for(body, operands, &carries, reverse, adjoint_body);
-            }
-            // Bound the aggregate cost of copying prefixes for speculative loops.
-            let work = self.instruction_count as u128
-                + self.scalars.len() as u128
-                + self.functions.len() as u128
-                + u128::from(self.next_wire);
-            self.loop_projection_work = self.loop_projection_work.saturating_add(work);
-            if self.loop_projection_work <= MAX_STATIC_CIRCUIT_INSTRUCTIONS as u128 {
-                // Type IDs are append-only. Move their arena through the trial so
-                // speculating on a loop only copies the existing circuit state.
-                let parameter_types = std::mem::take(&mut self.parameter_types);
-                let mut candidate = self.clone();
-                candidate.parameter_types = parameter_types;
-                if let Ok(flow) =
-                    candidate.emit_native_for(body, operands, &carries, reverse, adjoint_body)
-                {
-                    *self = candidate;
-                    return Ok(flow);
-                }
-                self.parameter_types = candidate.parameter_types;
-            }
-        }
-        let mut broke = false;
-        let mut running = self.intern_scalar(CircuitScalarNode::Bool(true))?;
-        for position in 0..trip_count {
-            let logical_position = if reverse {
-                trip_count - position - 1
-            } else {
-                position
-            };
-            let index = static_loop_index(lower, stride, logical_position)?;
-            let mut arguments = Vec::with_capacity(carries.len() + 1);
-            let index = self.intern_scalar(CircuitScalarNode::Int(index))?;
-            arguments.push(CircuitValue::Scalar(index));
-            arguments.extend(carries.iter().cloned());
-            let instruction_start = self.instructions.len();
-            self.expanded_loops.push(ExpandedLoop {
-                running,
-                continuing: running,
-                exit_values: carries.clone(),
-            });
-            let flow = self.emit_static_loop_block(body, &arguments)?;
-            let frame = self
-                .expanded_loops
-                .pop()
-                .ok_or_else(|| StaticCircuitError::Missing("expanded loop scope".to_owned()))?;
-            running = frame.running;
-            if adjoint_body && !matches!(flow.kind.as_str(), "yield" | "continue") {
-                return Err(StaticCircuitError::Unsupported(format!(
-                    "adjoint qcore.for body terminator {:?}",
-                    flow.kind
-                )));
-            }
-            match flow.kind.as_str() {
-                "yield" => {
-                    if adjoint_body {
-                        let inverse = self.take_adjoint_instructions(instruction_start)?;
-                        self.instructions.extend(inverse);
-                    } else {
-                        carries = self.merge_dynamic_if_values(
-                            frame.continuing,
-                            &flow.values,
-                            &frame.exit_values,
-                        )?;
-                    }
-                }
-                "break" | "continue" | "dynamic_exit" => {
-                    if adjoint_body {
-                        let inverse = self.take_adjoint_instructions(instruction_start)?;
-                        self.instructions.extend(inverse);
-                    } else {
-                        carries = frame.exit_values;
-                    }
-                    if matches!(
-                        self.scalar_node(running),
-                        Some(CircuitScalarNode::Bool(false))
-                    ) {
-                        broke = true;
-                        break;
-                    }
-                }
-                kind => {
-                    if kind == "return" {
-                        return Ok(OperationFlow::Exit(flow));
-                    }
-                    return Err(StaticCircuitError::Unsupported(format!(
-                        "qcore.for body terminator {kind:?}"
-                    )));
-                }
-            }
-        }
-        if !broke
-            && let Some(otherwise) = operation
-                .regions
-                .get(1)
-                .and_then(|region| region.blocks.first())
-        {
-            if adjoint_body {
-                return Ok(OperationFlow::Values(carries));
-            }
-            let start = self.instructions.len();
-            let check_start = self.scalar_checks.len();
-            let measurement_prefix = self.next_measurement;
-            let call_prefix = self.next_call_value;
-            let guarded = !matches!(
-                self.scalar_node(running),
-                Some(CircuitScalarNode::Bool(true))
-            );
-            if guarded {
-                self.measurement_guards.push((running, true));
-            }
-            let flow = self.emit_block(otherwise, &HashMap::new(), &carries);
-            if guarded {
-                self.measurement_guards.pop();
-            }
-            let flow = flow?;
-            self.guard_instructions(start, check_start, running, measurement_prefix, call_prefix)?;
-            if flow.kind != "yield" {
-                if flow.kind == "return" {
-                    if !matches!(
-                        self.scalar_node(running),
-                        Some(CircuitScalarNode::Bool(true))
-                    ) {
-                        return Err(StaticCircuitError::Unsupported(
-                            "path-dependent qcore.for else return".to_owned(),
-                        ));
-                    }
-                    return Ok(OperationFlow::Exit(flow));
-                }
-                return Err(StaticCircuitError::Unsupported(format!(
-                    "qcore.for else terminator {:?}",
-                    flow.kind
-                )));
-            }
-            carries = self.merge_dynamic_if_values(running, &flow.values, &carries)?;
-        }
-        Ok(OperationFlow::Values(carries))
-    }
-
-    fn emit_while(
-        &mut self,
-        operation: &wire::OperationProto,
-        operands: &[CircuitValue],
-    ) -> Result<OperationFlow, StaticCircuitError> {
-        let mut carries = operands.to_vec();
-        let mut iterations = 0;
-        loop {
-            let flow = self.emit_static_loop_block(&operation.regions[0].blocks[0], &carries)?;
-            let test = flow
-                .values
-                .first()
-                .and_then(|value| self.static_value(value))
-                .and_then(|value| value.scalar())
-                .map(static_truth);
-            carries = flow.values[1..].to_vec();
-            match test {
-                Some(false) => {
-                    let flow =
-                        self.emit_static_loop_block(&operation.regions[2].blocks[0], &carries)?;
-                    return Ok(if flow.kind == "yield" {
-                        OperationFlow::Values(flow.values)
-                    } else {
-                        OperationFlow::Exit(flow)
-                    });
-                }
-                Some(true) => {}
-                None => {
-                    let id = Self::scalar_value_identifier(&flow.values[0], "qcore.while")?;
-                    if scalar_depends_on_parameter(id, &self.scalars)
-                        && !scalar_depends_on_measurement(id, &self.scalars)
-                    {
-                        return Err(StaticCircuitError::LaunchMaterialization(
-                            "qcore.while condition".to_owned(),
-                        ));
-                    }
-                    return Err(StaticCircuitError::Unsupported(
-                        "dynamic qcore.while condition requires runtime loop support".to_owned(),
-                    ));
-                }
-            }
-            if iterations >= MAX_STATIC_LOOP_ITERATIONS {
-                return Err(StaticCircuitError::Unsupported(
-                    "qcore.while expansion exceeds iteration budget".to_owned(),
-                ));
-            }
-            iterations += 1;
-            let flow = self.emit_static_loop_block(&operation.regions[1].blocks[0], &carries)?;
-            match flow.kind.as_str() {
-                "yield" | "continue" => carries = flow.values,
-                "break" => return Ok(OperationFlow::Values(flow.values)),
-                "return" => return Ok(OperationFlow::Exit(flow)),
-                kind => {
-                    return Err(StaticCircuitError::Unsupported(format!(
-                        "qcore.while body terminator {kind:?}"
-                    )));
-                }
-            }
-        }
-    }
-
-    fn emit_native_for(
-        &mut self,
-        body: &wire::BlockProto,
-        operands: &[CircuitValue],
-        carries: &[CircuitValue],
-        reverse: bool,
-        adjoint_body: bool,
-    ) -> Result<OperationFlow, StaticCircuitError> {
-        let [lower, upper, stride] = operands
-            .get(..3)
-            .ok_or_else(|| StaticCircuitError::Missing("native qcore.for bounds".to_owned()))?
-        else {
-            return Err(StaticCircuitError::Missing(
-                "native qcore.for bounds".to_owned(),
-            ));
-        };
-        let bounds = [
-            Self::scalar_value_identifier(lower, "qcore.for")?,
-            Self::scalar_value_identifier(upper, "qcore.for")?,
-            Self::scalar_value_identifier(stride, "qcore.for")?,
-        ];
-        let mut arguments = Vec::with_capacity(carries.len() + 1);
-        let index = if self
-            .lowering
-            .capabilities
-            .contains(RealizationCapabilities::INDEXED_FOR)
-        {
-            let index = self.next_loop_index;
-            self.next_loop_index = index.checked_add(1).ok_or(StaticCircuitError::Overflow)?;
-            Some(self.intern_scalar(CircuitScalarNode::LoopIndex(index))?)
-        } else {
-            None
-        };
-        arguments.push(CircuitValue::Scalar(index.unwrap_or(bounds[0])));
-        arguments.extend(carries.iter().cloned());
-        let start = self.instructions.len();
-        let start_wire = self.next_wire;
-        let start_measurement = self.next_measurement;
-        let start_workspace = self.schoolbook_workspace.len();
-        let start_scalar = self.scalars.len();
-        let check_start = self.scalar_checks.len();
-        let call_prefix = self.next_call_value;
-        let flow = self.emit_static_loop_block(body, &arguments)?;
-        let scratch_growth = u64::try_from(self.schoolbook_workspace.len() - start_workspace)
-            .map_err(|_| StaticCircuitError::Overflow)?;
-        let integer_index_arithmetic = self.scalars[start_scalar..].iter().any(|node| {
-            matches!(node, CircuitScalarNode::Apply { result_type: CircuitScalarType::Int, operands, .. }
-                if operands.iter().any(|operand| scalar_depends_on_loop_index(*operand, &self.scalars)))
-        });
-        if flow.kind != "yield"
-            || flow.values != carries
-            || self.next_wire.checked_sub(start_wire) != Some(scratch_growth)
-            || self.next_measurement != start_measurement
-            || !coherent_instructions(&self.instructions[start..])
-            || integer_index_arithmetic
-        {
-            return Err(StaticCircuitError::Unsupported(
-                "native qcore.for body must preserve its circuit carries".to_owned(),
-            ));
-        }
-        let scalar_checks = self.take_unconsumed_gate_checks(check_start, start);
-        let scalar_checks =
-            self.hoist_entry_checks(scalar_checks, start, start_measurement, call_prefix);
-        if adjoint_body && !scalar_checks.is_empty() {
-            return Err(StaticCircuitError::Unsupported(
-                "ordered classical checks inside an adjoint loop".to_owned(),
-            ));
-        }
-        let instructions = if adjoint_body {
-            self.take_adjoint_instructions(start)?
-        } else {
-            self.instructions.split_off(start)
-        };
-        // Require an exactly representable reverse range before retaining it.
-        let reversed = self.reverse_for_bounds(&bounds)?;
-        let bounds = if reverse { reversed } else { bounds };
-        if self.instruction_count >= MAX_STATIC_CIRCUIT_INSTRUCTIONS {
-            return Err(StaticCircuitError::Unsupported(format!(
-                "more than {MAX_STATIC_CIRCUIT_INSTRUCTIONS} circuit instructions"
-            )));
-        }
-        self.instruction_count += 1;
-        self.instructions.push(StaticInstruction {
-            opcode: "for".to_owned(),
-            qubits: Box::new([]),
-            parameters: bounds
-                .into_iter()
-                .chain(index)
-                .map(CircuitParameter::Scalar)
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-            controls: Box::new([]),
-            condition: None,
-            regions: vec![StaticBlock {
-                scalar_checks,
-                instructions: instructions.into_boxed_slice(),
-                return_value: None,
-            }]
-            .into_boxed_slice(),
-        });
-        Ok(OperationFlow::Values(carries.to_vec()))
-    }
-
-    fn reverse_for_bounds(
-        &mut self,
-        bounds: &[CircuitScalarId; 3],
-    ) -> Result<[CircuitScalarId; 3], StaticCircuitError> {
-        let values = bounds.map(CircuitValue::Scalar);
-        let [lower, upper, stride] = self.static_for_bounds(&values)?;
-        let count = static_range_len(lower, upper, stride).ok_or(StaticCircuitError::Overflow)?;
-        let last = static_loop_index(lower, stride, count.saturating_sub(1))?;
-        let stop = lower
-            .checked_sub(stride)
-            .ok_or(StaticCircuitError::Overflow)?;
-        let reverse_stride = stride.checked_neg().ok_or(StaticCircuitError::Overflow)?;
-        Ok([
-            self.intern_scalar(CircuitScalarNode::Int(last))?,
-            self.intern_scalar(CircuitScalarNode::Int(stop))?,
-            self.intern_scalar(CircuitScalarNode::Int(reverse_stride))?,
-        ])
-    }
-
-    fn static_for_bounds(&self, operands: &[CircuitValue]) -> Result<[i64; 3], StaticCircuitError> {
-        let bounds = operands
-            .get(..3)
-            .ok_or_else(|| StaticCircuitError::Missing("qcore.for bounds".to_owned()))?;
-        let mut values = [0_i64; 3];
-        for (index, value) in bounds.iter().enumerate() {
-            values[index] = self.static_int(value).ok_or_else(|| {
-                if circuit_value_depends_on_parameter(value, &self.scalars) {
-                    StaticCircuitError::LaunchMaterialization("qcore.for bounds".to_owned())
-                } else {
-                    StaticCircuitError::Unsupported("non-static qcore.for bounds".to_owned())
-                }
-            })?;
-        }
-        Ok(values)
-    }
-
     fn emit_quantum(
         &mut self,
         operation: &wire::OperationProto,
@@ -5314,10 +2962,10 @@ impl StaticLowerer<'_> {
             "quantum.unprepare" => self.emit_unprepare(operands),
             "quantum.reset" => {
                 let state = require_wires(operands.first(), "quantum.reset")?;
-                for wire in state {
+                for wire in state.iter() {
                     self.push_instruction("reset", [*wire], [])?;
                 }
-                Ok(vec![CircuitValue::Wires(state.into())])
+                Ok(vec![CircuitValue::Wires(Arc::clone(state))])
             }
             "quantum.global_phase" => self.emit_global_phase(operands),
             "quantum.pauli_evolution" => self.emit_pauli_evolution(operands),
@@ -5368,7 +3016,7 @@ impl StaticLowerer<'_> {
             .ok_or(StaticCircuitError::Overflow)?;
         let wires = (self.next_wire..end).collect::<Vec<_>>();
         self.next_wire = end;
-        Ok(vec![CircuitValue::Wires(wires.into_boxed_slice())])
+        Ok(vec![CircuitValue::Wires(wires.into())])
     }
 
     fn emit_measure(
@@ -5378,7 +3026,7 @@ impl StaticLowerer<'_> {
     ) -> Result<Vec<CircuitValue>, StaticCircuitError> {
         let wires = require_wires(operands.first(), "quantum.measure")?;
         let mut measurements = Vec::with_capacity(wires.len());
-        for wire in wires {
+        for wire in wires.iter() {
             measurements.push(self.push_measurement(*wire)?);
         }
         let result_type = self.operation_result_type(operation)?;
@@ -5429,7 +3077,7 @@ impl StaticLowerer<'_> {
                 .into_boxed_slice(),
             });
             self.instruction_count += 1;
-            return Ok(vec![CircuitValue::Wires(vec![wire].into_boxed_slice())]);
+            return Ok(vec![CircuitValue::Wires(vec![wire].into())]);
         }
         let bits = self.prepare_bits(value)?;
         let width = u64::try_from(bits.len()).map_err(|_| StaticCircuitError::Overflow)?;
@@ -5444,7 +3092,7 @@ impl StaticLowerer<'_> {
                 self.push_instruction("x", [*wire], [])?;
             }
         }
-        Ok(vec![CircuitValue::Wires(wires.into_boxed_slice())])
+        Ok(vec![CircuitValue::Wires(wires.into())])
     }
 
     fn emit_unprepare(
@@ -5478,7 +3126,7 @@ impl StaticLowerer<'_> {
     ) -> Result<Vec<CircuitValue>, StaticCircuitError> {
         let state = require_wires(operands.first(), "quantum.measure_reset")?;
         let mut measurements = Vec::with_capacity(state.len());
-        for wire in state {
+        for wire in state.iter() {
             measurements.push(self.push_measurement(*wire)?);
             self.push_instruction("reset", [*wire], [])?;
         }
@@ -5493,7 +3141,7 @@ impl StaticLowerer<'_> {
             })?;
         let measurement_value = pack_measurement_values(measurements, result_type)?;
         Ok(vec![CircuitValue::Aggregate(
-            vec![measurement_value, CircuitValue::Wires(state.into())].into_boxed_slice(),
+            vec![measurement_value, CircuitValue::Wires(Arc::clone(state))].into_boxed_slice(),
         )])
     }
 
@@ -5530,7 +3178,7 @@ impl StaticLowerer<'_> {
                     .opcode,
             );
             return Ok(vec![CircuitValue::Aggregate(
-                vec![measurement, CircuitValue::Wires(state.into())].into_boxed_slice(),
+                vec![measurement, CircuitValue::Wires(Arc::clone(state))].into_boxed_slice(),
             )]);
         }
         match operation.opcode.as_str() {
@@ -5553,7 +3201,7 @@ impl StaticLowerer<'_> {
             _ => return Err(StaticCircuitError::Missing("measurement opcode".to_owned())),
         }
         Ok(vec![CircuitValue::Aggregate(
-            vec![measurement, CircuitValue::Wires(state.into())].into_boxed_slice(),
+            vec![measurement, CircuitValue::Wires(Arc::clone(state))].into_boxed_slice(),
         )])
     }
 
@@ -5600,11 +3248,11 @@ impl StaticLowerer<'_> {
                     .is_some()
         });
         if gate.broadcasts_when_unselected() && !has_selector {
-            for wire in state {
+            for wire in state.iter() {
                 let parameters = angle.map(CircuitParameter::Scalar);
                 self.push_instruction(gate.name(), [*wire], parameters)?;
             }
-            return Ok(vec![CircuitValue::Wires(state.into())]);
+            return Ok(vec![CircuitValue::Wires(Arc::clone(state))]);
         }
         let mut selected = Vec::with_capacity(gate.selectors().len());
         for (position, name) in gate.selectors().iter().enumerate() {
@@ -5630,7 +3278,7 @@ impl StaticLowerer<'_> {
         require_distinct_selectors(&operation.opcode, &selected)?;
         let parameters = angle.map(CircuitParameter::Scalar);
         self.push_instruction(gate.name(), selected, parameters)?;
-        Ok(vec![CircuitValue::Wires(state.into())])
+        Ok(vec![CircuitValue::Wires(Arc::clone(state))])
     }
 
     fn emit_global_phase(
@@ -5643,694 +3291,7 @@ impl StaticLowerer<'_> {
             .and_then(scalar_identifier)
             .ok_or_else(|| StaticCircuitError::Missing("global phase angle".to_owned()))?;
         self.push_instruction("global_phase", [], [CircuitParameter::Scalar(angle)])?;
-        Ok(vec![CircuitValue::Wires(state.into())])
-    }
-
-    fn emit_addition(
-        &mut self,
-        operands: &[CircuitValue],
-        inverse: bool,
-    ) -> Result<Vec<CircuitValue>, StaticCircuitError> {
-        let state = require_wires(operands.first(), "quantum.add_into")?;
-        let plan = plan_addition(state.len() as u64, self.lowering)?;
-        self.realizations
-            .insert(ConfiguredRealization::exact(plan.realization()));
-        let plan = if inverse { plan.into_adjoint() } else { plan };
-        for step in plan.into_steps() {
-            let select = |indices: &[u64]| {
-                indices
-                    .iter()
-                    .map(|index| {
-                        let index =
-                            usize::try_from(*index).map_err(|_| StaticCircuitError::Overflow)?;
-                        state
-                            .get(index)
-                            .copied()
-                            .ok_or(StaticCircuitError::Realization(
-                                crate::RealizationError::AdditionWidth,
-                            ))
-                    })
-                    .collect::<Result<Vec<_>, StaticCircuitError>>()
-            };
-            let qubits = select(step.indices())?;
-            let controls = select(step.controls())?;
-            let parameters = match step.angle() {
-                Some(angle) => vec![CircuitParameter::Scalar(
-                    self.intern_scalar(CircuitScalarNode::RealBits(angle.to_bits()))?,
-                )],
-                None => Vec::new(),
-            };
-            let saved = if step.inherits_controls() {
-                None
-            } else {
-                Some(std::mem::take(&mut self.controls))
-            };
-            let outer = self.controls.len();
-            self.controls.extend(controls);
-            let result = self.push_instruction(step.gate().as_str(), qubits, parameters);
-            self.controls.truncate(outer);
-            if let Some(saved) = saved {
-                self.controls = saved;
-            }
-            result?;
-        }
-        Ok(vec![CircuitValue::Wires(state.into())])
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Keep arithmetic realization selection and emission in one dispatch"
-    )]
-    fn emit_arithmetic_permutation(
-        &mut self,
-        operation: &wire::OperationProto,
-        operands: &[CircuitValue],
-    ) -> Result<Vec<CircuitValue>, StaticCircuitError> {
-        let state = require_wires(operands.first(), &operation.opcode)?;
-        let constants = operands
-            .iter()
-            .skip(1)
-            .map(|value| {
-                self.static_int(value).ok_or_else(|| {
-                    StaticCircuitError::Unsupported(format!(
-                        "{} requires specialized Const integers",
-                        operation.opcode
-                    ))
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if matches!(
-            operation.opcode.as_str(),
-            "quantum.mod_mul_add" | "quantum.mod_mul_sub"
-        ) {
-            let [modulus] = constants.as_slice() else {
-                return Err(StaticCircuitError::Realization(
-                    crate::RealizationError::ArithmeticParameters,
-                ));
-            };
-            let width = self
-                .coherent_partitions
-                .get(state)
-                .and_then(|widths| match widths.as_ref() {
-                    [accumulator, left, right] if accumulator == left && left == right => {
-                        Some(*accumulator)
-                    }
-                    _ => None,
-                })
-                .or_else(|| (state.len() % 3 == 0).then_some(state.len() / 3))
-                .filter(|width| *width > 0)
-                .ok_or(StaticCircuitError::Realization(
-                    crate::RealizationError::ArithmeticWidth,
-                ))?;
-            if self.try_deferred_modular(
-                state,
-                ModularRequest::MultiplyAdd {
-                    width: width as u64,
-                    modulus: *modulus,
-                    inverse: operation.opcode == "quantum.mod_mul_sub",
-                    capabilities: self.lowering.capabilities,
-                },
-            )? {
-                return Ok(vec![CircuitValue::Wires(state.into())]);
-            }
-            let plan = plan_schoolbook_mod_mul_add(
-                u64::try_from(width).map_err(|_| StaticCircuitError::Overflow)?,
-                *modulus,
-                operation.opcode == "quantum.mod_mul_sub",
-                u64::try_from(self.controls.len()).map_err(|_| StaticCircuitError::Overflow)?,
-                self.lowering.capabilities,
-            )?;
-            self.emit_modular_gate_plan(state, plan)?;
-            self.realizations.insert(ConfiguredRealization::exact(
-                Realization::ModMulAddSchoolbookRipple,
-            ));
-            return Ok(vec![CircuitValue::Wires(state.into())]);
-        }
-        if matches!(
-            operation.opcode.as_str(),
-            "quantum.mod_mul" | "quantum.mod_div"
-        ) && self.lowering.select(RealizationFamily::ModMul).kind()
-            == Realization::ModMulSchoolbookRipple
-        {
-            let [factor, modulus] = constants.as_slice() else {
-                return Err(StaticCircuitError::Realization(
-                    crate::RealizationError::ArithmeticParameters,
-                ));
-            };
-            if self.try_deferred_modular(
-                state,
-                ModularRequest::Multiply {
-                    width: state.len() as u64,
-                    factor: *factor,
-                    modulus: *modulus,
-                    inverse: operation.opcode == "quantum.mod_div",
-                    capabilities: self.lowering.capabilities,
-                },
-            )? {
-                return Ok(vec![CircuitValue::Wires(state.into())]);
-            }
-            let plan = plan_schoolbook_mod_mul(
-                u64::try_from(state.len()).map_err(|_| StaticCircuitError::Overflow)?,
-                *factor,
-                *modulus,
-                operation.opcode == "quantum.mod_div",
-                u64::try_from(self.controls.len()).map_err(|_| StaticCircuitError::Overflow)?,
-                self.lowering.capabilities,
-            )?;
-            self.emit_modular_gate_plan(state, plan)?;
-            self.realizations.insert(ConfiguredRealization::exact(
-                Realization::ModMulSchoolbookRipple,
-            ));
-            return Ok(vec![CircuitValue::Wires(state.into())]);
-        }
-        let arithmetic = ArithmeticOperation::try_from(operation.opcode.as_str())?;
-        if self
-            .lowering
-            .capabilities
-            .contains(RealizationCapabilities::COHERENT_REGIONS)
-        {
-            let recipe =
-                crate::lowering::arithmetic_permutation::CheckedArithmeticPermutation::new(
-                    arithmetic,
-                    state.len() as u64,
-                    &constants,
-                )?;
-            self.realizations.insert(ConfiguredRealization::exact(
-                Realization::ArithmeticPortable,
-            ));
-            let definition = self
-                .arithmetic_definitions
-                .entry(recipe.clone())
-                .or_insert_with(|| CircuitDefinition::arithmetic(state.len() as u64, recipe))
-                .clone();
-            self.push_instruction(
-                "deferred",
-                state.iter().copied(),
-                [CircuitParameter::Definition(definition)],
-            )?;
-            return Ok(vec![CircuitValue::Wires(state.into())]);
-        }
-        let plan = plan_arithmetic_permutation(arithmetic, state.len() as u64, &constants, false)?;
-        self.realizations
-            .insert(ConfiguredRealization::exact(plan.realization()));
-        for step in plan.into_steps() {
-            let target = state
-                .get(usize::try_from(step.indices()[0]).map_err(|_| StaticCircuitError::Overflow)?)
-                .copied()
-                .ok_or(StaticCircuitError::Realization(
-                    crate::RealizationError::ArithmeticWidth,
-                ))?;
-            let controls = step
-                .controls()
-                .iter()
-                .map(|index| {
-                    state
-                        .get(usize::try_from(*index).map_err(|_| StaticCircuitError::Overflow)?)
-                        .copied()
-                        .ok_or(StaticCircuitError::Realization(
-                            crate::RealizationError::ArithmeticWidth,
-                        ))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let outer = self.controls.len();
-            self.controls.extend(controls);
-            debug_assert!(step.angle().is_none());
-            debug_assert!(step.inherits_controls());
-            let emitted = self.push_instruction(step.gate().as_str(), [target], []);
-            self.controls.truncate(outer);
-            emitted?;
-        }
-        Ok(vec![CircuitValue::Wires(state.into())])
-    }
-
-    fn emit_mod_pow(
-        &mut self,
-        operation: &wire::OperationProto,
-        operands: &[CircuitValue],
-    ) -> Result<Vec<CircuitValue>, StaticCircuitError> {
-        let state = require_wires(operands.first(), &operation.opcode)?;
-        let constants = operands
-            .get(1..)
-            .unwrap_or_default()
-            .iter()
-            .map(|value| {
-                self.static_int(value).ok_or_else(|| {
-                    StaticCircuitError::Unsupported(format!(
-                        "{} requires specialized Const integers",
-                        operation.opcode
-                    ))
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let [base, modulus] = constants.as_slice() else {
-            return Err(StaticCircuitError::Realization(
-                crate::RealizationError::ArithmeticParameters,
-            ));
-        };
-        let (target_width, exponent_width) = self
-            .coherent_partitions
-            .get(state)
-            .and_then(|widths| match widths.as_ref() {
-                [target, exponent] => Some((*target, *exponent)),
-                _ => None,
-            })
-            .map_or_else(
-                || mod_pow_widths(self.operation_result_type(operation)?.as_ref()),
-                Ok,
-            )?;
-        if state.len() != target_width + exponent_width {
-            return Err(StaticCircuitError::Realization(
-                crate::RealizationError::ArithmeticWidth,
-            ));
-        }
-        let realization = self.lowering.select(RealizationFamily::ModPow);
-        if realization.kind() != Realization::ModPowNative
-            && self.try_deferred_modular(
-                state,
-                ModularRequest::Power {
-                    target_width: target_width as u64,
-                    exponent_width: exponent_width as u64,
-                    base: *base,
-                    modulus: *modulus,
-                    inverse: operation.opcode == "quantum.mod_pow_inverse",
-                    config: self.lowering,
-                },
-            )?
-        {
-            self.realizations.insert(realization);
-            return Ok(vec![CircuitValue::Wires(state.into())]);
-        }
-        let plan = plan_mod_pow(
-            u64::try_from(target_width).map_err(|_| StaticCircuitError::Overflow)?,
-            u64::try_from(exponent_width).map_err(|_| StaticCircuitError::Overflow)?,
-            *base,
-            *modulus,
-            operation.opcode == "quantum.mod_pow_inverse",
-            u64::try_from(self.controls.len()).map_err(|_| StaticCircuitError::Overflow)?,
-            self.lowering,
-        )?;
-        match plan {
-            ModularRealizationPlan::PreserveNative(_) => {
-                let target_width = self.intern_scalar(CircuitScalarNode::Int(
-                    i64::try_from(target_width).map_err(|_| StaticCircuitError::Overflow)?,
-                ))?;
-                let exponent_width = self.intern_scalar(CircuitScalarNode::Int(
-                    i64::try_from(exponent_width).map_err(|_| StaticCircuitError::Overflow)?,
-                ))?;
-                let base = self.intern_scalar(CircuitScalarNode::Int(*base))?;
-                let modulus = self.intern_scalar(CircuitScalarNode::Int(*modulus))?;
-                self.push_instruction(
-                    operation.opcode.trim_start_matches("quantum."),
-                    state.iter().copied(),
-                    [
-                        CircuitParameter::Scalar(target_width),
-                        CircuitParameter::Scalar(exponent_width),
-                        CircuitParameter::Scalar(base),
-                        CircuitParameter::Scalar(modulus),
-                    ],
-                )?;
-            }
-            ModularRealizationPlan::Gates(plan) => {
-                self.emit_modular_gate_plan(state, plan)?;
-            }
-        }
-        self.realizations.insert(realization);
-        Ok(vec![CircuitValue::Wires(state.into())])
-    }
-
-    fn emit_mod_multi_pow(
-        &mut self,
-        operation: &wire::OperationProto,
-        operands: &[CircuitValue],
-    ) -> Result<Vec<CircuitValue>, StaticCircuitError> {
-        let state = require_wires(operands.first(), &operation.opcode)?;
-        let bases = match operands.get(1) {
-            Some(CircuitValue::Aggregate(values)) => values
-                .iter()
-                .map(|value| {
-                    self.static_int(value).ok_or_else(|| {
-                        StaticCircuitError::Unsupported(format!(
-                            "{} requires specialized Const bases",
-                            operation.opcode
-                        ))
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-            _ => {
-                return Err(StaticCircuitError::Unsupported(format!(
-                    "{} requires a specialized Const base vector",
-                    operation.opcode
-                )));
-            }
-        };
-        let constants = operands
-            .get(2..)
-            .unwrap_or_default()
-            .iter()
-            .map(|value| {
-                self.static_int(value).ok_or_else(|| {
-                    StaticCircuitError::Unsupported(format!(
-                        "{} requires specialized Const integers",
-                        operation.opcode
-                    ))
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let [base_width, modulus, coordinate_width] = constants.as_slice() else {
-            return Err(StaticCircuitError::Realization(
-                crate::RealizationError::ArithmeticParameters,
-            ));
-        };
-        let (coordinate_total, target_width) = self
-            .coherent_partitions
-            .get(state)
-            .and_then(|widths| match widths.as_ref() {
-                [coordinates, target] => Some((*coordinates, *target)),
-                _ => None,
-            })
-            .map_or_else(
-                || mod_multi_pow_widths(self.operation_result_type(operation)?.as_ref()),
-                Ok,
-            )?;
-        let coordinate_width = usize::try_from(*coordinate_width)
-            .ok()
-            .filter(|width| *width > 0)
-            .ok_or(StaticCircuitError::Realization(
-                crate::RealizationError::ArithmeticWidth,
-            ))?;
-        if state.len() != coordinate_total + target_width
-            || bases
-                .len()
-                .checked_mul(coordinate_width)
-                .ok_or(StaticCircuitError::Overflow)?
-                != coordinate_total
-        {
-            return Err(StaticCircuitError::Realization(
-                crate::RealizationError::ArithmeticWidth,
-            ));
-        }
-        if self.try_deferred_modular(
-            state,
-            ModularRequest::MultiPower {
-                coordinate_count: bases.len() as u64,
-                coordinate_width: coordinate_width as u64,
-                target_width: target_width as u64,
-                base_width: u64::try_from(*base_width).map_err(|_| {
-                    StaticCircuitError::Realization(RealizationError::ArithmeticWidth)
-                })?,
-                bases: bases.clone().into_boxed_slice(),
-                modulus: *modulus,
-                inverse: operation.opcode == "quantum.mod_multi_pow_inverse",
-                config: self.lowering,
-            },
-        )? {
-            return Ok(vec![CircuitValue::Wires(state.into())]);
-        }
-        let plan = plan_mod_multi_pow(
-            u64::try_from(bases.len()).map_err(|_| StaticCircuitError::Overflow)?,
-            u64::try_from(coordinate_width).map_err(|_| StaticCircuitError::Overflow)?,
-            u64::try_from(target_width).map_err(|_| StaticCircuitError::Overflow)?,
-            u64::try_from(*base_width).map_err(|_| {
-                StaticCircuitError::Realization(crate::RealizationError::ArithmeticWidth)
-            })?,
-            &bases,
-            *modulus,
-            operation.opcode == "quantum.mod_multi_pow_inverse",
-            u64::try_from(self.controls.len()).map_err(|_| StaticCircuitError::Overflow)?,
-            self.lowering,
-        )?;
-        let realization = ConfiguredRealization::exact(plan.realization());
-        self.emit_modular_gate_plan(state, plan)?;
-        self.realizations.insert(realization);
-        Ok(vec![CircuitValue::Wires(state.into())])
-    }
-
-    fn try_deferred_modular(
-        &mut self,
-        state: &[u64],
-        request: ModularRequest,
-    ) -> Result<bool, StaticCircuitError> {
-        if !self
-            .lowering
-            .capabilities
-            .contains(RealizationCapabilities::COHERENT_REGIONS)
-            || !self.controls.is_empty()
-        {
-            return Ok(false);
-        }
-        if let Some((definition, scratch_width)) = self.modular_definitions.get(&request).cloned() {
-            let scratch = self.schoolbook_workspace(scratch_width)?;
-            self.push_instruction(
-                "deferred",
-                state.iter().chain(&scratch).copied(),
-                [CircuitParameter::Definition(definition)],
-            )?;
-            return Ok(true);
-        }
-        let checked = request.clone().check()?;
-        if !checked.is_unitary() {
-            return Ok(false);
-        }
-        let plan = checked.metadata();
-        if plan.state_width() != state.len() as u64 {
-            return Err(StaticCircuitError::Realization(
-                RealizationError::ArithmeticWidth,
-            ));
-        }
-        self.realizations
-            .insert(ConfiguredRealization::exact(plan.realization()));
-        self.realizations.extend(
-            plan.child_realizations()
-                .iter()
-                .copied()
-                .map(ConfiguredRealization::exact),
-        );
-        let scratch = self.schoolbook_workspace(
-            usize::try_from(plan.scratch_width()).map_err(|_| StaticCircuitError::Overflow)?,
-        )?;
-        let wires = state.iter().chain(&scratch).copied().collect::<Vec<_>>();
-        let definition = CircuitDefinition::modular(wires.len() as u64, checked);
-        self.modular_definitions
-            .insert(request, (definition.clone(), scratch.len()));
-        self.push_instruction(
-            "deferred",
-            wires,
-            [CircuitParameter::Definition(definition)],
-        )?;
-        Ok(true)
-    }
-
-    fn emit_modular_gate_plan(
-        &mut self,
-        state: &[u64],
-        plan: ModularGatePlan,
-    ) -> Result<(), StaticCircuitError> {
-        if plan.state_width()
-            != u64::try_from(state.len()).map_err(|_| StaticCircuitError::Overflow)?
-            || plan.control_width()
-                != u64::try_from(self.controls.len()).map_err(|_| StaticCircuitError::Overflow)?
-        {
-            return Err(StaticCircuitError::Realization(
-                RealizationError::ArithmeticWidth,
-            ));
-        }
-        self.realizations.extend(
-            plan.child_realizations()
-                .iter()
-                .copied()
-                .map(ConfiguredRealization::exact),
-        );
-        let scratch_width =
-            usize::try_from(plan.scratch_width()).map_err(|_| StaticCircuitError::Overflow)?;
-        let scratch = self.schoolbook_workspace(scratch_width)?;
-        let saved_controls = std::mem::take(&mut self.controls);
-        let mapped = state
-            .iter()
-            .chain(&saved_controls)
-            .chain(&scratch)
-            .copied()
-            .collect::<Vec<_>>();
-        let emitted = (|| {
-            for step in plan.into_steps() {
-                let wires = step
-                    .wires()
-                    .iter()
-                    .map(|index| {
-                        mapped
-                            .get(
-                                usize::try_from(*index)
-                                    .map_err(|_| StaticCircuitError::Overflow)?,
-                            )
-                            .copied()
-                            .ok_or(StaticCircuitError::Realization(
-                                RealizationError::ArithmeticWidth,
-                            ))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                self.controls = step
-                    .controls()
-                    .iter()
-                    .map(|index| {
-                        mapped
-                            .get(
-                                usize::try_from(*index)
-                                    .map_err(|_| StaticCircuitError::Overflow)?,
-                            )
-                            .copied()
-                            .ok_or(StaticCircuitError::Realization(
-                                RealizationError::ArithmeticWidth,
-                            ))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                self.push_instruction(step.gate().as_str(), wires, [])?;
-                self.controls.clear();
-            }
-            Ok(())
-        })();
-        self.controls = saved_controls;
-        emitted
-    }
-
-    fn reserve_clean_wires(&mut self, count: usize) -> Result<Vec<u64>, StaticCircuitError> {
-        let count = u64::try_from(count).map_err(|_| StaticCircuitError::Overflow)?;
-        let end = self
-            .next_wire
-            .checked_add(count)
-            .ok_or(StaticCircuitError::Overflow)?;
-        let result = (self.next_wire..end).collect();
-        self.next_wire = end;
-        Ok(result)
-    }
-
-    fn schoolbook_workspace(&mut self, count: usize) -> Result<Vec<u64>, StaticCircuitError> {
-        if self.schoolbook_workspace.len() < count {
-            let missing = count - self.schoolbook_workspace.len();
-            let added = self.reserve_clean_wires(missing)?;
-            self.schoolbook_workspace.extend(added);
-        }
-        Ok(self.schoolbook_workspace[..count].to_vec())
-    }
-
-    fn emit_pauli_evolution(
-        &mut self,
-        operands: &[CircuitValue],
-    ) -> Result<Vec<CircuitValue>, StaticCircuitError> {
-        let state = require_wires(operands.first(), "quantum.pauli_evolution")?;
-        let Some(CircuitValue::Hamiltonian(hamiltonian)) = operands.get(1) else {
-            return Err(StaticCircuitError::Missing(
-                "Hamiltonian for quantum.pauli_evolution".to_owned(),
-            ));
-        };
-        let time = operands
-            .get(2)
-            .and_then(scalar_identifier)
-            .ok_or_else(|| StaticCircuitError::Missing("Pauli evolution time".to_owned()))?;
-        let width = u64::try_from(state.len()).map_err(|_| StaticCircuitError::Overflow)?;
-        let choice = self.lowering.select(RealizationFamily::PauliEvolution);
-        // Indexed launch rows must check the actual scaled rotations, not only
-        // evolution time, before any adapter submits a shot template.
-        let choice = if choice.kind() == Realization::PauliNative
-            && scalar_depends_on_current_shot(time, &self.scalars)
-        {
-            if self.lowering.has_pauli_override() {
-                return Err(StaticCircuitError::Unsupported(
-                    "shot-dependent pauli.native requires launch materialization".into(),
-                ));
-            }
-            ConfiguredRealization::exact(Realization::PauliParity)
-        } else {
-            choice
-        };
-        self.realizations.insert(choice);
-        if choice.kind() == Realization::PauliNative {
-            validate_pauli_evolution(hamiltonian, width)
-                .map_err(|error| static_pauli_evolution_error(&error))?;
-            self.push_instruction(
-                "pauli_evolution",
-                state.iter().copied(),
-                [
-                    CircuitParameter::Hamiltonian(hamiltonian.clone()),
-                    CircuitParameter::Scalar(time),
-                ],
-            )?;
-            return Ok(vec![CircuitValue::Wires(state.into())]);
-        }
-        let schedule = plan_pauli_evolution_with_capabilities(
-            hamiltonian,
-            width,
-            if choice.kind() == Realization::PauliRzz {
-                RealizationCapabilities::RZZ
-            } else {
-                RealizationCapabilities::EMPTY
-            },
-        )
-        .map_err(|error| static_pauli_evolution_error(&error))?;
-        for step in schedule {
-            match step.gate() {
-                PauliEvolutionGate::GlobalPhase => {
-                    let angle = self.scale_scalar(step.scale(), time)?;
-                    self.push_instruction(
-                        step.gate().as_str(),
-                        [],
-                        [CircuitParameter::Scalar(angle)],
-                    )?;
-                }
-                PauliEvolutionGate::Rz => {
-                    let [index] = step.indices() else {
-                        return Err(StaticCircuitError::Missing(
-                            "native Pauli evolution Rz selector".to_owned(),
-                        ));
-                    };
-                    let angle = self.scale_scalar(step.scale(), time)?;
-                    self.push_instruction(
-                        step.gate().as_str(),
-                        [pauli_wire(state, *index)?],
-                        [CircuitParameter::Scalar(angle)],
-                    )?;
-                }
-                PauliEvolutionGate::Rzz => {
-                    let [left, right] = step.indices() else {
-                        return Err(StaticCircuitError::Missing(
-                            "native Pauli evolution Rzz selectors".to_owned(),
-                        ));
-                    };
-                    let angle = self.scale_scalar(step.scale(), time)?;
-                    self.push_instruction(
-                        step.gate().as_str(),
-                        [pauli_wire(state, *left)?, pauli_wire(state, *right)?],
-                        [CircuitParameter::Scalar(angle)],
-                    )?;
-                }
-                _ => {
-                    let selected = step
-                        .indices()
-                        .iter()
-                        .map(|index| pauli_wire(state, *index))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    self.push_instruction(step.gate().as_str(), selected, [])?;
-                }
-            }
-        }
-        Ok(vec![CircuitValue::Wires(state.into())])
-    }
-
-    fn scale_scalar(
-        &mut self,
-        scale: f64,
-        identifier: CircuitScalarId,
-    ) -> Result<CircuitScalarId, StaticCircuitError> {
-        if let Some(CircuitScalarNode::RealBits(value)) = self.scalar_node(identifier) {
-            return self.intern_scalar(CircuitScalarNode::RealBits(
-                (scale * f64::from_bits(*value)).to_bits(),
-            ));
-        }
-        let scale = self.intern_scalar(CircuitScalarNode::RealBits(scale.to_bits()))?;
-        self.intern_scalar(CircuitScalarNode::Apply {
-            opcode: "classical.mul".to_owned(),
-            result_type: CircuitScalarType::Real,
-            attributes: Box::new([]),
-            operands: vec![scale, identifier].into_boxed_slice(),
-        })
+        Ok(vec![CircuitValue::Wires(Arc::clone(state))])
     }
 
     fn push_instruction(
@@ -6431,21 +3392,6 @@ impl StaticLowerer<'_> {
     }
 }
 
-fn static_loop_index(
-    lower: i64,
-    stride: i64,
-    logical_position: u128,
-) -> Result<i64, StaticCircuitError> {
-    let offset = i128::try_from(logical_position)
-        .ok()
-        .and_then(|position| position.checked_mul(i128::from(stride)))
-        .ok_or(StaticCircuitError::Overflow)?;
-    i128::from(lower)
-        .checked_add(offset)
-        .and_then(|value| i64::try_from(value).ok())
-        .ok_or(StaticCircuitError::Overflow)
-}
-
 fn named_call_label(symbol: &str) -> Option<String> {
     const PREFIX: &str = "__qamomile_box_";
     let local = symbol.rsplit('.').next()?;
@@ -6539,121 +3485,6 @@ fn coherent_instructions(instructions: &[StaticInstruction]) -> bool {
     })
 }
 
-fn structured_for_body_eligible(operation: &wire::OperationProto, body: &wire::BlockProto) -> bool {
-    let identity_else = operation
-        .regions
-        .get(1)
-        .and_then(|region| region.blocks.first())
-        .is_none_or(|otherwise| {
-            otherwise.operations.is_empty()
-                && otherwise.terminator.as_ref().is_some_and(|term| {
-                    term.kind == "yield"
-                        && term.operands
-                            == otherwise
-                                .arguments
-                                .iter()
-                                .map(|arg| arg.id)
-                                .collect::<Vec<_>>()
-                })
-        });
-    identity_else
-        && body
-            .terminator
-            .as_ref()
-            .is_some_and(|term| term.kind == "yield")
-        && body.operations.iter().all(|item| {
-            (item.opcode == "qcore.for"
-                && item
-                    .regions
-                    .first()
-                    .and_then(|region| region.blocks.first())
-                    .is_some_and(|body| structured_for_body_eligible(item, body)))
-                || (item.regions.is_empty()
-                    && (matches!(
-                        item.opcode.as_str(),
-                        "qcore.constant"
-                            | "qcore.stage_lift"
-                            | "qcore.reshape"
-                            | "qcore.tuple"
-                            | "qcore.unpack"
-                            | "qcore.call"
-                            | "qcore.control_call"
-                            | "qcore.adjoint_call"
-                            | "qcore.select_call"
-                            | "qcore.phase_by"
-                            | "qcore.xor_by"
-                            | "qcore.permute_by"
-                            | "classical.add"
-                            | "classical.sub"
-                            | "classical.mul"
-                            | "classical.truediv"
-                            | "classical.neg"
-                    ) || QuantumOpcode::parse_name(item.opcode.trim_start_matches("quantum."))
-                        .is_some_and(|opcode| opcode.exact_adjoint().is_some())))
-        })
-}
-
-fn native_for_body_eligible(operation: &wire::OperationProto, body: &wire::BlockProto) -> bool {
-    const COHERENT_OPCODES: &[&str] = &[
-        "qcore.constant",
-        "qcore.stage_lift",
-        "quantum.ccx",
-        "quantum.cp",
-        "quantum.cx",
-        "quantum.cz",
-        "quantum.global_phase",
-        "quantum.h",
-        "quantum.p",
-        "quantum.rx",
-        "quantum.ry",
-        "quantum.rz",
-        "quantum.rzz",
-        "quantum.s",
-        "quantum.sdg",
-        "quantum.swap",
-        "quantum.t",
-        "quantum.tdg",
-        "quantum.x",
-        "quantum.y",
-        "quantum.z",
-    ];
-    let Some(index) = body.arguments.first().map(|value| value.id) else {
-        return false;
-    };
-    let dependent = std::collections::HashSet::from([index]);
-    for item in &body.operations {
-        if !COHERENT_OPCODES.contains(&item.opcode.as_str())
-            || !item.regions.is_empty()
-            || item
-                .operands
-                .iter()
-                .any(|operand| dependent.contains(operand))
-        {
-            return false;
-        }
-    }
-    let identity_else = operation
-        .regions
-        .get(1)
-        .and_then(|region| region.blocks.first())
-        .is_none_or(|otherwise| {
-            otherwise.operations.is_empty()
-                && otherwise.terminator.as_ref().is_some_and(|terminator| {
-                    terminator.kind == "yield"
-                        && terminator.operands
-                            == otherwise
-                                .arguments
-                                .iter()
-                                .map(|argument| argument.id)
-                                .collect::<Vec<_>>()
-                })
-        });
-    body.terminator
-        .as_ref()
-        .is_some_and(|terminator| terminator.kind == "yield")
-        && identity_else
-}
-
 struct GateArguments<'a> {
     positional: &'a [CircuitValue],
     keywords: HashMap<&'a str, &'a CircuitValue>,
@@ -6682,429 +3513,13 @@ fn gate_arguments<'a>(
 fn require_wires<'a>(
     value: Option<&'a CircuitValue>,
     opcode: &str,
-) -> Result<&'a [u64], StaticCircuitError> {
+) -> Result<&'a Arc<[u64]>, StaticCircuitError> {
     match value {
         Some(CircuitValue::Wires(wires)) => Ok(wires),
         _ => Err(StaticCircuitError::Missing(format!(
             "logical wires for {opcode:?}"
         ))),
     }
-}
-
-fn scalar_identifier(value: &CircuitValue) -> Option<CircuitScalarId> {
-    match value {
-        CircuitValue::Scalar(identifier) => Some(*identifier),
-        _ => None,
-    }
-}
-
-fn circuit_value_depends_on_parameter(value: &CircuitValue, scalars: &[CircuitScalarNode]) -> bool {
-    match value {
-        CircuitValue::Scalar(identifier) => scalar_depends_on_parameter(*identifier, scalars),
-        CircuitValue::Parameter { .. } => true,
-        CircuitValue::Aggregate(values) => values
-            .iter()
-            .any(|value| circuit_value_depends_on_parameter(value, scalars)),
-        CircuitValue::Hamiltonian(_)
-        | CircuitValue::Portable(_)
-        | CircuitValue::Wires(_)
-        | CircuitValue::Unit => false,
-    }
-}
-
-fn scalar_available_at_branch_entry(
-    root: CircuitScalarId,
-    scalars: &[CircuitScalarNode],
-    measurement_prefix: u64,
-    call_prefix: u64,
-) -> bool {
-    let mut pending = vec![root];
-    let mut visited = HashSet::new();
-    while let Some(root) = pending.pop() {
-        if !visited.insert(root) {
-            continue;
-        }
-        match scalars.get(root.index() as usize) {
-            Some(CircuitScalarNode::Apply { operands, .. }) => {
-                pending.extend(operands.iter().copied());
-            }
-            Some(CircuitScalarNode::Measurement(index)) if *index >= measurement_prefix => {
-                return false;
-            }
-            Some(CircuitScalarNode::CallValue { index, .. }) if *index >= call_prefix => {
-                return false;
-            }
-            Some(CircuitScalarNode::LoopIndex(_)) | None => return false,
-            _ => {}
-        }
-    }
-    true
-}
-
-fn scalar_dependency(
-    identifier: CircuitScalarId,
-    scalars: &[CircuitScalarNode],
-    predicate: impl Fn(&CircuitScalarNode) -> bool,
-) -> bool {
-    let mut pending = vec![identifier];
-    let mut seen = HashSet::new();
-    while let Some(id) = pending.pop() {
-        if !seen.insert(id) {
-            continue;
-        }
-        if let Some(node) = scalars.get(id.index() as usize) {
-            if predicate(node) {
-                return true;
-            }
-            pending.extend(node.operands());
-        }
-    }
-    false
-}
-
-pub(crate) fn scalar_depends_on_current_shot(
-    identifier: CircuitScalarId,
-    scalars: &[CircuitScalarNode],
-) -> bool {
-    scalar_dependency(identifier, scalars, |node| {
-        matches!(node, CircuitScalarNode::CurrentShot)
-    })
-}
-
-fn scalar_depends_on_loop_index(
-    identifier: CircuitScalarId,
-    scalars: &[CircuitScalarNode],
-) -> bool {
-    scalar_dependency(identifier, scalars, |node| {
-        matches!(node, CircuitScalarNode::LoopIndex(_))
-    })
-}
-
-fn scalar_depends_on_measurement(
-    identifier: CircuitScalarId,
-    scalars: &[CircuitScalarNode],
-) -> bool {
-    scalar_dependency(identifier, scalars, |node| {
-        matches!(
-            node,
-            CircuitScalarNode::Measurement(_) | CircuitScalarNode::CallValue { .. }
-        )
-    })
-}
-
-fn plain_parameter_bindings(scalars: &[CircuitScalarNode]) -> bool {
-    scalars.iter().all(|node| match node {
-        CircuitScalarNode::Bool(_)
-        | CircuitScalarNode::Int(_)
-        | CircuitScalarNode::RealBits(_)
-        | CircuitScalarNode::Measurement(_)
-        | CircuitScalarNode::Parameter {
-            scalar_type: CircuitScalarType::Real,
-            ..
-        } => true,
-        // Every parameter-dependent expression has a first operation consuming
-        // a parameter leaf. Measurement-only result expressions remain valid.
-        CircuitScalarNode::Apply { operands, .. } => operands.iter().all(|operand| {
-            !matches!(
-                scalars[operand.index() as usize],
-                CircuitScalarNode::Parameter { .. }
-            )
-        }),
-        CircuitScalarNode::Parameter { .. }
-        | CircuitScalarNode::Indexed { .. }
-        | CircuitScalarNode::CurrentShot
-        | CircuitScalarNode::HiddenBinding(_)
-        | CircuitScalarNode::LoopIndex(_)
-        | CircuitScalarNode::CallValue { .. } => false,
-    })
-}
-
-fn scalar_depends_on_parameter(identifier: CircuitScalarId, scalars: &[CircuitScalarNode]) -> bool {
-    scalar_dependency(identifier, scalars, |node| {
-        matches!(node, CircuitScalarNode::Parameter { .. })
-    })
-}
-
-fn compact_dispatch_predicate(
-    root: CircuitScalarId,
-    scalars: &[CircuitScalarNode],
-) -> Result<CircuitDispatchPredicate, StaticCircuitError> {
-    let mut compact = Vec::new();
-    let compact_root = copy_scalar_node(root, scalars, &mut compact, &mut HashMap::new())?;
-    if compact
-        .get(compact_root.index() as usize)
-        .map(CircuitScalarNode::scalar_type)
-        != Some(CircuitScalarType::Bool)
-    {
-        return Err(StaticCircuitError::Missing(
-            "Boolean launch predicate root".to_owned(),
-        ));
-    }
-    Ok(CircuitDispatchPredicate {
-        root: compact_root,
-        scalars: compact.into_boxed_slice(),
-    })
-}
-
-pub(crate) fn compact_circuit_scalars(
-    instructions: &mut [StaticInstruction],
-    result: Option<&mut StaticCircuitValue>,
-    scalars: &[CircuitScalarNode],
-    checks: &mut [CircuitScalarCheck],
-) -> Result<Box<[CircuitScalarNode]>, StaticCircuitError> {
-    let mut compact = Vec::new();
-    let mut remap = HashMap::new();
-    for instruction in instructions {
-        remap_instruction_scalars(instruction, scalars, &mut compact, &mut remap)?;
-    }
-    if let Some(result) = result {
-        remap_result_scalars(result, scalars, &mut compact, &mut remap)?;
-    }
-    for check in checks {
-        check.root = copy_scalar_node(check.root, scalars, &mut compact, &mut remap)?;
-    }
-    Ok(compact.into_boxed_slice())
-}
-
-fn compact_retained_result_scalars(
-    result: &mut StaticCircuitValue,
-    source: &[CircuitScalarNode],
-) -> Result<Box<[CircuitScalarNode]>, StaticCircuitError> {
-    let mut pending = Vec::new();
-    collect_result_scalar_roots(result, &mut pending);
-    let mut reachable = vec![false; source.len()];
-    while let Some(identifier) = pending.pop() {
-        let index =
-            usize::try_from(identifier.index()).map_err(|_| StaticCircuitError::Overflow)?;
-        let node = source
-            .get(index)
-            .ok_or_else(|| StaticCircuitError::Missing("result scalar".to_owned()))?;
-        if std::mem::replace(&mut reachable[index], true) {
-            continue;
-        }
-        pending.extend(node.operands().iter().copied());
-    }
-
-    let mut remap = vec![None; source.len()];
-    let mut compact = Vec::new();
-    for (source_index, node) in source.iter().enumerate() {
-        if !reachable[source_index] {
-            continue;
-        }
-        let copied = match node {
-            CircuitScalarNode::Apply {
-                opcode,
-                result_type,
-                attributes,
-                operands,
-            } => CircuitScalarNode::Apply {
-                opcode: opcode.clone(),
-                result_type: *result_type,
-                attributes: attributes.clone(),
-                operands: operands
-                    .iter()
-                    .map(|operand| {
-                        remap
-                            .get(operand.index() as usize)
-                            .copied()
-                            .flatten()
-                            .ok_or_else(|| {
-                                StaticCircuitError::Missing(
-                                    "topological result scalar operand".to_owned(),
-                                )
-                            })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
-                    .into_boxed_slice(),
-            },
-            CircuitScalarNode::Indexed {
-                index,
-                elements,
-                scalar_type,
-            } => CircuitScalarNode::Indexed {
-                index: remap[index.index() as usize]
-                    .ok_or_else(|| StaticCircuitError::Missing("indexed result selector".into()))?,
-                elements: elements
-                    .iter()
-                    .map(|element| {
-                        remap[element.index() as usize].ok_or_else(|| {
-                            StaticCircuitError::Missing("indexed result element".into())
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
-                    .into_boxed_slice(),
-                scalar_type: *scalar_type,
-            },
-            other => other.clone(),
-        };
-        let identifier = CircuitScalarId(
-            u32::try_from(compact.len()).map_err(|_| StaticCircuitError::Overflow)?,
-        );
-        remap[source_index] = Some(identifier);
-        compact.push(copied);
-    }
-    remap_result_scalar_roots(result, &remap)?;
-    Ok(compact.into_boxed_slice())
-}
-
-fn collect_result_scalar_roots(result: &StaticCircuitValue, roots: &mut Vec<CircuitScalarId>) {
-    match result {
-        StaticCircuitValue::Scalar(identifier) => roots.push(*identifier),
-        StaticCircuitValue::Aggregate(values) => {
-            for value in values {
-                collect_result_scalar_roots(value, roots);
-            }
-        }
-        StaticCircuitValue::Record(fields) => {
-            for (_, value) in fields {
-                collect_result_scalar_roots(value, roots);
-            }
-        }
-        StaticCircuitValue::Unit
-        | StaticCircuitValue::Portable(_)
-        | StaticCircuitValue::Wires(_) => {}
-    }
-}
-
-fn remap_result_scalar_roots(
-    result: &mut StaticCircuitValue,
-    remap: &[Option<CircuitScalarId>],
-) -> Result<(), StaticCircuitError> {
-    match result {
-        StaticCircuitValue::Scalar(identifier) => {
-            *identifier = remap
-                .get(identifier.index() as usize)
-                .copied()
-                .flatten()
-                .ok_or_else(|| StaticCircuitError::Missing("result scalar root".to_owned()))?;
-        }
-        StaticCircuitValue::Aggregate(values) => {
-            for value in values {
-                remap_result_scalar_roots(value, remap)?;
-            }
-        }
-        StaticCircuitValue::Record(fields) => {
-            for (_, value) in fields {
-                remap_result_scalar_roots(value, remap)?;
-            }
-        }
-        StaticCircuitValue::Unit
-        | StaticCircuitValue::Portable(_)
-        | StaticCircuitValue::Wires(_) => {}
-    }
-    Ok(())
-}
-
-fn remap_result_scalars(
-    result: &mut StaticCircuitValue,
-    source: &[CircuitScalarNode],
-    target: &mut Vec<CircuitScalarNode>,
-    remap: &mut HashMap<CircuitScalarId, CircuitScalarId>,
-) -> Result<(), StaticCircuitError> {
-    match result {
-        StaticCircuitValue::Scalar(identifier) => {
-            *identifier = copy_scalar_node(*identifier, source, target, remap)?;
-        }
-        StaticCircuitValue::Aggregate(values) => {
-            for value in values {
-                remap_result_scalars(value, source, target, remap)?;
-            }
-        }
-        StaticCircuitValue::Record(fields) => {
-            for (_, value) in fields {
-                remap_result_scalars(value, source, target, remap)?;
-            }
-        }
-        StaticCircuitValue::Unit
-        | StaticCircuitValue::Portable(_)
-        | StaticCircuitValue::Wires(_) => {}
-    }
-    Ok(())
-}
-
-fn remap_instruction_scalars(
-    instruction: &mut StaticInstruction,
-    source: &[CircuitScalarNode],
-    target: &mut Vec<CircuitScalarNode>,
-    remap: &mut HashMap<CircuitScalarId, CircuitScalarId>,
-) -> Result<(), StaticCircuitError> {
-    for parameter in &mut instruction.parameters {
-        match parameter {
-            CircuitParameter::Scalar(identifier) => {
-                *identifier = copy_scalar_node(*identifier, source, target, remap)?;
-            }
-            CircuitParameter::MeasurementIndex(_)
-            | CircuitParameter::CallResult { .. }
-            | CircuitParameter::Hamiltonian(_)
-            | CircuitParameter::BooleanPlan(_)
-            | CircuitParameter::Definition(_) => {}
-        }
-    }
-    if let Some(condition) = &mut instruction.condition {
-        *condition = copy_scalar_node(*condition, source, target, remap)?;
-    }
-    for region in &mut instruction.regions {
-        for check in &mut region.scalar_checks {
-            check.root = copy_scalar_node(check.root, source, target, remap)?;
-        }
-        if let Some(result) = &mut region.return_value {
-            remap_result_scalars(result, source, target, remap)?;
-        }
-        for nested in &mut region.instructions {
-            remap_instruction_scalars(nested, source, target, remap)?;
-        }
-    }
-    Ok(())
-}
-
-fn copy_scalar_node(
-    identifier: CircuitScalarId,
-    source: &[CircuitScalarNode],
-    target: &mut Vec<CircuitScalarNode>,
-    remap: &mut HashMap<CircuitScalarId, CircuitScalarId>,
-) -> Result<CircuitScalarId, StaticCircuitError> {
-    if let Some(mapped) = remap.get(&identifier) {
-        return Ok(*mapped);
-    }
-    let node = source
-        .get(identifier.index() as usize)
-        .ok_or_else(|| StaticCircuitError::Missing("circuit scalar".to_owned()))?;
-    let copied = match node {
-        CircuitScalarNode::Apply {
-            opcode,
-            result_type,
-            attributes,
-            operands,
-        } => CircuitScalarNode::Apply {
-            opcode: opcode.clone(),
-            result_type: *result_type,
-            attributes: attributes.clone(),
-            operands: operands
-                .iter()
-                .map(|operand| copy_scalar_node(*operand, source, target, remap))
-                .collect::<Result<Vec<_>, _>>()?
-                .into_boxed_slice(),
-        },
-        CircuitScalarNode::Indexed {
-            index,
-            elements,
-            scalar_type,
-        } => CircuitScalarNode::Indexed {
-            index: copy_scalar_node(*index, source, target, remap)?,
-            elements: elements
-                .iter()
-                .map(|element| copy_scalar_node(*element, source, target, remap))
-                .collect::<Result<Vec<_>, _>>()?
-                .into_boxed_slice(),
-            scalar_type: *scalar_type,
-        },
-        other => other.clone(),
-    };
-    let index = u32::try_from(target.len()).map_err(|_| StaticCircuitError::Overflow)?;
-    let mapped = CircuitScalarId(index);
-    target.push(copied);
-    remap.insert(identifier, mapped);
-    Ok(mapped)
 }
 
 fn mapping_entries(literal: &wire::LiteralProto) -> Option<&[wire::literal_proto::Entry]> {
@@ -7145,31 +3560,6 @@ fn mapping_string_tuple_attribute<'a>(
         .collect()
 }
 
-fn adjoint_original_operation(
-    operation: &wire::OperationProto,
-    original: &str,
-) -> Result<wire::OperationProto, StaticCircuitError> {
-    let entries =
-        mapping_entries(attribute(operation, "original_attributes").ok_or_else(|| {
-            StaticCircuitError::Missing("adjoint original attributes".to_owned())
-        })?)
-        .ok_or_else(|| StaticCircuitError::Missing("adjoint original attributes".to_owned()))?;
-    Ok(wire::OperationProto {
-        opcode: original.to_owned(),
-        operands: operation.operands.clone(),
-        results: operation.results.clone(),
-        attributes: entries
-            .iter()
-            .map(|entry| wire::AttributeProto {
-                name: entry.key.clone(),
-                value: entry.value.clone(),
-            })
-            .collect(),
-        span: operation.span.clone(),
-        ..Default::default()
-    })
-}
-
 fn tuple_values(literal: &wire::LiteralProto) -> Option<&[wire::LiteralProto]> {
     let wire::literal_proto::Value::TupleValue(sequence) = literal.value.as_ref()? else {
         return None;
@@ -7182,29 +3572,6 @@ fn literal_string(literal: &wire::LiteralProto) -> Option<&str> {
         return None;
     };
     Some(value)
-}
-
-fn static_pauli_evolution_error(error: &PauliEvolutionError) -> StaticCircuitError {
-    match error {
-        PauliEvolutionError::NonHermitian => StaticCircuitError::NonHermitianPauliEvolution,
-        PauliEvolutionError::NonCommuting => StaticCircuitError::NonCommutingPauliEvolution,
-        PauliEvolutionError::Width {
-            observable_width,
-            state_width,
-        } => StaticCircuitError::InvalidSelector(format!(
-            "Hamiltonian width {observable_width} exceeds state width {state_width}"
-        )),
-        PauliEvolutionError::Observable(_)
-        | PauliEvolutionError::CommutationBudget
-        | PauliEvolutionError::ScheduleBudget => StaticCircuitError::Unsupported(error.to_string()),
-    }
-}
-
-fn pauli_wire(state: &[u64], index: u64) -> Result<u64, StaticCircuitError> {
-    let position = usize::try_from(index).map_err(|_| StaticCircuitError::Overflow)?;
-    state.get(position).copied().ok_or_else(|| {
-        StaticCircuitError::InvalidSelector(format!("Pauli index {index} is outside state width"))
-    })
 }
 
 fn flatten_coherent_wires(
@@ -7265,7 +3632,7 @@ fn pack_coherent_type(
                 StaticCircuitError::Missing("qcore.reshape source width".to_owned())
             })?;
             *position = end;
-            Ok(CircuitValue::Wires(selected.to_vec().into_boxed_slice()))
+            Ok(CircuitValue::Wires(selected.into()))
         }
         Some(SemanticType::Product(elements)) => {
             let values = elements
@@ -7368,7 +3735,7 @@ fn retain_result_value(
         CircuitValue::Portable(value) => Some(StaticCircuitValue::Portable(value.clone())),
         CircuitValue::Scalar(identifier) => Some(StaticCircuitValue::Scalar(*identifier)),
         CircuitValue::Wires(wires) if Kind::try_from(current.kind).ok()? == Kind::Quantum => {
-            Some(StaticCircuitValue::Wires(wires.clone()))
+            Some(StaticCircuitValue::Wires(wires.to_vec().into_boxed_slice()))
         }
         CircuitValue::Aggregate(values) => match Kind::try_from(current.kind).ok()? {
             Kind::Record
@@ -7478,80 +3845,6 @@ fn runtime_results_compatible(
     }
 }
 
-fn mod_pow_widths(source: &wire::TypeProto) -> Result<(usize, usize), StaticCircuitError> {
-    let mut types = TypeArena::default();
-    let scope = types.intern_scope("mod-pow-circuit");
-    let source = types.resolve_wire_type(source, &scope).map_err(|error| {
-        StaticCircuitError::Unsupported(format!("mod_pow circuit type: {error}"))
-    })?;
-    let payload = match types.get(types.strip_stage(source)) {
-        Some(SemanticType::Quantum(payload)) => *payload,
-        _ => {
-            return Err(StaticCircuitError::Realization(
-                crate::RealizationError::ArithmeticWidth,
-            ));
-        }
-    };
-    let Some(SemanticType::Product(elements)) = types.get(types.strip_stage(payload)) else {
-        return Err(StaticCircuitError::Realization(
-            crate::RealizationError::ArithmeticWidth,
-        ));
-    };
-    let [target, exponent] = elements.as_ref() else {
-        return Err(StaticCircuitError::Realization(
-            crate::RealizationError::ArithmeticWidth,
-        ));
-    };
-    let width = |element| {
-        types
-            .coherent_payload_width(element)
-            .map_err(|_| StaticCircuitError::Overflow)?
-            .and_then(|value| usize::try_from(value).ok())
-            .filter(|value| *value > 0)
-            .ok_or(StaticCircuitError::Realization(
-                crate::RealizationError::ArithmeticWidth,
-            ))
-    };
-    Ok((width(*target)?, width(*exponent)?))
-}
-
-fn mod_multi_pow_widths(source: &wire::TypeProto) -> Result<(usize, usize), StaticCircuitError> {
-    let mut types = TypeArena::default();
-    let scope = types.intern_scope("mod-multi-pow-circuit");
-    let source = types.resolve_wire_type(source, &scope).map_err(|error| {
-        StaticCircuitError::Unsupported(format!("mod_multi_pow circuit type: {error}"))
-    })?;
-    let payload = match types.get(types.strip_stage(source)) {
-        Some(SemanticType::Quantum(payload)) => *payload,
-        _ => {
-            return Err(StaticCircuitError::Realization(
-                crate::RealizationError::ArithmeticWidth,
-            ));
-        }
-    };
-    let Some(SemanticType::Product(elements)) = types.get(types.strip_stage(payload)) else {
-        return Err(StaticCircuitError::Realization(
-            crate::RealizationError::ArithmeticWidth,
-        ));
-    };
-    let [coordinates, target] = elements.as_ref() else {
-        return Err(StaticCircuitError::Realization(
-            crate::RealizationError::ArithmeticWidth,
-        ));
-    };
-    let width = |element| {
-        types
-            .coherent_payload_width(element)
-            .map_err(|_| StaticCircuitError::Overflow)?
-            .and_then(|value| usize::try_from(value).ok())
-            .filter(|value| *value > 0)
-            .ok_or(StaticCircuitError::Realization(
-                crate::RealizationError::ArithmeticWidth,
-            ))
-    };
-    Ok((width(*coordinates)?, width(*target)?))
-}
-
 fn retain_array_result(
     values: &[CircuitValue],
     element_type: &wire::TypeProto,
@@ -7636,15 +3929,6 @@ fn circuit_scalar_type(source: &wire::TypeProto) -> Option<CircuitScalarType> {
     circuit_scalar_type_from_name(&current.name)
 }
 
-fn circuit_scalar_type_from_name(name: &str) -> Option<CircuitScalarType> {
-    match name {
-        "Bit" | "Bool" => Some(CircuitScalarType::Bool),
-        "Int" => Some(CircuitScalarType::Int),
-        "Real" => Some(CircuitScalarType::Real),
-        _ => None,
-    }
-}
-
 fn is_complex_scalar_type(source: &wire::TypeProto) -> bool {
     use wire::type_proto::Kind;
 
@@ -7678,46 +3962,6 @@ fn product_of_quantum_arity(source: &wire::TypeProto) -> Option<usize> {
     let product = strip_staged_type(source)?;
     (product.kind() == Kind::Product && product.arguments.iter().all(is_top_level_quantum_type))
         .then_some(product.arguments.len())
-}
-
-enum ParameterType<'a> {
-    Scalar(CircuitScalarType),
-    Complex,
-    Array(u64),
-    Product(usize),
-    Record(&'a [(String, TypeId)]),
-}
-
-impl<'a> ParameterType<'a> {
-    fn of(types: &'a TypeArena, type_id: TypeId) -> Result<Option<Self>, StaticCircuitError> {
-        let dimension = match types.get(types.strip_stage(type_id)) {
-            Some(SemanticType::Array { shape, .. }) => shape.first(),
-            Some(SemanticType::Word { width, .. }) => Some(width),
-            Some(SemanticType::Product(elements)) => {
-                return Ok(Some(Self::Product(elements.len())));
-            }
-            Some(SemanticType::Record { fields, .. }) => return Ok(Some(Self::Record(fields))),
-            Some(SemanticType::Scalar(ScalarType::Complex)) => return Ok(Some(Self::Complex)),
-            Some(SemanticType::Scalar(scalar)) => {
-                return Ok(circuit_scalar_type_from_name(scalar.as_str()).map(Self::Scalar));
-            }
-            _ => return Ok(None),
-        };
-        if let Some(Dimension::Fixed(extent)) = dimension {
-            Ok(Some(Self::Array(*extent)))
-        } else {
-            Err(StaticCircuitError::Unsupported(
-                "aggregate circuit parameters require fixed shapes".to_owned(),
-            ))
-        }
-    }
-
-    fn array_extent(types: &'a TypeArena, type_id: TypeId) -> Option<u64> {
-        match Self::of(types, type_id).ok()? {
-            Some(Self::Array(extent)) => Some(extent),
-            _ => None,
-        }
-    }
 }
 
 fn strip_staged_type(source: &wire::TypeProto) -> Option<&wire::TypeProto> {
@@ -7772,6 +4016,82 @@ fn dynamic_if_result_error() -> StaticCircuitError {
     StaticCircuitError::Unsupported(
         "dynamic qcore.if branches return incompatible values".to_owned(),
     )
+}
+
+fn plain_parameter_bindings(scalars: &[CircuitScalarNode]) -> bool {
+    scalars.iter().all(|node| match node {
+        CircuitScalarNode::Bool(_)
+        | CircuitScalarNode::Int(_)
+        | CircuitScalarNode::RealBits(_)
+        | CircuitScalarNode::Measurement(_)
+        | CircuitScalarNode::Parameter {
+            scalar_type: CircuitScalarType::Real,
+            ..
+        } => true,
+        // Every parameter-dependent expression has a first operation consuming
+        // a parameter leaf. Measurement-only result expressions remain valid.
+        CircuitScalarNode::Apply { operands, .. } => operands.iter().all(|operand| {
+            !matches!(
+                scalars[operand.index() as usize],
+                CircuitScalarNode::Parameter { .. }
+            )
+        }),
+        CircuitScalarNode::Parameter { .. }
+        | CircuitScalarNode::Indexed { .. }
+        | CircuitScalarNode::CurrentShot
+        | CircuitScalarNode::HiddenBinding(_)
+        | CircuitScalarNode::LoopIndex(_)
+        | CircuitScalarNode::CallValue { .. } => false,
+    })
+}
+
+fn circuit_scalar_type_from_name(name: &str) -> Option<CircuitScalarType> {
+    match name {
+        "Bit" | "Bool" => Some(CircuitScalarType::Bool),
+        "Int" => Some(CircuitScalarType::Int),
+        "Real" => Some(CircuitScalarType::Real),
+        _ => None,
+    }
+}
+
+enum ParameterType<'a> {
+    Scalar(CircuitScalarType),
+    Complex,
+    Array(u64),
+    Product(usize),
+    Record(&'a [(String, TypeId)]),
+}
+
+impl<'a> ParameterType<'a> {
+    fn of(types: &'a TypeArena, type_id: TypeId) -> Result<Option<Self>, StaticCircuitError> {
+        let dimension = match types.get(types.strip_stage(type_id)) {
+            Some(SemanticType::Array { shape, .. }) => shape.first(),
+            Some(SemanticType::Word { width, .. }) => Some(width),
+            Some(SemanticType::Product(elements)) => {
+                return Ok(Some(Self::Product(elements.len())));
+            }
+            Some(SemanticType::Record { fields, .. }) => return Ok(Some(Self::Record(fields))),
+            Some(SemanticType::Scalar(ScalarType::Complex)) => return Ok(Some(Self::Complex)),
+            Some(SemanticType::Scalar(scalar)) => {
+                return Ok(circuit_scalar_type_from_name(scalar.as_str()).map(Self::Scalar));
+            }
+            _ => return Ok(None),
+        };
+        if let Some(Dimension::Fixed(extent)) = dimension {
+            Ok(Some(Self::Array(*extent)))
+        } else {
+            Err(StaticCircuitError::Unsupported(
+                "aggregate circuit parameters require fixed shapes".to_owned(),
+            ))
+        }
+    }
+
+    fn array_extent(types: &'a TypeArena, type_id: TypeId) -> Option<u64> {
+        match Self::of(types, type_id).ok()? {
+            Some(Self::Array(extent)) => Some(extent),
+            _ => None,
+        }
+    }
 }
 
 fn display_type(source: &wire::TypeProto) -> String {

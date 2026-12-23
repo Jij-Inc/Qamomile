@@ -62,10 +62,13 @@ def module_belongs_to_package(module: griffe.Module, package_dir: Path) -> bool:
 def get_public_non_module_members(
     obj: griffe.Module | griffe.Class,
 ) -> dict[str, griffe.Object]:
-    """Get all public members of a module or class, excluding submodules."""
+    """List public members, respecting an explicit package export list."""
+    exports = (
+        obj.exports if isinstance(obj, griffe.Module) and obj.is_init_module else None
+    )
     result: dict[str, griffe.Object] = {}
     for name, member in obj.members.items():
-        if not is_public(name):
+        if not is_public(name) or (exports is not None and name not in exports):
             continue
         resolved = resolve_member(member)
         if resolved is None:

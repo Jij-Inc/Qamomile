@@ -92,7 +92,7 @@ impl ShotExecutionHandle {
         let circuit = program
             .static_circuit_with_lowering(config)
             .map_err(value_error)?;
-        let abi = owner.verified.artifact_abi().map_err(value_error)?;
+        let abi = owner.verified().artifact_abi().map_err(value_error)?;
         let seed = seed.map_or(ShotSeedPolicy::ProviderDefault, ShotSeedPolicy::Seeded);
         let state =
             ShotExecutionState::new(circuit, bindings, abi.result_abi().to_vec(), shots, seed)
@@ -106,15 +106,17 @@ impl ShotExecutionHandle {
             .map_err(value_error)?
             .map(|request| {
                 let width = request.result_width();
+                let sampled_width = u32::try_from(width).map_err(value_error)?;
+                let shots = request.shots();
+                let seed = request.seed();
+                let interface = request.interface();
+                let circuit = circuit_projection(request.into_circuit(), sampled_width)?;
                 Ok(ShotExecutionRequest {
-                    circuit: circuit_projection(
-                        request.circuit(),
-                        u32::try_from(width).map_err(value_error)?,
-                    )?,
-                    shots: request.shots(),
-                    seed: request.seed(),
+                    circuit,
+                    shots,
+                    seed,
                     result_abi: shot_segment_result_abi(width).map_err(value_error)?,
-                    interface: request.interface(),
+                    interface,
                 })
             })
             .transpose()
@@ -185,7 +187,7 @@ fn validate_shot_segment_interface(
     #[gen_stub(override_type(type_repr = "bytes"))] result_abi: &[u8],
 ) -> PyResult<()> {
     let owner = program_owner(payload)?;
-    validate_interface(&owner.verified, receipt, parameter_abi, result_abi).map_err(value_error)
+    validate_interface(owner.verified(), receipt, parameter_abi, result_abi).map_err(value_error)
 }
 
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {

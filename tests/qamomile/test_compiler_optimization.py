@@ -1,5 +1,6 @@
 """Independent compiler extensions reuse defaults and preserve source authority."""
 
+import hashlib
 import importlib.util
 from dataclasses import replace
 from pathlib import Path
@@ -102,6 +103,77 @@ class HadamardConjugation:
     assert qm.execute(restored, on=qm.Reference(), shots=4).counts == {(1,): 4}
 
 
+def test_default_and_disabled_optimization_match_explicit_pipelines():
+    """Compile and run use one pipeline before planning and keep the source study."""
+    program = qm.build_source(SOURCE.replace("qm.z(state)", "qm.h(state)")).specialize(
+        "sample"
+    )
+    target = qm.Reference()
+    default = qm.compile(program, to=target)
+    off = qm.compile(program, to=target, optimizer=None)
+    standard = OptimizationPipeline.standard()
+    assert serialize(default) == serialize(
+        qm.compile(program, to=target, optimizer=standard)
+    )
+    assert serialize(off) == serialize(
+        qm.compile(program, to=target, optimizer=OptimizationPipeline())
+    )
+    assert default.execution_identity != off.execution_identity
+    assert export_payload(default) != export_payload(off) == program.to_bytes()
+    assert default.report.stages[:2] == (
+        "rust-qcore-standard-optimization",
+        "native-lowering-planning",
+    )
+    assert "rust-qcore-standard-optimization" not in off.report.stages
+    assert (
+        default.report.resources
+        == off.report.resources
+        == qm.resources.logical(program)
+    )
+    assert (
+        qm.run(program, on=target).artifact.execution_identity
+        == default.execution_identity
+    )
+    assert (
+        qm.run(program, on=target, optimizer=None).artifact.execution_identity
+        == off.execution_identity
+    )
+    assert qm.run(off, on=target).artifact is off
+    with pytest.raises(TypeError, match="optimizer"):
+        qm.run(off, on=target, optimizer=None)
+
+
+def test_prepared_source_preserves_the_selection_and_original_study():
+    """Recompiling a retained input preserves its seed, callbacks and original costs."""
+    program = _program()
+    target = qm.Reference()
+    rewrite = Conjugation()
+    context = OptimizationContext(target.fingerprint, frozenset())
+    identities = set()
+    for seed in (1, 2):
+        prepared = OptimizationPipeline((rewrite,), seed=seed)._prepare(
+            program, context
+        )
+        artifact = qm.compile(prepared, to=target)
+        assert artifact.report.resources == qm.resources.logical(program)
+        assert artifact.source_digest.hex() == program.semantic_digest
+        assert export_payload(artifact) == prepared.to_bytes()
+        assert "rust-qcore-standard-optimization" not in artifact.report.stages
+        assert (
+            deserialize(serialize(artifact)).execution_identity
+            == artifact.execution_identity
+        )
+        identities.add(artifact.execution_identity)
+        for replacement in (
+            None,
+            OptimizationPipeline.standard(),
+            OptimizationPipeline((rewrite,)),
+        ):
+            with pytest.raises(qm.ArtifactError, match="Q7802.*original program"):
+                qm.compile(prepared, to=target, optimizer=replacement)
+    assert len(identities) == len(rewrite.calls) == 2
+
+
 def test_partial_replacement_and_empty_pipeline_do_not_rerun_standard():
     """Explicit pipelines replace only optional optimization, never verification."""
     program = qm.build_source(
@@ -149,12 +221,12 @@ def feedback(offset: qm.Const[qm.Int], enabled: qm.Const[qm.Int]) -> qm.Shot[qm.
     assert "offset" in original_branch.attribute("output_names")
 
     observer = Observer()
-    optimizer = {
-        "default": None,
-        "empty": OptimizationPipeline(),
-        "custom": OptimizationPipeline((observer,)),
+    options = {
+        "default": {},
+        "empty": {"optimizer": OptimizationPipeline()},
+        "custom": {"optimizer": OptimizationPipeline((observer,))},
     }[selection]
-    artifact = qm.compile(program, to=qm.Reference(), optimizer=optimizer)
+    artifact = qm.compile(program, to=qm.Reference(), **options)
     prepared = qm.Program.from_bytes(export_payload(artifact))
     branch = next(
         op for op in prepared.entry.body.operations if op.opcode == "qcore.if"
@@ -165,7 +237,7 @@ def feedback(offset: qm.Const[qm.Int], enabled: qm.Const[qm.Int]) -> qm.Shot[qm.
 
     assert program.to_bytes() == original
     assert artifact.report.resources._semantic_source().to_bytes() == original
-    if optimizer is not None:
+    if selection != "default":
         receipt = dict(artifact.metadata.entries)["qamomile.optimization.v1"]
         selected = program._native_program().restore_optimization(receipt)
         assert selected.to_bytes() == original
@@ -203,7 +275,7 @@ def cleanup(unused: qm.Const[qm.Int]) -> qm.Shot[qm.Bit]:
 
 
 def test_load_reference_artifact_before_conditional_capture_pruning():
-    """Replay the same cleanup saved by 833945cdb with its original captures."""
+    """Replay a cleanup artifact saved before unused branch captures were pruned."""
     fixture = Path(__file__).with_name("fixtures") / "conditional_cleanup_reference.qma"
     artifact = deserialize(fixture.read_bytes())
     assert qm.execute(artifact, on=qm.Reference(), shots=4, seed=7).counts == {(1,): 4}
@@ -257,6 +329,41 @@ def test_identity_includes_pass_configuration_policy_and_result():
     assert first.execution_identity != second.execution_identity
     assert first.execution_identity == repeated.execution_identity
     assert serialize(first) == serialize(repeated)
+
+
+def test_receipt_keeps_a_fixed_size_target_digest_and_full_execution_identity():
+    """Long target IDs retain their exact meaning for passes, storage and execution."""
+
+    def compile_for(fingerprint):
+        class CustomReference(qm.Reference):
+            @property
+            def fingerprint(self):
+                return fingerprint
+
+        observer = Observer()
+        target = CustomReference()
+        artifact = qm.compile(
+            program, to=target, optimizer=OptimizationPipeline((observer,))
+        )
+        assert observer.calls[0][1].target_fingerprint == fingerprint
+        restored = deserialize(serialize(artifact))
+        assert restored.target_fingerprint == fingerprint
+        assert restored.execution_identity == artifact.execution_identity
+        assert qm.execute(restored, on=target, shots=1).counts == {(1,): 1}
+        receipt = dict(restored.metadata.entries)["qamomile.optimization.v1"]
+        assert receipt.startswith(b"QAMOPT02")
+        assert receipt[56:88] == hashlib.sha256(fingerprint.encode()).digest()
+        return receipt
+
+    program = _program()
+    prefix = "a" * 4096
+    short = compile_for("short")
+    boundary = compile_for(prefix)
+    long = compile_for(prefix + "b")
+    assert len(short) == len(boundary) == len(long)
+    assert prefix.encode() not in long
+    assert long == compile_for(prefix + "b")
+    assert long != compile_for(prefix + "π")
 
 
 def test_rewrite_and_receipt_fail_closed():

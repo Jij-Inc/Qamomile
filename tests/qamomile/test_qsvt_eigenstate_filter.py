@@ -22,8 +22,8 @@ from qamomile.stdlib import (
     pauli_block_encoding,
     qsvt_filter_projector,
     signals,
-    synthesize_qsvt_polynomial,
 )
+from qamomile.stdlib.qsvt import synthesize_qsvt_polynomial
 
 from .test_qsvt_filter_stdlib import exercise_qsvt_filter_backend
 

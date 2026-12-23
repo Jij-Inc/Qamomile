@@ -23,12 +23,12 @@ from qamomile.stdlib import (
     qft,
     subtract_registers,
     suzuki_trotter,
-    uniformly_controlled_angles,
     uniformly_controlled_ry,
     uniformly_controlled_ry_from_angles,
     windowed_phase_estimation,
     xor_lookup,
 )
+from qamomile.stdlib.uniformly_controlled import uniformly_controlled_angles
 
 
 def _kikuchi_entry_values(

@@ -12,58 +12,83 @@ import qamomile as qm
 from qamomile.ir import Program
 from qamomile.observable import Hamiltonian, _hamiltonian_from_native_header
 
+from .._ommx import OMMXProblem
 from ..converter import Converter, Problem, ProblemT, decision_bits
-from ..model import BinaryDomain, BinaryModel, DecodedSample, DecodedSamples, VarType
+from ..model import BinaryDomain, BinaryModel, DecodedSamples, VarType
+from ._encoding import (
+    OccupationSite,
+    binary_coordinates,
+    encode_occupations,
+    mode_coordinates,
+    occupation_sites,
+)
 from ._programs import _fqaoa_sample, _fqaoa_sample_without_givens
 
 
 class FQAOAConverter(Converter[qm.RunRecord, DecodedSamples, ProblemT]):
-    """Encode binary variables as fermionic modes in a fixed particle sector.
+    """Encode binary and bounded integer variables in a fixed particle sector.
+
+    An integer with bounds [L, U] occupies U - L modes. Its value is L plus
+    the number of occupied modes. An equality fixing the sum to K therefore
+    selects K minus the sum of the lower bounds as the particle count.
+    Decoding evaluates the original variables and constraints.
+
+    OMMX variables are ordered by subscripts, then by name and ID. If no
+    variable has subscripts, only the ID determines the order. Binary inputs
+    retain a complete zero-based grid of (site, orbital) subscripts. Other
+    binary inputs use one site per variable with one orbital per site.
 
     Args:
-        problem (Problem): A binary model or an OMMX instance of binary modes.
-        particles (int): Number of particles conserved by the mixer.
-        layout (Mapping[int, tuple[int, int]] | None): For a BinaryModel,
-            each variable's (site, orbital). OMMX uses variable subscripts.
+        problem (Problem): A binary model or an OMMX instance with independent
+            binary or bounded integer variables.
+        particles (int | None): Number of particles conserved by the mixer.
+            Omit it when an active OMMX equality fixes the total occupation.
+        layout (Mapping[int, tuple[int, int]] | None): Each variable's
+            (site, orbital) for a BinaryModel. Omit this for OMMX inputs.
     """
 
     def __init__(
         self,
         problem: ProblemT,
         *,
-        particles: int,
+        particles: int | None = None,
         layout: Mapping[int, tuple[int, int]] | None = None,
     ) -> None:
         """Prepare the native geometry, cost operator and measurement order.
 
         Args:
             problem (Problem): Binary polynomial or OMMX instance.
-            particles (int): Fixed occupation count from zero through the width.
+            particles (int | None): Fixed occupation count from zero through
+                the encoded width, excluding integer lower bounds. By default,
+                infer it from active OMMX equalities fixing the same total.
             layout (Mapping[int, tuple[int, int]] | None): Required mode
-                coordinates for a BinaryModel. OMMX variables provide subscripts.
+                coordinates for a BinaryModel. For OMMX integers, equal widths
+                use one site per variable. Unequal widths use a single line
+                of modes in site order without padding.
 
         Raises:
-            ValueError: If the cost, active constraints, coordinates or particle
-                count cannot be represented by the fermionic circuit.
-            TypeError: If particles or layout has the wrong type.
+            ValueError: If the particle count is missing and cannot be inferred,
+                or the circuit cannot represent the problem or layout.
+            TypeError: If problem, particles or layout has the wrong type.
+            ImportError: If integer substitution is unavailable in OMMX.
         """
-        if type(particles) is not int:
+        if particles is not None and type(particles) is not int:
             raise TypeError("particles must be an integer")
-        if layout is not None and not isinstance(layout, Mapping):
-            raise TypeError("FQAOA layout must map variable IDs to (site, orbital)")
         self._particles = particles
-        self._binary_layout = None if layout is None else MappingProxyType(dict(layout))
+        self._sites: tuple[OccupationSite, ...] | None = None
+        self._binary_layout = (
+            MappingProxyType(dict(layout)) if isinstance(layout, Mapping) else layout
+        )
         super().__init__(problem)
         if self.model.order > 2:
             raise ValueError("FQAOA requires a quadratic or linear binary model")
         coordinates: Mapping[int, tuple[int, int]]
-        if isinstance(problem, ommx.v1.Instance):
-            coordinates = {
-                variable.id: (variable.subscripts[0], variable.subscripts[1])
-                for variable in problem.decision_variables
-            }
+        if self._sites:
+            coordinates = mode_coordinates(self._sites)
+        elif isinstance(problem, ommx.v1.Instance):
+            coordinates = binary_coordinates(problem)
         else:
-            assert self._binary_layout is not None  # Verified for BinaryModel input.
+            assert self._binary_layout is not None
             coordinates = self._binary_layout
         positions = [coordinates[i] for i in self.model.variables]
         derive = getattr(self.model._native_model, "fqaoa_plan", None)
@@ -83,24 +108,97 @@ class FQAOAConverter(Converter[qm.RunRecord, DecodedSamples, ProblemT]):
             self._decode_cell_limit,
         ) = _decode_native_plan(self._native_plan, self.model.variables)
 
-    def verify(self, problem: Problem) -> None:
-        """Check the binary mode layout, particle sector and active equalities.
-
-        The normalized cost must also have degree at most two. For OMMX, this
-        degree is known after binary powers are reduced during conversion.
+    def _prepare_ommx(self, instance: ommx.v1.Instance) -> OMMXProblem:
+        """Use unit-weight occupations for integers and keep binary IDs intact.
 
         Args:
-            problem (Problem): The original input, before constraint handling.
+            instance (ommx.v1.Instance): Original verified problem.
+
+        Returns:
+            OMMXProblem: Working cost paired with the original evaluation.
 
         Raises:
-            ValueError: If the cost, particle sector, mode coordinates or
-                constraints cannot be represented by the fermionic circuit.
+            ImportError: If integer substitution is unavailable in OMMX.
         """
+        if self._sites:
+            return encode_occupations(instance, self._sites)
+        return super()._prepare_ommx(instance)
+
+    def verify(self, problem: Problem) -> None:
+        """Check the mode layout, particle sector and active equalities.
+
+        Construction fixes the occupation sites and count. Later calls check
+        the supplied problem against that count without changing the plan.
+
+        Args:
+            problem (Problem): Original input, before constraint handling.
+
+        Raises:
+            TypeError: If the supplied layout is not a mapping.
+            ValueError: If the cost, sector, modes or constraints are unsupported.
+        """
+        particles = self._particles
+        if isinstance(problem, BinaryModel) and particles is None:
+            raise ValueError("FQAOA requires particles for a BinaryModel")
+        constraints = (
+            problem.constraints if isinstance(problem, ommx.v1.Instance) else []
+        )
+        if particles is None and not constraints:
+            raise ValueError(
+                "Specify particles when the OMMX instance has no active constraints"
+            )
+
+        sites = self._verify_layout(problem)
+        if sites:
+            width = sum(len(site.bit_ids) for site in sites)
+        elif isinstance(problem, BinaryModel):
+            width = problem.num_variables
+        else:
+            width = len(problem.decision_variables)
+        if width < 2:
+            raise ValueError("FQAOA requires at least two fermionic modes")
+        if particles is not None and not 0 <= particles <= width:
+            raise ValueError("particles must lie between zero and the mode count")
+
+        if constraints:
+            assert isinstance(problem, ommx.v1.Instance)
+            variable_ids = {v.id for v in problem.decision_variables}
+            lower = sum(site.lower for site in sites)
+            atol = ommx.get_default_atol()
+            for constraint in constraints:
+                count = _particle_count(
+                    constraint, variable_ids, lower, width, atol=atol
+                )
+                if particles is None:
+                    particles = count
+                elif count != particles:
+                    raise ValueError(
+                        f"particles={particles} is inconsistent with cardinality constraint {constraint.id}"
+                    )
+        if self._sites is None:
+            self._sites = sites
+            self._particles = particles
+
+    def _verify_layout(self, problem: Problem) -> tuple[OccupationSite, ...]:
+        """Verify the original variable layout before integer substitution.
+
+        Args:
+            problem (Problem): Original binary model or OMMX instance.
+
+        Returns:
+            tuple[OccupationSite, ...]: Sites for integer encoding, empty for
+            inputs that already have one bit per mode.
+
+        Raises:
+            TypeError: If the supplied layout is not a mapping.
+            ValueError: If the variables or layout are invalid.
+        """
+        layout = self._binary_layout
+        if layout is not None and not isinstance(layout, Mapping):
+            raise TypeError("FQAOA layout must map variable IDs to (site, orbital)")
         if isinstance(problem, BinaryModel):
             if problem.vartype is not VarType.BINARY or problem.order > 2:
                 raise ValueError("FQAOA requires a quadratic or linear binary model")
-            width = problem.num_variables
-            layout = self._binary_layout
             if (
                 layout is None
                 or any(type(i) is not int for i in layout)
@@ -126,30 +224,22 @@ class FQAOAConverter(Converter[qm.RunRecord, DecodedSamples, ProblemT]):
                     "an OMMX variable is fixed or dependent"
                 )
             variables = problem.decision_variables
-            width = len(variables)
-            if any(v.kind != v.BINARY for v in variables):
-                raise ValueError("FQAOA decision variables must all be binary")
-            if self._binary_layout is not None:
+            if any(v.kind not in (v.BINARY, v.INTEGER) for v in variables):
                 raise ValueError(
-                    "FQAOA reads the layout of OMMX variables from their subscripts"
+                    "FQAOA decision variables must all be binary or integer"
                 )
-            for variable in variables:
-                if len(variable.subscripts) != 2 or any(
-                    index < 0 for index in variable.subscripts
-                ):
-                    raise ValueError(
-                        "FQAOA variables must each have two nonnegative subscripts (site, orbital)"
-                    )
-        if width < 2:
-            raise ValueError("FQAOA requires at least two fermionic modes")
-        if not 0 <= self.particles <= width:
-            raise ValueError("particles must lie between zero and the mode count")
-        if isinstance(problem, ommx.v1.Instance):
-            _validate_particle_constraints(problem, self.particles)
+            if layout is not None:
+                raise ValueError(
+                    "FQAOA derives the layout automatically for OMMX inputs"
+                )
+            if any(v.kind == v.INTEGER for v in variables):
+                return occupation_sites(problem)
+        return ()
 
     @property
     def particles(self) -> int:
         """Return the fixed number of prepared particles."""
+        assert self._particles is not None
         return self._particles
 
     @property
@@ -164,7 +254,11 @@ class FQAOAConverter(Converter[qm.RunRecord, DecodedSamples, ProblemT]):
 
     @property
     def variable_order(self) -> tuple[int, ...]:
-        """Return the decision-variable ID at each measured mode position."""
+        """Return the working binary ID at each measured mode position.
+
+        Integer variables use generated mode IDs. Decoding restores the
+        original integer IDs and their lower bounds.
+        """
         return self._variable_order
 
     @property
@@ -220,6 +314,7 @@ class FQAOAConverter(Converter[qm.RunRecord, DecodedSamples, ProblemT]):
 
         Raises:
             ValueError: If the measurement signature or width does not match.
+            TypeError: If the native plan is unavailable or returns malformed rows.
         """
         result = decision_bits(data, self.num_qubits)
         rows = tuple(
@@ -235,58 +330,68 @@ class FQAOAConverter(Converter[qm.RunRecord, DecodedSamples, ProblemT]):
         decode = getattr(self._native_plan, "decode", None)
         if not callable(decode):
             raise TypeError("Q7590: native FQAOA planning is unavailable")
-        samples = _decode_native_samples(
-            decode(rows),
+        return DecodedSamples[BinaryDomain]._from_native_rows(
+            VarType.BINARY,
             self.model.variables,
+            decode(rows),
+            diagnostic="Q7590: malformed native FQAOA plan",
         )
-        try:
-            return DecodedSamples[BinaryDomain](VarType.BINARY, samples)
-        except (TypeError, ValueError) as error:
-            raise TypeError("Q7590: malformed native FQAOA plan") from error
 
 
-def _validate_particle_constraints(instance: ommx.v1.Instance, particles: int) -> None:
-    """Accept only equalities fixing the total number of occupied modes.
+def _particle_count(
+    constraint: ommx.v1.Constraint,
+    variable_ids: set[int],
+    lower: int,
+    width: int,
+    *,
+    atol: float,
+) -> int:
+    """Read the occupation count fixed by a total particle-number equality.
 
     Args:
-        instance (ommx.v1.Instance): Original OMMX problem.
-        particles (int): Number of particles prepared by the circuit.
+        constraint (ommx.v1.Constraint): Active constraint on the original problem.
+        variable_ids (set[int]): All decision-variable IDs in the problem.
+        lower (int): Sum of the lower bounds.
+        width (int): Number of binary occupation modes.
+        atol (float): Exclusive absolute tolerance for the original equality residual.
+
+    Returns:
+        int: The particle count, allowing one ULP of roundoff in the ratio.
 
     Raises:
-        ValueError: If any active constraint differs from the required sector.
+        ValueError: If the equality does not fix a valid total occupation.
     """
-    constraints = instance.constraints
-    if not constraints:
-        return
-    variable_ids = {variable.id for variable in instance.decision_variables}
-    for constraint in constraints:
-        function = constraint.function
-        terms = function.linear_terms
-        weights = set(terms.values())
-        if (
-            constraint.equality != ommx.v1.Constraint.EQUAL_TO_ZERO
-            or function.degree() != 1
-            or set(terms) != variable_ids
-            or len(weights) != 1
-        ):
-            raise ValueError(
-                f"FQAOA cannot enforce constraint {constraint.id}: expected a total particle-number equality"
-            )
-        target_particles = -function.constant_term / weights.pop()
-        if abs(target_particles - particles) > math.ulp(float(particles)):
-            raise ValueError(
-                f"particles={particles} is inconsistent with cardinality constraint {constraint.id}"
-            )
-    # Equal coefficients give every state in this sector the same constraint value.
-    reference = {
-        variable: int(i < particles) for i, variable in enumerate(variable_ids)
-    }
-    evaluation = instance.evaluate(reference)
-    for constraint in constraints:
-        if not evaluation.get_constraint_by_id(constraint.id).feasible:
-            raise ValueError(
-                f"particles={particles} is infeasible for cardinality constraint {constraint.id}"
-            )
+    function = constraint.function
+    terms = function.linear_terms
+    weights = set(terms.values())
+    if (
+        constraint.equality != ommx.v1.Constraint.EQUAL_TO_ZERO
+        or function.degree() != 1
+        or set(terms) != variable_ids
+        or len(weights) != 1
+        or 0 in weights
+    ):
+        raise ValueError(
+            f"FQAOA cannot enforce constraint {constraint.id}: expected a total particle-number equality"
+        )
+    weight = weights.pop()
+    rhs = -function.constant_term
+    target = rhs / weight
+    if not math.isfinite(target):
+        raise ValueError(f"Nonfinite particle count in constraint {constraint.id}")
+    total = round(target)
+    particles = total - lower
+    if not 0 <= particles <= width or abs(target - total) > math.ulp(float(total)):
+        raise ValueError(
+            f"Cardinality constraint {constraint.id} must specify an integer "
+            "particle count between zero and the mode count"
+        )
+    residual = abs(weight * total - rhs)
+    if not math.isfinite(residual) or residual >= atol:
+        raise ValueError(
+            f"particles={particles} is infeasible for cardinality constraint {constraint.id}"
+        )
+    return particles
 
 
 def _decode_native_plan(
@@ -363,36 +468,6 @@ def _decode_native_plan(
         row_limit,
         cell_limit,
     )
-
-
-def _decode_native_samples(
-    projection: object,
-    variables: tuple[int, ...],
-) -> tuple[DecodedSample, ...]:
-    """Validate one native FQAOA decode projection."""
-
-    if not isinstance(projection, list):
-        raise TypeError("Q7590: malformed native FQAOA plan")
-    samples: list[DecodedSample] = []
-    for row in projection:
-        if (
-            not isinstance(row, tuple)
-            or len(row) != 3
-            or not isinstance(row[0], list)
-            or len(row[0]) != len(variables)
-            or any(type(value) is not int for value in row[0])
-            or not isinstance(row[1], float)
-            or type(row[2]) is not int
-        ):
-            raise TypeError("Q7590: malformed native FQAOA plan")
-        samples.append(
-            DecodedSample._from_native(
-                tuple(zip(variables, row[0], strict=True)),
-                row[1],
-                row[2],
-            )
-        )
-    return tuple(samples)
 
 
 __all__ = ["FQAOAConverter"]

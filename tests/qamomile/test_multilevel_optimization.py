@@ -291,16 +291,17 @@ def test_structured_target_accepts_high_levels_and_rejects_late_projection():
 
 
 @pytest.mark.parametrize(
-    "optimizer",
+    ("options", "cancels"),
     [
-        None,
-        OptimizationPipeline(),
-        OptimizationPipeline.standard(),
-        OptimizationPipeline.multilevel(family=False),
+        ({}, True),
+        ({"optimizer": None}, False),
+        ({"optimizer": OptimizationPipeline()}, False),
+        ({"optimizer": OptimizationPipeline.standard()}, True),
+        ({"optimizer": OptimizationPipeline.multilevel(family=False)}, True),
     ],
-    ids=["default", "empty", "standard", "multilevel"],
+    ids=["default", "off", "empty", "standard", "multilevel"],
 )
-def test_inverse_callable_cancellation_uses_defined_execution_domain(optimizer):
+def test_inverse_callable_cancellation_uses_defined_execution_domain(options, cancels):
     """Cancellation does not require totality; disabling it retains runtime checks."""
     source = qm.build_source("""import qamomile as qm
 @qm.qkernel
@@ -315,12 +316,12 @@ def sample(i: qm.Param[qm.Int]) -> qm.Shot[qm.Bits[1]]:
     artifact = qm.compile(
         source,
         to=qm.Reference(),
-        optimizer=optimizer,
+        **options,
     )
     assert qm.execute(
         artifact, on=qm.Reference(), parameters={"i": 0}, shots=1
     ).counts == {(0,): 1}
-    if optimizer == OptimizationPipeline():
+    if not cancels:
         with pytest.raises(qm.QamomileError, match="outside width"):
             qm.execute(artifact, on=qm.Reference(), parameters={"i": 2}, shots=1)
     else:

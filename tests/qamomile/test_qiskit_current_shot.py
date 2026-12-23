@@ -439,7 +439,7 @@ def test_indexed_runtime_uses_one_submission_and_decodes_each_pub(monkeypatch) -
     assert context["kind"] == "indexed_sample"
     assert len(context["bits_digest"]) == 64
     assert "bits" not in context
-    import qamomile.compilation as compilation
+    import qamomile._launch_materialization as compilation
 
     monkeypatch.setattr(
         compilation,

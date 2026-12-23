@@ -125,6 +125,7 @@ def test_native_distribution_exposes_required_compiler_boundaries() -> None:
         "project_pauli_subspace",
         "remap_observable",
         "project_scalar_parameters",
+        "ScalarParameterProjection",
         "program_semantic_digest",
         "rank_resource_hotspots",
         "resolve_module_entrypoint",
@@ -255,3 +256,30 @@ assert compiler.__name__ == "qamomile._qamomile_native"
         [sys.executable, "-I", "-c", script], capture_output=True, text=True
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_numeric_helper_imports_and_stdlib_exports() -> None:
+    """Explicit legacy imports resolve to their owners without an import cycle."""
+    script = """
+import sys
+from importlib import import_module
+from qamomile import stdlib
+
+assert "qamomile.optimization" not in sys.modules
+from qamomile.stdlib import synthesize_sign_filter
+from qamomile.stdlib.qsvt_eigenstate_filter import synthesize_sign_filter as old_filter
+
+assert old_filter is synthesize_sign_filter
+for module, name in (
+    ("qamomile.stdlib.uniformly_controlled", "uniformly_controlled_angles"),
+    ("qamomile.optimization.qsvt_eigenstate_filter", "synthesize_sign_filter"),
+    ("qamomile.stdlib.grover", "grover_iteration_count"),
+    ("qamomile.stdlib.signals", "inspect_schedule"),
+    ("qamomile.stdlib.qsvt", "synthesize_qsvt_polynomial"),
+):
+    owner = import_module(module)
+    assert name not in stdlib.__all__ and name not in dir(stdlib), name
+    assert name in owner.__all__, name
+    assert getattr(stdlib, name) is getattr(owner, name), name
+"""
+    subprocess.run([sys.executable, "-c", script], check=True)

@@ -156,17 +156,19 @@ pub(crate) fn plan(
 }
 
 /// Select a lowering route from verified requirements and transient target facts.
-pub(crate) fn plan_lowering(
+pub(crate) fn plan_lowering<C: std::borrow::Borrow<crate::StaticCircuit>>(
     program: &VerifiedProgram,
     supported_labels: &[String],
     materialized_labels: &[String],
     circuit_family: bool,
+    project: impl FnOnce() -> Result<C, crate::StaticCircuitError>,
 ) -> Result<TargetLoweringPlan, TargetPlanningError> {
     program.validate_execution_entry()?;
     let mut capabilities = plan(program, supported_labels)?;
     let mut segmented = false;
     let mut reusable_circuit_requirements = None;
-    if circuit_family && let Ok(circuit) = program.static_circuit() {
+    if circuit_family && let Ok(circuit) = project() {
+        let circuit = circuit.borrow();
         let (required, split) = circuit.shot_placement(capabilities.required);
         capabilities.required = required;
         capabilities.missing = required.difference(capabilities.supported);
@@ -251,5 +253,167 @@ const fn launch_closable_requirements(circuit_family: bool) -> RequirementSet {
         requirements
     } else {
         requirements.with(Requirement::ParameterizedExecution)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use prost::Message;
+
+    use super::*;
+    use crate::wire;
+
+    fn package() -> wire::QCorePackageProto {
+        let source = crate::tests::projection_reuse_program();
+        let mut package = wire::QCorePackageProto::decode(source.canonical_bytes()).unwrap();
+        let function = &mut package.functions[0];
+        let result_type = wire::TypeProto {
+            kind: wire::type_proto::Kind::Staged.into(),
+            name: "Shot".into(),
+            arguments: crate::tests::quantum_bit().arguments,
+            ..Default::default()
+        };
+        function.result_type = Some(result_type.clone());
+        let operation = function
+            .body
+            .as_mut()
+            .unwrap()
+            .operations
+            .last_mut()
+            .unwrap();
+        operation.opcode = "quantum.measure".into();
+        operation.results[0].r#type = Some(result_type);
+        package
+    }
+
+    fn verified(package: wire::QCorePackageProto) -> VerifiedProgram {
+        VerifiedProgram::from_bytes(&crate::seal_package(package).unwrap()).unwrap()
+    }
+
+    fn requirements(program: &VerifiedProgram) -> RequirementSet {
+        program
+            .callable_contract(&program.header().entrypoint)
+            .unwrap()
+            .requirements()
+    }
+
+    fn labels(required: RequirementSet) -> Vec<String> {
+        required
+            .iter()
+            .map(|item| item.as_str().to_owned())
+            .collect()
+    }
+
+    fn assert_circuit_route(package: wire::QCorePackageProto, expected: TargetLoweringRoute) {
+        let program = verified(package);
+        let supported = labels(requirements(&program));
+        let prepared = crate::TargetPreparedProgram::from_verified(program).unwrap();
+        let plan = prepared
+            .plan_target_lowering(&supported, &[], true)
+            .unwrap();
+        assert!(prepared.default_projection.get().is_some_and(Result::is_ok));
+        assert_eq!(plan.route(), expected);
+    }
+
+    #[test]
+    fn terminal_measurement_uses_projected_placement() {
+        assert_circuit_route(package(), TargetLoweringRoute::Direct);
+    }
+
+    #[test]
+    fn terminal_measurement_rejects_invalid_launch_capabilities() {
+        let program = verified(package());
+        assert!(matches!(
+            program.plan_target_lowering(
+                &labels(requirements(&program)),
+                &["rotation".into()],
+                true
+            ),
+            Err(TargetPlanningError::InvalidMaterializedCapability(_))
+        ));
+    }
+
+    #[test]
+    fn terminal_measurement_after_call_uses_projected_placement() {
+        let mut package = package();
+        let mut helper = package.functions[0].clone();
+        helper.symbol = "native_cleanup.leaf".into();
+        let body = helper.body.as_mut().unwrap();
+        helper.parameters.push(wire::ParameterProto {
+            name: "state".into(),
+            value: Some(body.operations[1].results[0].clone()),
+            ..Default::default()
+        });
+        body.operations = vec![body.operations[2].clone()];
+        body.terminator.as_mut().unwrap().operands = vec![3];
+        helper.result_type = Some(crate::tests::quantum_bit());
+        let operation = &mut package.functions[0].body.as_mut().unwrap().operations[2];
+        operation.opcode = "qcore.call".into();
+        operation.attributes = vec![wire::AttributeProto {
+            name: "callee".into(),
+            value: Some(wire::LiteralProto {
+                value: Some(wire::literal_proto::Value::StringValue(
+                    helper.symbol.clone(),
+                )),
+            }),
+        }];
+        package.functions.insert(0, helper);
+        assert_circuit_route(package, TargetLoweringRoute::Direct);
+    }
+
+    #[test]
+    fn hidden_measurement_retains_concrete_segmentation() {
+        let mut package = package();
+        let mut helper = package.functions[0].clone();
+        helper.symbol = "native_cleanup.leaf".into();
+        let mut result = helper
+            .body
+            .as_ref()
+            .unwrap()
+            .operations
+            .last()
+            .unwrap()
+            .results[0]
+            .clone();
+        result.id = 10;
+        let span = helper.span.clone();
+        package.functions[0]
+            .body
+            .as_mut()
+            .unwrap()
+            .operations
+            .insert(
+                0,
+                wire::OperationProto {
+                    opcode: "qcore.call".into(),
+                    span,
+                    results: vec![result],
+                    attributes: vec![wire::AttributeProto {
+                        name: "callee".into(),
+                        value: Some(wire::LiteralProto {
+                            value: Some(wire::literal_proto::Value::StringValue(
+                                helper.symbol.clone(),
+                            )),
+                        }),
+                    }],
+                    ..Default::default()
+                },
+            );
+        package.functions.insert(0, helper);
+        assert_circuit_route(package, TargetLoweringRoute::ShotExecution);
+    }
+
+    #[test]
+    fn nonterminal_measurement_retains_projection() {
+        let mut package = package();
+        let mut operation = package.functions[0].body.as_ref().unwrap().operations[0].clone();
+        operation.results[0].id = 10;
+        package.functions[0]
+            .body
+            .as_mut()
+            .unwrap()
+            .operations
+            .push(operation);
+        assert_circuit_route(package, TargetLoweringRoute::Direct);
     }
 }

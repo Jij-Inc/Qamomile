@@ -691,17 +691,19 @@ pub fn remap_observable(
 ///
 /// # Errors
 ///
-/// Returns [`ObservableError`] when the operand is malformed. The quadratic
-/// term-pair scan is deliberately separate from ordinary normalization so
+/// Returns [`ObservableError`] when the operand is malformed. A common product
+/// basis proves commutation without scanning every pair; other inputs retain
+/// the quadratic scan. Both checks are separate from ordinary normalization so
 /// constructing a large observable does not pay for an unused property.
 pub fn observable_is_pairwise_commuting(payload: &[u8]) -> Result<bool, ObservableError> {
     let observable = Observable::decode(payload)?;
     let words = observable.terms.keys().collect::<Vec<_>>();
-    Ok(words.iter().enumerate().all(|(position, left)| {
-        words[position + 1..]
-            .iter()
-            .all(|right| words_commute(left, right))
-    }))
+    Ok(words_are_qwc(&words)
+        || words.iter().enumerate().all(|(position, left)| {
+            words[position + 1..]
+                .iter()
+                .all(|right| words_commute(left, right))
+        }))
 }
 
 /// Project one canonical Pauli sum onto sampled X/Y/Z product states.
@@ -1091,6 +1093,30 @@ fn multiply_words(left: &PauliWord, right: &PauliWord) -> (PauliWord, Complex64)
         phase *= contribution;
     }
     (factors.into_iter().collect(), phase)
+}
+
+pub(crate) fn word_is_qwc_with_basis(basis: &BTreeMap<u64, Pauli>, word: &[(u64, Pauli)]) -> bool {
+    word.iter().all(|(index, pauli)| {
+        basis
+            .get(index)
+            .is_none_or(|basis_pauli| basis_pauli == pauli)
+    })
+}
+
+pub(crate) fn extend_qwc_basis(basis: &mut BTreeMap<u64, Pauli>, word: &[(u64, Pauli)]) -> bool {
+    if !word_is_qwc_with_basis(basis, word) {
+        return false;
+    }
+    basis.extend(word.iter().copied());
+    true
+}
+
+pub(crate) fn words_are_qwc(words: &[&PauliWord]) -> bool {
+    if words.len() < 2 {
+        return true;
+    }
+    let mut basis = BTreeMap::new();
+    words.iter().all(|word| extend_qwc_basis(&mut basis, word))
 }
 
 pub(crate) fn words_commute(left: &PauliWord, right: &PauliWord) -> bool {

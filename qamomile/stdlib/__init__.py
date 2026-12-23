@@ -1,4 +1,7 @@
-"""Reusable semantic functions implemented in the Qamomile language itself."""
+"""Reusable functions and types for building and composing quantum circuits."""
+
+from importlib import import_module as _import_module
+from typing import TYPE_CHECKING
 
 from .arithmetic import (
     add_constant,
@@ -24,7 +27,7 @@ from .arithmetic import (
 from .block_encoding import BlockEncoding, pad_block_encoding, projected_block_encoding
 from .boolean import boolean_isometry
 from .fourier import approximate_qft, inverse_qft, qft
-from .grover import grover_iteration_count, grover_search
+from .grover import grover_search
 from .lcu import lcu_block_encoding
 from .lookup import sparse_matrix_lookup, xor_lookup
 from .pauli import pauli_block_encoding
@@ -44,12 +47,10 @@ from .qsvt import (
     qsvt_application,
     qsvt_from_phases,
     reciprocal_svt,
-    synthesize_qsvt_polynomial,
 )
 from .qsvt_eigenstate_filter import (
     qsvt_filter_probe,
     qsvt_filter_projector,
-    synthesize_sign_filter,
 )
 from .qubits import on_qubits
 from .shor import (
@@ -69,7 +70,6 @@ from .signals import (
     SuccessEstimate,
     amplify,
     estimate_success,
-    inspect_schedule,
     interfere,
     response,
     sample,
@@ -86,7 +86,6 @@ from .state_preparation import (
 )
 from .state_preparation_block_encoding import state_preparation_block_encoding
 from .uniformly_controlled import (
-    uniformly_controlled_angles,
     uniformly_controlled_ry,
     uniformly_controlled_ry_from_angles,
 )
@@ -111,6 +110,45 @@ from .variational import (
     x_mixer,
 )
 
+if TYPE_CHECKING:
+    from qamomile.optimization.qsvt_eigenstate_filter import (
+        synthesize_sign_filter as synthesize_sign_filter,
+    )
+
+    from .grover import grover_iteration_count as grover_iteration_count
+    from .qsvt import synthesize_qsvt_polynomial as synthesize_qsvt_polynomial
+    from .signals import inspect_schedule as inspect_schedule
+    from .uniformly_controlled import (
+        uniformly_controlled_angles as uniformly_controlled_angles,
+    )
+
+_LEGACY_HELPERS = {
+    "uniformly_controlled_angles": "qamomile.stdlib.uniformly_controlled",
+    "synthesize_sign_filter": "qamomile.optimization.qsvt_eigenstate_filter",
+    "grover_iteration_count": "qamomile.stdlib.grover",
+    "inspect_schedule": "qamomile.stdlib.signals",
+    "synthesize_qsvt_polynomial": "qamomile.stdlib.qsvt",
+}
+
+
+def __getattr__(name: str) -> object:
+    """Resolve an explicit import of a former stdlib export.
+
+    Args:
+        name (str): Requested attribute name.
+
+    Returns:
+        object: The helper from its public module.
+
+    Raises:
+        AttributeError: If the name is unknown.
+    """
+    module = _LEGACY_HELPERS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return getattr(_import_module(module), name)
+
+
 __all__ = [
     "on_qubits",
     "approximate_qft",
@@ -118,7 +156,6 @@ __all__ = [
     "SuccessEstimate",
     "amplify",
     "estimate_success",
-    "inspect_schedule",
     "sample",
     "Response",
     "interfere",
@@ -157,7 +194,6 @@ __all__ = [
     "has_duplicates_sorted",
     "givens_rotation",
     "givens_rotations",
-    "grover_iteration_count",
     "grover_search",
     "hopping_gate",
     "initial_occupations",
@@ -189,8 +225,6 @@ __all__ = [
     "qsvt_filter_probe",
     "qsvt_filter_projector",
     "reciprocal_svt",
-    "synthesize_qsvt_polynomial",
-    "synthesize_sign_filter",
     "shor_order_finding",
     "shor_order_finding_state",
     "sparse_matrix_lookup",
@@ -204,7 +238,6 @@ __all__ = [
     "rx_layer",
     "ry_layer",
     "rz_layer",
-    "uniformly_controlled_angles",
     "uniformly_controlled_ry",
     "uniformly_controlled_ry_from_angles",
     "uniform_superposition",

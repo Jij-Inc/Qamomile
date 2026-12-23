@@ -93,9 +93,21 @@ Quantum-enhanced MCMC（QeMCMC）をQamomileで実装する例です。イジン
 :::
 
 :::{card}
+:header: **組合せ最適化のための量子強化型マルコフ連鎖モンテカルロ法**
+:link: qemcmc_for_optimization.ipynb
+QeMCMCを応用し、組合せ最適化問題の最適化を行います。
+:::
+
+:::{card}
 :header: **量子選択配置間相互作用（QSCI）**
 :link: qsci
 試行状態をサンプリングし、得られた部分空間のハミルトニアンから変分エネルギーを求めます。
+:::
+
+:::{card}
+:header: **サンプルベース量子クリロフ対角化法（SKQD）**
+:link: skqd.ipynb
+時間発展させた状態を測定し、得られたビット列を基底としてハミルトニアンを対角化することで、8スピンのXXZ鎖の基底状態エネルギーを推定します。
 :::
 
 :::{card}
@@ -105,9 +117,15 @@ Quantum-enhanced MCMC（QeMCMC）をQamomileで実装する例です。イジン
 :::
 
 :::{card}
-:header: **量子誤り訂正入門**
-:link: quantum_error_correction
-論理状態を符号化し、単一のビット反転を検出して、論理振幅を保ちながら訂正します。
+:header: **反復符号**
+:link: repetition_code.ipynb
+3量子ビット反復符号を実装し、ビット反転と位相反転の訂正方法を別々の例で説明します。
+:::
+
+:::{card}
+:header: **9量子ビットShor符号**
+:link: shor_code.ipynb
+ビット反転符号化と位相反転符号化を組み合わせて9量子ビットのShor符号を構成し、シンドロームから単一量子ビットのPauli誤りを訂正します。
 :::
 
 :::{card}

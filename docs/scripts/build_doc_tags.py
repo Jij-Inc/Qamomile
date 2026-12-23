@@ -1,4 +1,4 @@
-"""Generate doc-tag indexes, per-tag pages, inline tag chips, and card metadata.
+"""Generate the doc-tag filter page, inline tag chips, and card metadata.
 
 This script is the source of truth for tag-based discovery UX across the
 documentation. It scans every tagged article under
@@ -8,9 +8,14 @@ documentation. It scans every tagged article under
 (reading the MyST ``title`` / ``tags`` frontmatter inside the first
 ``# %% [markdown]`` cell), and writes:
 
-* ``docs/<lang>/tags/<tag>.md`` — one page per tag, rendering every
-  article that carries that tag as a card, grouped by section.
-* ``docs/<lang>/tags/index.md`` — a tag-cloud landing page.
+* ``docs/<lang>/tags/index.md`` — the tag landing page: a tag-chip cloud,
+  match controls, and one card per tagged article. ``docs/assets/tag-filter.js``
+  turns the chips into a multi-select filter over those cards (all/any
+  match, state kept in the URL query). It is the only page under
+  ``tags/``; stale ``tags/*.md`` files are removed.
+* Every tag chip, wherever it appears, links to ``/tags?tags=<tag>`` so
+  the filter page opens with that tag preselected. Without JavaScript
+  that page shows every card unfiltered.
 * A chip block inserted right after the first H1 inside each tagged
   ``.py`` file's first markdown cell, so every rendered article shows
   clickable tag chips at the top.
@@ -22,12 +27,11 @@ documentation. It scans every tagged article under
   descriptions, while article navigation moves to the card header so
   tag chips can be independent links. When an article has no
   ``thumbnail:`` frontmatter, the card uses the shared Qamomile logo.
-  Per-tag result cards reuse the same descriptions from the matching
-  section ``index.md`` card.
+  The filter page's result cards reuse the same descriptions from the
+  matching section ``index.md`` card.
 
-The per-tag pages are picked up by mystmd via a
-``- pattern: "tags/*.md"`` toc entry in ``myst.yml`` — the script
-does **not** enumerate them in toc itself.
+mystmd picks up ``tags/index.md`` through a ``- pattern: "tags/*.md"``
+toc entry in ``myst.yml`` — the script does **not** enumerate it in toc.
 
 Run from anywhere::
 
@@ -45,14 +49,14 @@ import re
 from dataclasses import dataclass, replace
 from html import escape
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Iterable
 
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 # Allow build.sh to point the script at a build-dir copy of ``docs/`` via
 # an env var, so auto-managed content (chip blocks, browse-by-tag
-# clouds, per-tag pages) is injected into a gitignored scratch tree at
+# clouds) is injected into a gitignored scratch tree at
 # build time instead of being committed alongside the hand-written
 # source. Falls back to the in-repo ``docs/`` so contributors can still
 # run the script ad hoc against a working tree.
@@ -103,29 +107,28 @@ ALLOWED_TAGS: frozenset[str] = frozenset(
     }
 )
 
+# Slug of the tag filter landing page (``tags/index.md``). Every tag chip
+# links to ``/<slug>?tags=<tag>``, so this is the single owner of that address.
+TAGS_INDEX_SLUG = "tags"
+
 # Locale-aware copy. Keep the taxonomy identical across locales; only
 # display strings differ. Adding a locale = adding an entry here.
 STRINGS: dict[str, dict[str, object]] = {
     "en": {
         "tags_index_title": "Tags",
-        "tags_index_slug": "tags",
         "tags_index_lead": (
             "Browse the documentation by tag. Click a tag to see every "
-            "article that carries it."
+            "article that carries it. Select several tags to narrow the list "
+            "below."
         ),
+        "filter_match_label": "Match",
+        "filter_match_all": "all tags",
+        "filter_match_any": "any tag",
+        "filter_clear": "Clear",
+        "filter_status_fmt": "Showing {count} of {total} articles",
+        "filter_empty": "No articles match the selected tags.",
         "browse_by_tag": "Browse by tag",
         "tags_label": "Tags",
-        "tag_page_lead": "Articles tagged **`{tag}`** ({count}).",
-        "tag_page_back": "← Back to all tags",
-        "tag_page_title_fmt": "Tag: {tag}",
-        "tag_page_heading_fmt": "`{tag}`",
-        "section_titles": {
-            "tutorial": "Tutorials",
-            "hands-on": "Hands-on",
-            "algorithm": "Algorithms",
-            "usage": "Usage",
-            "integration": "Integration",
-        },
         "bucket_labels": {
             "same": "In this section",
             "cousin": "In other sections",
@@ -133,24 +136,19 @@ STRINGS: dict[str, dict[str, object]] = {
     },
     "ja": {
         "tags_index_title": "タグ",
-        "tags_index_slug": "tags",
         "tags_index_lead": (
             "タグからドキュメントを探せます。"
             "タグをクリックすると、そのタグが付いた全記事が表示されます。"
+            "複数のタグを選ぶと、下の記事一覧を絞り込めます。"
         ),
+        "filter_match_label": "条件",
+        "filter_match_all": "すべてのタグ",
+        "filter_match_any": "いずれかのタグ",
+        "filter_clear": "選択を解除",
+        "filter_status_fmt": "{total} 件中 {count} 件を表示",
+        "filter_empty": "選択したタグに一致する記事はありません。",
         "browse_by_tag": "タグで探す",
         "tags_label": "タグ",
-        "tag_page_lead": "**`{tag}`** タグが付いた記事 ({count} 件)。",
-        "tag_page_back": "← タグ一覧へ戻る",
-        "tag_page_title_fmt": "タグ: {tag}",
-        "tag_page_heading_fmt": "`{tag}`",
-        "section_titles": {
-            "tutorial": "チュートリアル",
-            "hands-on": "ハンズオン",
-            "algorithm": "アルゴリズム",
-            "usage": "使い方",
-            "integration": "インテグレーション",
-        },
         "bucket_labels": {
             "same": "このセクション",
             "cousin": "他のセクション",
@@ -255,7 +253,7 @@ def _load_article(py_path: Path, section: str) -> Article | None:
     2. The first H1 heading in the markdown body — the recommended
        source. Authors only need to write the H1 once.
     3. The filename stem, title-cased (e.g. ``qaoa_maxcut`` →
-       ``Qaoa Maxcut``). A last-resort safety net so tag pages still
+       ``Qaoa Maxcut``). A last-resort safety net so filter cards still
        render something meaningful for an article missing both.
     """
     text = py_path.read_text(encoding="utf-8")
@@ -304,15 +302,20 @@ def _walk_articles(lang: str) -> tuple[list[Article], list[Path]]:
     return tagged, untagged
 
 
+def _article_sort_key(article: Article) -> tuple[int, str]:
+    """Order articles by (section order, title); shared by every listing."""
+    section_order = {s: i for i, s in enumerate(SECTIONS)}
+    return (section_order.get(article.section, 99), article.title)
+
+
 def _tag_map(articles: Iterable[Article]) -> dict[str, list[Article]]:
     """Group articles by tag, sorted by (section order, title)."""
     out: dict[str, list[Article]] = {}
     for a in articles:
         for t in a.tags:
             out.setdefault(t, []).append(a)
-    section_order = {s: i for i, s in enumerate(SECTIONS)}
     for t in out:
-        out[t].sort(key=lambda a: (section_order.get(a.section, 99), a.title))
+        out[t].sort(key=_article_sort_key)
     return out
 
 
@@ -330,19 +333,15 @@ def _chip_html(tag: str, href: str) -> str:
     return f'<a class="tag-chip" href="{href}">{tag}</a>'
 
 
-def _chip_from_section(tag: str) -> str:
-    """Render a tag chip linking from a section landing page (e.g. algorithm/index.md)."""
-    return _chip_html(tag, f"../tags/{tag}.md")
+def _chip(tag: str) -> str:
+    """Render a tag chip that opens the filter page with ``tag`` preselected.
 
-
-def _chip_from_tags_dir(tag: str) -> str:
-    """Render a tag chip linking from inside docs/<lang>/tags/."""
-    return _chip_html(tag, f"./{tag}.md")
-
-
-def _chip_from_article(tag: str) -> str:
-    """Render a tag chip linking from a section article (sibling of section dir)."""
-    return _chip_html(tag, f"../tags/{tag}.md")
+    The href is root-absolute so it resolves the same from every page and
+    under a deployment prefix (mystmd prepends the prefix to root-absolute
+    hrefs in raw HTML). ``docs/assets/tag-filter.js`` reads ``tags`` from
+    the query string on load.
+    """
+    return _chip_html(tag, f"/{TAGS_INDEX_SLUG}?tags={tag}")
 
 
 def _markdown_link_text(text: str) -> str:
@@ -373,11 +372,19 @@ def _linked_card_header(header: str, href: str) -> str:
 
 def _render_tags_index(
     tag_map: dict[str, list[Article]],
+    articles: Iterable[Article],
     strings: dict[str, object],
 ) -> str:
-    """Render ``docs/<lang>/tags/index.md`` (global tag cloud)."""
+    """Render ``docs/<lang>/tags/index.md`` (tag cloud + filterable cards).
+
+    Every tagged article appears exactly once, however many tags it has,
+    so ``docs/assets/tag-filter.js`` can show and hide whole cards. Only
+    ``div``, ``span`` and ``a`` elements with ``class`` attributes are
+    used in the raw HTML because mystmd drops other elements and
+    ``data-*`` / ``aria-*`` attributes; the script adds those at runtime.
+    """
     parts: list[str] = ["---"]
-    parts.append(f"slug: {strings['tags_index_slug']}")
+    parts.append(f"slug: {TAGS_INDEX_SLUG}")
     parts.append(f"title: {strings['tags_index_title']}")
     parts.append("---")
     parts.append("")
@@ -385,68 +392,43 @@ def _render_tags_index(
     parts.append("")
     parts.append(str(strings["tags_index_lead"]))
     parts.append("")
-    if tag_map:
-        chip_line = " ".join(_chip_from_tags_dir(t) for t in sorted(tag_map))
-        parts.append(chip_line)
-        parts.append("")
-    return "\n".join(parts).rstrip() + "\n"
+    if not tag_map:
+        return "\n".join(parts).rstrip() + "\n"
 
-
-def _render_tag_page(
-    tag: str,
-    tag_articles: list[Article],
-    strings: dict[str, object],
-    all_tags: list[str],
-) -> str:
-    """Render a single ``docs/<lang>/tags/<tag>.md`` page."""
-    parts: list[str] = ["---"]
-    title_text = str(strings["tag_page_title_fmt"]).format(tag=tag).replace('"', '\\"')
-    # YAML rejects plain scalars containing `: ` or starting with a
-    # backtick, so always wrap title in double quotes.
-    parts.append(f'title: "{title_text}"')
-    parts.append(f"tags: [{tag}]")
-    parts.append("---")
+    chips = " ".join(_chip(t) for t in sorted(tag_map))
+    parts.append(f'<div class="qamomile-tag-filter-chips">{chips}</div>')
     parts.append("")
-    parts.append(f"# {str(strings['tag_page_heading_fmt']).format(tag=tag)}")
+    ordered = sorted(articles, key=_article_sort_key)
+    status = str(strings["filter_status_fmt"]).format(
+        count='<span class="qamomile-tag-filter-count"></span>',
+        total=len(ordered),
+    )
+    parts.append(
+        '<div class="qamomile-tag-filter-controls">'
+        f'<span class="qamomile-tag-filter-match-label">'
+        f"{strings['filter_match_label']}</span> "
+        '<a class="qamomile-tag-filter-match qamomile-tag-filter-match-all" '
+        f'href="#">{strings["filter_match_all"]}</a> '
+        '<a class="qamomile-tag-filter-match qamomile-tag-filter-match-any" '
+        f'href="#">{strings["filter_match_any"]}</a> '
+        f'<a class="qamomile-tag-filter-clear" href="#">'
+        f"{strings['filter_clear']}</a> "
+        f'<span class="qamomile-tag-filter-status">{status}</span>'
+        "</div>"
+    )
     parts.append("")
-    parts.append(str(strings["tag_page_lead"]).format(tag=tag, count=len(tag_articles)))
+    parts.append("::::{grid} 1 1 1 1")
+    parts.append(":class: qamomile-tag-filter-results")
     parts.append("")
-    parts.append(f"[{strings['tag_page_back']}](./index.md)")
+    for a in ordered:
+        parts.append(_render_article_card(a, f"../{a.section}/{a.slug}.ipynb"))
+        parts.append("")
+    parts.append("::::")
     parts.append("")
-    # Other tags for hopping.
-    other_tags = [t for t in all_tags if t != tag]
-    if other_tags:
-        parts.append("---")
-        parts.append("")
-        parts.append(f"**{strings['browse_by_tag']}:** ")
-        parts.append(" ".join(_chip_from_tags_dir(t) for t in other_tags))
-        parts.append("")
-    parts.append("---")
+    parts.append(
+        f'<div class="qamomile-tag-filter-empty">{strings["filter_empty"]}</div>'
+    )
     parts.append("")
-    section_titles = strings["section_titles"]
-    assert isinstance(section_titles, dict)
-    by_section: dict[str, list[Article]] = {}
-    for a in tag_articles:
-        by_section.setdefault(a.section, []).append(a)
-    for section in SECTIONS:
-        section_articles = by_section.get(section, [])
-        if not section_articles:
-            continue
-        parts.append(f"## {section_titles[section]}")
-        parts.append("")
-        parts.append("::::{grid} 1 1 1 1")
-        parts.append("")
-        for a in section_articles:
-            parts.append(
-                _render_article_card(
-                    a,
-                    f"../{a.section}/{a.slug}.ipynb",
-                    _chip_from_tags_dir,
-                )
-            )
-            parts.append("")
-        parts.append("::::")
-        parts.append("")
     return "\n".join(parts).rstrip() + "\n"
 
 
@@ -473,7 +455,7 @@ CHIP_BLOCK_RE = re.compile(
 
 def _build_chip_block(article: Article, strings: dict[str, object]) -> str:
     """Build the per-article chip block (already prefixed with ``# `` for .py)."""
-    chips = " ".join(_chip_from_article(t) for t in article.tags)
+    chips = " ".join(_chip(t) for t in article.tags)
     return f"{CHIP_BEGIN}\n# **{strings['tags_label']}:** {chips}\n{CHIP_END}"
 
 
@@ -619,7 +601,7 @@ def _render_browse_by_tag_block(
         tag_counts = bucketed[bucket]
         if not tag_counts:
             continue
-        chip_line = " ".join(_chip_from_section(t) for t in sorted(tag_counts))
+        chip_line = " ".join(_chip(t) for t in sorted(tag_counts))
         lines.append(f"**{bucket_labels[bucket]}:** {chip_line}")
     return "\n\n".join(lines)
 
@@ -761,12 +743,9 @@ def _card_thumbnail_html(article: Article) -> str:
     )
 
 
-def _card_tags_html(
-    article: Article,
-    chip_renderer: Callable[[str], str],
-) -> str:
+def _card_tags_html(article: Article) -> str:
     """Render clickable tag chips for an article card."""
-    chips = " ".join(chip_renderer(t) for t in article.tags)
+    chips = " ".join(_chip(t) for t in article.tags)
     return (
         f"{CARD_TAGS_BEGIN}\n"
         f'<div class="qamomile-section-card-tags">{chips}</div>\n'
@@ -774,11 +753,7 @@ def _card_tags_html(
     )
 
 
-def _render_article_card(
-    article: Article,
-    article_href: str,
-    chip_renderer: Callable[[str], str],
-) -> str:
+def _render_article_card(article: Article, article_href: str) -> str:
     """Render one generated article card.
 
     The card intentionally does not use the MyST ``:link:`` option:
@@ -793,7 +768,7 @@ def _render_article_card(
     ]
     if article.card_body:
         lines.extend(["", article.card_body])
-    lines.extend(["", _card_tags_html(article, chip_renderer), ":::"])
+    lines.extend(["", _card_tags_html(article), ":::"])
     return "\n".join(lines)
 
 
@@ -908,7 +883,7 @@ def _enhance_card_block(
         + "\n"
         + content
         + "\n\n"
-        + _card_tags_html(article, _chip_from_section)
+        + _card_tags_html(article)
     ).rstrip()
     return f":::{{card}}\n{enhanced_body}\n:::"
 
@@ -958,8 +933,8 @@ def _write_if_changed(path: Path, content: str) -> Path | None:
 
     Returns ``path`` when a write occurred, otherwise ``None``. This is the
     single skip-if-equal helper for every writer in the script — chip
-    injection, chip stripping, browse-by-tag injection, tag pages, and the
-    tags index — so the audit log only mentions paths that actually changed.
+    injection, chip stripping, browse-by-tag injection, and the tags
+    index — so the audit log only mentions paths that actually changed.
     """
     if path.is_file() and path.read_text(encoding="utf-8") == content:
         return None
@@ -990,7 +965,6 @@ def _build_for_locale(lang: str) -> tuple[list[Path], list[Path]]:
     articles, untagged_paths = _walk_articles(lang)
     articles = _attach_section_card_bodies(lang, articles)
     tag_map = _tag_map(articles)
-    all_tags = sorted(tag_map)
     articles_by_section: dict[str, list[Article]] = {}
     for article in articles:
         articles_by_section.setdefault(article.section, []).append(article)
@@ -1012,23 +986,18 @@ def _build_for_locale(lang: str) -> tuple[list[Path], list[Path]]:
         if stripped is not None:
             written.append(stripped)
 
-    # 2. Generate global tags/ pages.
+    # 2. Generate the tags/ landing page. It is the only page there, so any
+    # other ``*.md`` (for example a stale per-tag page) is removed.
     tags_dir = DOCS_ROOT / lang / "tags"
     tags_dir.mkdir(exist_ok=True)
-    keep = {tags_dir / "index.md"} | {tags_dir / f"{t}.md" for t in all_tags}
-    removed.extend(_clean_stale(tags_dir, keep))
+    removed.extend(_clean_stale(tags_dir, {tags_dir / "index.md"}))
 
     tags_index = tags_dir / "index.md"
-    written_index = _write_if_changed(tags_index, _render_tags_index(tag_map, strings))
+    written_index = _write_if_changed(
+        tags_index, _render_tags_index(tag_map, articles, strings)
+    )
     if written_index is not None:
         written.append(written_index)
-
-    for tag in all_tags:
-        page = tags_dir / f"{tag}.md"
-        rendered = _render_tag_page(tag, tag_map[tag], strings, all_tags)
-        written_page = _write_if_changed(page, rendered)
-        if written_page is not None:
-            written.append(written_page)
 
     # 3. Enhance each section's hand-written card grid with auto-managed
     # tag chips and thumbnail slots. The source cards stay hand-written;
@@ -1063,10 +1032,8 @@ def _build_for_locale(lang: str) -> tuple[list[Path], list[Path]]:
         except OSError:
             pass
 
-    # myst.yml itself does not need rewriting — it carries a single
-    # ``- pattern: "tags/*.md"`` toc entry that mystmd resolves at
-    # build time, so the per-tag pages we just wrote are picked up
-    # automatically without enumerating them in toc.
+    # myst.yml itself does not need rewriting — its ``- pattern: "tags/*.md"``
+    # toc entry resolves ``tags/index.md`` at build time.
 
     return written, removed
 

@@ -160,7 +160,7 @@ pub fn validate_optimization_pipeline(
 pub struct OptimizationPreparation {
     source: VerifiedProgram,
     result: VerifiedProgram,
-    late: LateOptimization,
+    prepared: TargetPreparedProgram,
     passes: Vec<OptimizationPassIdentity>,
     receipt: Vec<u8>,
     policy: OptimizationPolicy,
@@ -171,7 +171,7 @@ pub struct OptimizationPreparation {
 pub struct OptimizationPolicy {
     seed: u64,
     max_work: u64,
-    target: String,
+    target_digest: [u8; 32],
 }
 
 /// Closed, portable late strategies restored without Python callbacks.
@@ -236,12 +236,30 @@ impl LateOptimization {
 }
 
 impl OptimizationPolicy {
-    /// Check optimization policy bounds before producing portable provenance.
+    /// Record the SHA-256 of the target fingerprint without copying it into the receipt.
     ///
     /// # Errors
-    /// Rejects invalid work budgets and oversized target snapshots.
-    pub fn new(seed: u64, max_work: u64, target: String) -> Result<Self, OptimizationError> {
-        if max_work == 0 || max_work > MAX_REWRITE_WORK || target.len() > 4096 {
+    /// Rejects invalid work budgets and fingerprints exceeding the artifact string limit.
+    pub fn new(
+        seed: u64,
+        max_work: u64,
+        target: impl AsRef<str>,
+    ) -> Result<Self, OptimizationError> {
+        let target = target.as_ref();
+        if target.len() > crate::budget::MAX_STRING_BYTES {
+            return Err(OptimizationError::invalid(
+                "target fingerprint exceeds the artifact string limit",
+            ));
+        }
+        Self::from_target_digest(seed, max_work, Sha256::digest(target.as_bytes()).into())
+    }
+
+    fn from_target_digest(
+        seed: u64,
+        max_work: u64,
+        target_digest: [u8; 32],
+    ) -> Result<Self, OptimizationError> {
+        if max_work == 0 || max_work > MAX_REWRITE_WORK {
             return Err(OptimizationError::invalid(
                 "invalid optimization policy budget",
             ));
@@ -249,7 +267,7 @@ impl OptimizationPolicy {
         Ok(Self {
             seed,
             max_work,
-            target,
+            target_digest,
         })
     }
 }
@@ -273,10 +291,12 @@ impl OptimizationPreparation {
         validate_result(&source, &result)?;
         let late = LateOptimization::from_passes(&passes, policy.max_work)?;
         let receipt = receipt::encode(&source, &result, &passes, policy);
+        let prepared = TargetPreparedProgram::with_late_optimization(result.clone(), late)
+            .map_err(|error| OptimizationError::invalid(error.to_string()))?;
         Ok(Self {
             source,
             result,
-            late,
+            prepared,
             passes,
             receipt,
             policy: policy.clone(),
@@ -311,12 +331,13 @@ impl OptimizationPreparation {
         &self.result
     }
 
-    /// Prepare the selected result for emission with its late optimization policy.
+    /// Borrow the selected result prepared once for emission with its late policy.
     ///
-    /// # Errors
-    /// Returns [`crate::CompilerError`] if the pruned `QCore` fails verification.
-    pub fn prepare_for_target(&self) -> Result<TargetPreparedProgram, crate::CompilerError> {
-        TargetPreparedProgram::with_late_optimization(self.result.clone(), self.late)
+    /// Capture pruning and verification ran at construction, so every planner
+    /// shares one immutable default projection.
+    #[must_use]
+    pub const fn prepared(&self) -> &TargetPreparedProgram {
+        &self.prepared
     }
 
     /// Borrow the canonical portable receipt, including the verified result.

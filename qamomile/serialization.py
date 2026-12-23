@@ -1,4 +1,9 @@
-"""Canonical Protobuf serialization for QCore images and artifacts."""
+"""Canonical Protobuf serialization for QCore images and artifacts.
+
+Native-built/restored Modules and restored Programs retain eager native integrity
+and semantic verification; ordinary Python QCore fields are constructed only on
+reflection/editing.
+"""
 
 from __future__ import annotations
 
@@ -99,6 +104,10 @@ def encode_module(module: Module) -> bytes:
         SerializationError: If native sealing rejects the encoded package.
     """
 
+    from ._native_module_view import _NativeModuleView
+
+    if isinstance(module, _NativeModuleView):
+        return module.to_bytes()
     package = _encode_package(
         artifact_kind=_MODULE_KIND,
         module_name=module.module_name,
@@ -124,39 +133,79 @@ def decode_module(payload: bytes) -> Module:
         VerificationError: If native verification rejects the Module.
     """
 
-    package = _parse_package(payload, _MODULE_KIND)
+    from ._native_module_view import _NativeModuleView
+
+    constructor = getattr(native, "VerifiedModuleHandle", None)
+    if not isinstance(constructor, type):
+        raise SerializationError(
+            "Q4002: native verified Module ownership is unavailable"
+        )
+    _major, _minor, kind, digest = _inspect_native_envelope(payload)
+    if (_major, _minor) != (SCHEMA_MAJOR, SCHEMA_MINOR):
+        raise SerializationError("Q4008: native QCore envelope projection is malformed")
+    if kind != _MODULE_KIND:
+        raise SerializationError(f"Q4011: expected {_MODULE_KIND!r}, got {kind!r}")
     try:
-        return _decode_module_package(package, payload)
-    except VerificationError as error:
+        return _NativeModuleView(owner=constructor(payload), expected_digest=digest)
+    except (ValueError, TypeError, VerificationError) as error:
         raise SerializationError(str(error)) from error
 
 
 def _decode_module_package(
     package: wire.QCorePackageProto,
     payload: bytes,
+    header: object,
 ) -> Module:
     """Decode a parsed package as one canonical Module.
 
     Args:
         package (wire.QCorePackageProto): Parsed Module wire message.
         payload (bytes): Original sealed bytes used for canonicality checking.
+        header (object): Metadata from the retained verified native owner.
 
     Returns:
         Module: Verified source module.
 
     Raises:
         SerializationError: If re-encoding disagrees with ``payload``.
-        VerificationError: If the Module violates semantic invariants.
+        VerificationError: If retained callable contracts are incompatible.
     """
 
-    module = Module(
-        module_name=package.module_name,
-        functions=tuple(_decode_function(value) for value in package.functions),
-        constants=tuple(_decode_constant(value) for value in package.constants),
+    functions = _functions_with_native_contracts(
+        tuple(_decode_function(value) for value in package.functions), header
+    )
+    module = object.__new__(Module)
+    object.__setattr__(module, "module_name", package.module_name)
+    object.__setattr__(module, "functions", functions)
+    object.__setattr__(
+        module,
+        "constants",
+        tuple(_decode_constant(value) for value in package.constants),
     )
     if encode_module(module) != payload:
         raise SerializationError("Q4013: Module is not canonically encoded")
     return module
+
+
+def _decode_owned_module(owner: Any) -> Module:
+    """Reflect one checked Module owner without repeating semantic verification.
+
+    Args:
+        owner (object): Native verified Module authority.
+
+    Returns:
+        Module: Ordinary immutable Python IR projection of the same source.
+
+    Raises:
+        VerificationError: If native ownership or metadata is incompatible.
+        SerializationError: If Python reflection is not canonically lossless.
+    """
+    from ._native_module_view import _checked_module_header
+
+    header = _checked_module_header(owner)
+    payload = owner.to_bytes()
+    package = _parse_package(payload, _MODULE_KIND)
+    return _decode_module_package(package, payload, header)
 
 
 def encode_program(program: Program) -> bytes:
@@ -276,14 +325,35 @@ def encode_selection_request(
         Canonical internal bytes accepted by the Rust selection typestate.
     """
 
-    package = _encode_package(
-        artifact_kind=_SPECIALIZATION_KIND,
-        module_name=module.module_name,
-        functions=module.functions,
-        constants=module.constants,
-        entrypoint=entrypoint,
-        bindings=bindings,
-    )
+    return _encode_module_request(module, _SPECIALIZATION_KIND, entrypoint, bindings)
+
+
+def _encode_module_request(
+    module: Module,
+    kind: str,
+    entrypoint: str,
+    bindings: tuple[tuple[str, PortableValue], ...],
+) -> bytes:
+    """Retag canonical source wire data without rebuilding Python IR objects.
+
+    Args:
+        module (Module): Verified source authority.
+        kind (str): Existing request artifact kind.
+        entrypoint (str): Local or qualified source selector.
+        bindings (tuple[tuple[str, PortableValue], ...]): Explicit Const values.
+
+    Returns:
+        bytes: Sealed existing request envelope; Rust checks its semantics.
+
+    Raises:
+        SerializationError: If the source or request exceeds canonical wire bounds.
+    """
+    package = _parse_package(module.to_bytes(), _MODULE_KIND)
+    package.artifact_kind = kind
+    package.entrypoint = entrypoint
+    package.ClearField("const_bindings")
+    for name, value in sorted(bindings, key=lambda item: item[0]):
+        encode_literal(value, package.const_bindings.add(name=name).value)
     return _seal_package(package)
 
 
@@ -303,15 +373,7 @@ def encode_analysis_request(module: Module, entrypoint: str) -> bytes:
         SerializationError: If the canonical package exceeds a wire budget.
     """
 
-    package = _encode_package(
-        artifact_kind=_ANALYSIS_KIND,
-        module_name=module.module_name,
-        functions=module.functions,
-        constants=module.constants,
-        entrypoint=entrypoint,
-        bindings=(),
-    )
-    return _seal_package(package)
+    return _encode_module_request(module, _ANALYSIS_KIND, entrypoint, ())
 
 
 def decode_program(payload: bytes) -> Program:
@@ -321,19 +383,69 @@ def decode_program(payload: bytes) -> Program:
         payload (bytes): Canonical integrity-sealed Program bytes.
 
     Returns:
-        Program: Verified closed program.
+        Program: Verified closed program with Python IR fields decoded on
+        observation. Native verification is eager.
 
     Raises:
         SerializationError: If the payload is malformed or noncanonical.
         VerificationError: If native verification rejects the Program.
     """
 
+    from ._native_program_view import _NativeProgramView
+
     package = _parse_package(payload, _PROGRAM_KIND)
     try:
-        header = _verify_native_program(payload)
+        owner = _verified_program_owner(payload)
     except ValueError as error:
         raise VerificationError(str(error)) from error
-    return _decode_program_package(package, payload, header)
+    return _NativeProgramView(
+        owner=owner, expected_digest=bytes(package.package_digest)
+    )
+
+
+def _verified_program_owner(payload: bytes) -> object:
+    """Verify canonical input once and retain its native source authority.
+
+    Args:
+        payload (bytes): Integrity-sealed canonical Program image.
+
+    Returns:
+        object: Immutable native verified Program owner.
+
+    Raises:
+        ValueError: If the native owner capability is unavailable or rejects input.
+    """
+    constructor = getattr(native, "VerifiedProgramHandle", None)
+    if not isinstance(constructor, type):
+        raise ValueError("Q4002: native verified Program ownership is unavailable")
+    return constructor(payload)
+
+
+def _decode_owned_program(owner: object) -> Program:
+    """Project an already verified native preparation without verifying it again.
+
+    Args:
+        owner (object): Native verified Program authority.
+
+    Returns:
+        Program: Checked Python projection sharing that exact native owner.
+
+    Raises:
+        VerificationError: If the native owner capability or header is invalid.
+        SerializationError: If canonical Python projection disagrees with native bytes.
+    """
+    constructor = getattr(native, "VerifiedProgramHandle", None)
+    if not isinstance(constructor, type) or not isinstance(owner, constructor):
+        raise VerificationError(
+            "Q4002: native verified Program ownership is unavailable"
+        )
+    payload = owner.to_bytes()
+    package = _parse_package(payload, _PROGRAM_KIND)
+    try:
+        header = _verify_native_program(owner)
+    except ValueError as error:
+        raise VerificationError(str(error)) from error
+    return _decode_program_package(package, payload, header, owner)
 
 
 def _verify_native_program(payload: object) -> object:
@@ -399,6 +511,7 @@ def _decode_program_package(
     package: wire.QCorePackageProto,
     payload: bytes,
     header: object,
+    owner: object,
 ) -> Program:
     """Decode a parsed package as one canonical closed Program.
 
@@ -406,6 +519,7 @@ def _decode_program_package(
         package (wire.QCorePackageProto): Parsed Program wire message.
         payload (bytes): Original sealed bytes used for canonicality checking.
         header (object): Native verified Program projection.
+        owner (object): Native verified owner of the same canonical payload.
 
     Returns:
         Program: Verified closed program.
@@ -442,6 +556,7 @@ def _decode_program_package(
     )
     if _seal_package(_encode_program_package(program)) != payload:
         raise SerializationError("Q4014: Program is not canonically encoded")
+    object.__setattr__(program, "_owner", owner)
     return program
 
 
@@ -493,15 +608,13 @@ def decode_image(payload: bytes) -> Module | Program:
 
     package = _parse_package(payload, None)
     if package.artifact_kind == _MODULE_KIND:
-        try:
-            return _decode_module_package(package, payload)
-        except VerificationError as error:
-            raise SerializationError(str(error)) from error
+        return decode_module(payload)
     try:
-        header = _verify_native_program(payload)
+        owner = _verified_program_owner(payload)
+        header = _verify_native_program(owner)
     except ValueError as error:
         raise VerificationError(str(error)) from error
-    return _decode_program_package(package, payload, header)
+    return _decode_program_package(package, payload, header, owner)
 
 
 def _functions_with_native_contracts(

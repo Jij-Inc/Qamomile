@@ -1,17 +1,17 @@
 {
   "name": "qamomile",
   "owner": {
-    "name": "Jij Inc."
+    "name": "JIJ Inc."
   },
   "metadata": {
     "description": "Qamomile authoring plugins bundled with the Python package.",
-    "version": "0.2.0"
+    "version": "0.2.1"
   },
   "plugins": [
     {
       "name": "qamomile",
       "description": "Author, execute, and estimate quantum programs with Qamomile.",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "source": "./plugins/qamomile"
     }
   ]

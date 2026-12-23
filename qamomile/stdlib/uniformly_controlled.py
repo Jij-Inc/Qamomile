@@ -14,14 +14,16 @@ def uniformly_controlled_angles(branch_angles: Sequence[float]) -> tuple[float, 
     """Convert address-ordered RY angles to Gray-walk coordinates.
 
     Args:
-        branch_angles: One desired finite rotation per computational-basis
-            address. The nonempty length must be a power of two.
+        branch_angles (Sequence[float]): One finite rotation per basis address.
+            The nonempty length must be a power of two.
 
     Returns:
-        Normalized Walsh-Hadamard coordinates in cyclic Gray order.
+        tuple[float, ...]: Normalized Walsh-Hadamard coordinates in cyclic
+        Gray order.
 
     Raises:
-        TypeError: If the input is not a sequence of real scalars.
+        TypeError: If the input is not a sequence of real scalars or the native
+            coordinate calculation is unavailable or malformed.
         ValueError: If its length or one scalar is invalid.
     """
 

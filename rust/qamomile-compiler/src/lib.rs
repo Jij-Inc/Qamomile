@@ -4,6 +4,8 @@
 //! analysis, and reference execution. Python captures source and consumes checked
 //! projections through the separate `PyO3` crate; target adapters emit SDK objects.
 //! Persistent inputs cross verified boundaries before compiler passes use them.
+//! Retained compilation preparation owns the standard or explicitly selected
+//! pipeline and shares its target projection between planning and emission.
 //!
 //! Structured while loops retain a condition region, fixed-topology linear
 //! carries, a body region, and a normal-exit region. Classical reference execution
@@ -58,7 +60,7 @@
 
 use prost::Message;
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 
 mod artifacts;
@@ -250,6 +252,7 @@ pub use passes::optimization_pipeline::{
     MAX_OPTIMIZATION_PASSES, OptimizationError, OptimizationPassIdentity, OptimizationPolicy,
     OptimizationPreparation, validate_optimization_pipeline,
 };
+pub use passes::preparation::CompilationPreparation;
 pub use passes::static_diagnostics::StaticDomainError;
 pub use pauli_correlation::{
     CorrelationPauli, CorrelationWord, MAX_PCE_FACTORS, MAX_PCE_ORDER, MAX_PCE_QUBITS,
@@ -537,6 +540,7 @@ pub struct LocallyCheckedProgram {
 pub struct VerifiedProgram {
     local: LocallyCheckedProgram,
     cleanup: cleanup::VerifiedCleanupFacts,
+    semantic_digest: Arc<OnceLock<[u8; 32]>>,
 }
 
 /// Transient verified program after optimization selection and capture pruning.
@@ -548,6 +552,8 @@ pub struct VerifiedProgram {
 pub struct TargetPreparedProgram {
     verified: VerifiedProgram,
     late: passes::optimization_pipeline::LateOptimization,
+    // Planning and default emission share at most one immutable projection.
+    default_projection: OnceLock<Result<Arc<StaticCircuit>, StaticCircuitError>>,
 }
 
 /// Selected symbolic program family accepted only by analysis passes.
@@ -830,6 +836,7 @@ impl LocallyCheckedProgram {
         Ok(VerifiedProgram {
             local: self,
             cleanup,
+            semantic_digest: Arc::new(OnceLock::new()),
         })
     }
 }
@@ -880,7 +887,9 @@ impl VerifiedProgram {
     /// Return the debug-erased semantic identity of this verified program.
     #[must_use]
     pub fn semantic_digest(&self) -> [u8; 32] {
-        semantic_identity::package_digest(&self.local.checked.package)
+        *self
+            .semantic_digest
+            .get_or_init(|| semantic_identity::package_digest(&self.local))
     }
 
     /// Produce a transient, fully reverified standard-optimized program.
@@ -1124,7 +1133,9 @@ impl VerifiedProgram {
         materialized: &[String],
         circuit_family: bool,
     ) -> Result<TargetLoweringPlan, TargetPlanningError> {
-        planning::plan_lowering(self, supported, materialized, circuit_family)
+        planning::plan_lowering(self, supported, materialized, circuit_family, || {
+            self.static_circuit()
+        })
     }
 
     /// Return the native lexical inventory shared by later semantic passes.
@@ -1343,7 +1354,27 @@ impl VerifiedProgram {
 }
 
 impl TargetPreparedProgram {
-    /// Lower callable adjoints in the prepared `QCore` program.
+    /// Plan the selected preparation without rerunning the standard optimizer.
+    ///
+    /// # Errors
+    /// Returns [`TargetPlanningError`] when capabilities, entry ABI, or shot
+    /// placement are invalid, using the selected late policies for projection.
+    pub fn plan_target_lowering(
+        &self,
+        supported: &[String],
+        materialized: &[String],
+        circuit_family: bool,
+    ) -> Result<TargetLoweringPlan, TargetPlanningError> {
+        planning::plan_lowering(
+            &self.verified,
+            supported,
+            materialized,
+            circuit_family,
+            || self.default_projection(),
+        )
+    }
+
+    /// Lower callable adjoints without decoding or optimizing the source again.
     ///
     /// # Errors
     /// Returns [`AdjointLoweringError`] for unsupported transforms or invalid output.
@@ -1365,13 +1396,14 @@ impl TargetPreparedProgram {
         )
     }
 
-    fn with_late_optimization(
+    pub(crate) fn with_late_optimization(
         verified: VerifiedProgram,
         late: passes::optimization_pipeline::LateOptimization,
     ) -> Result<Self, CompilerError> {
         Ok(Self {
             verified: passes::conditional_captures::prepare(verified)?,
             late,
+            default_projection: OnceLock::new(),
         })
     }
 
@@ -1428,6 +1460,26 @@ impl TargetPreparedProgram {
     /// Returns [`StaticCircuitError`] when lowering choices or program
     /// requirements cannot be represented by a static circuit.
     pub fn static_circuit_with_lowering(
+        &self,
+        capabilities: LoweringConfig,
+    ) -> Result<StaticCircuit, StaticCircuitError> {
+        if capabilities == LoweringConfig::EMPTY {
+            return self.default_projection().cloned();
+        }
+        self.project_circuit(capabilities)
+    }
+
+    /// Borrow the one default projection for this immutable preparation.
+    fn default_projection(&self) -> Result<&StaticCircuit, StaticCircuitError> {
+        self.default_projection
+            .get_or_init(|| self.project_circuit(LoweringConfig::EMPTY).map(Arc::new))
+            .as_ref()
+            .map(Arc::as_ref)
+            .map_err(Clone::clone)
+    }
+
+    /// Project target-neutral instructions before final native-gate synthesis.
+    fn project_circuit(
         &self,
         capabilities: LoweringConfig,
     ) -> Result<StaticCircuit, StaticCircuitError> {
@@ -1587,6 +1639,7 @@ impl TargetPreparedProgram {
         Ok(Self {
             verified,
             late: passes::optimization_pipeline::LateOptimization::NONE,
+            default_projection: OnceLock::new(),
         })
     }
 
@@ -1894,7 +1947,7 @@ impl VerifiedModule {
     pub fn selected_semantic_digest(&self, selector: &str) -> Result<[u8; 32], CompilerError> {
         let symbol = self.resolve_entrypoint(selector)?;
         Ok(semantic_identity::selected_digest(
-            semantic_identity::package_digest(&self.local.checked.package),
+            semantic_identity::package_digest(&self.local),
             symbol,
         ))
     }
@@ -2332,9 +2385,7 @@ pub fn seal_qcore_package(payload: &[u8]) -> Result<Vec<u8>, CompilerError> {
 /// Returns [`CompilerError`] when `payload` is not a canonical verified module.
 pub fn module_semantic_digest(payload: &[u8]) -> Result<[u8; 32], CompilerError> {
     let module = VerifiedModule::from_bytes(payload)?;
-    Ok(semantic_identity::package_digest(
-        &module.local.checked.package,
-    ))
+    Ok(semantic_identity::package_digest(&module.local))
 }
 
 /// Resolve one source-facing callable selector in a verified module.
@@ -2732,7 +2783,7 @@ mod tests {
         }
     }
 
-    fn quantum_bit() -> wire::TypeProto {
+    pub(crate) fn quantum_bit() -> wire::TypeProto {
         wire::TypeProto {
             kind: wire::type_proto::Kind::Quantum.into(),
             arguments: vec![wire::TypeProto {
@@ -2791,7 +2842,7 @@ mod tests {
         }
     }
 
-    fn encoded_program() -> Vec<u8> {
+    pub(crate) fn encoded_program() -> Vec<u8> {
         let mut package = wire::QCorePackageProto {
             schema_major: SCHEMA_MAJOR,
             schema_minor: SCHEMA_MINOR,
@@ -3301,6 +3352,149 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_builtin_passes_share_the_verified_graph() {
+        let source = VerifiedProgram::from_bytes(&encoded_program()).expect("source");
+        let (standard, work) = source.optimize_standard().expect("standard");
+        assert_eq!(work.removed_operations(), 0);
+        assert!(Arc::ptr_eq(&source.local.checked, &standard.local.checked));
+        let cse = source.eliminate_common_expressions(1000).expect("CSE");
+        assert_eq!(cse.work.removed(), 0);
+        assert!(Arc::ptr_eq(
+            &source.local.checked,
+            &cse.program.local.checked
+        ));
+        let prepared = TargetPreparedProgram::from_verified(cse.program).unwrap();
+        let planned = prepared
+            .plan_target_lowering(&[], &[], true)
+            .expect("prepared plan");
+        assert_eq!(planned.route(), TargetLoweringRoute::Direct);
+        assert!(planned.capabilities().required().is_empty());
+        assert_eq!(prepared.canonical_bytes(), source.canonical_bytes());
+    }
+
+    pub(crate) fn projection_reuse_program() -> VerifiedProgram {
+        let mut package =
+            wire::QCorePackageProto::decode(cleanup_program("quantum.discard", 2).as_slice())
+                .unwrap();
+        let body = package.functions[0].body.as_mut().unwrap();
+        body.operations[2].attributes.clear();
+        body.operations[2].operands = vec![3];
+        body.operations[2].results = vec![value(4, scalar("Unit"))];
+        body.operations.pop();
+        body.terminator.as_mut().unwrap().operands = vec![4];
+        let mut result = body.operations[1].results[0].clone();
+        result.id = 3;
+        body.operations.insert(
+            2,
+            wire::OperationProto {
+                opcode: "quantum.h".into(),
+                operands: vec![2],
+                results: vec![result],
+                attributes: vec![attribute(
+                    "keywords",
+                    wire::literal_proto::Value::TupleValue(wire::literal_proto::Sequence::default()),
+                )],
+                span: Some(span()),
+                ..Default::default()
+            },
+        );
+        VerifiedProgram::from_bytes(&reseal(package)).expect("projection reuse fixture")
+    }
+
+    #[test]
+    fn planning_retains_one_default_projection_without_changing_source_identity() {
+        let source = projection_reuse_program();
+        let prepared = TargetPreparedProgram::from_verified(source.clone()).unwrap();
+        assert!(prepared.default_projection.get().is_none());
+        let requirements = source
+            .callable_contract(&source.header().entrypoint)
+            .unwrap()
+            .requirements()
+            .iter()
+            .map(|requirement| requirement.as_str().to_owned())
+            .collect::<Vec<_>>();
+        let planned = prepared
+            .plan_target_lowering(&requirements, &[], true)
+            .unwrap();
+        assert_eq!(planned.route(), TargetLoweringRoute::Direct);
+        let retained = prepared.default_projection().unwrap();
+        assert_eq!(retained.instructions().len(), 1);
+        assert!(std::ptr::eq(
+            retained,
+            prepared.default_projection().unwrap()
+        ));
+        assert_eq!(prepared.static_circuit().unwrap(), *retained);
+        let clone = prepared.clone();
+        assert!(std::ptr::eq(retained, clone.default_projection().unwrap()));
+        let restored = TargetPreparedProgram::from_verified(
+            VerifiedProgram::from_bytes(source.canonical_bytes()).unwrap(),
+        )
+        .unwrap();
+        assert!(restored.default_projection.get().is_none());
+        assert_eq!(restored.static_circuit().unwrap(), *retained);
+        assert_eq!(prepared.canonical_bytes(), source.canonical_bytes());
+    }
+
+    #[test]
+    fn configured_projection_does_not_replace_the_default() {
+        let prepared = TargetPreparedProgram::from_verified(projection_reuse_program()).unwrap();
+        let configured = LoweringConfig::from_labels(&["rzz".into()], &[]).unwrap();
+        let expected = prepared.project_circuit(configured).unwrap();
+        assert_eq!(
+            prepared.static_circuit_with_lowering(configured).unwrap(),
+            expected
+        );
+        assert!(prepared.default_projection.get().is_none());
+        let retained = prepared.default_projection().unwrap();
+        assert_eq!(
+            prepared
+                .static_circuit_with_lowering(LoweringConfig::EMPTY)
+                .unwrap(),
+            *retained
+        );
+        assert!(std::ptr::eq(
+            retained,
+            prepared.default_projection().unwrap()
+        ));
+        assert_eq!(retained.instructions()[0].opcode(), "h");
+    }
+
+    #[test]
+    fn concurrent_planners_share_the_same_immutable_default_projection() {
+        let prepared = TargetPreparedProgram::from_verified(projection_reuse_program()).unwrap();
+        std::thread::scope(|scope| {
+            let threads = (0..4)
+                .map(|_| scope.spawn(|| prepared.default_projection().unwrap()))
+                .collect::<Vec<_>>();
+            let retained = prepared.default_projection().unwrap();
+            for thread in threads {
+                assert!(std::ptr::eq(retained, thread.join().unwrap()));
+            }
+        });
+    }
+
+    #[test]
+    fn immutable_program_clones_share_semantic_identity_without_rehashing() {
+        let program = VerifiedProgram::from_bytes(&encoded_program()).expect("program");
+        let clone = program.clone();
+        assert!(program.semantic_digest.get().is_none());
+        assert!(Arc::ptr_eq(
+            &program.semantic_digest,
+            &clone.semantic_digest
+        ));
+        let digest = program.semantic_digest();
+        assert_eq!(clone.semantic_digest.get(), Some(&digest));
+        assert_eq!(clone.semantic_digest(), digest);
+        let restored = VerifiedProgram::from_bytes(program.canonical_bytes()).expect("restore");
+        assert!(restored.semantic_digest.get().is_none());
+        assert!(!Arc::ptr_eq(
+            &program.semantic_digest,
+            &restored.semantic_digest
+        ));
+        assert_eq!(restored.semantic_digest(), digest);
+    }
+
+    #[test]
     fn semantic_identity_erases_debug_metadata_but_retains_program_meaning() {
         let original = encoded_program();
         let original_digest = program_semantic_digest(&original).expect("semantic digest");
@@ -3508,7 +3702,7 @@ mod tests {
     #[test]
     fn optimization_receipt_roundtrips_source_policy_and_checked_preparation() {
         let source = VerifiedProgram::from_bytes(&encoded_program()).expect("verified source");
-        let policy = OptimizationPolicy::new(7, 1000, "test.target.v1".to_owned()).expect("policy");
+        let policy = OptimizationPolicy::new(7, 1000, "test.target.v1").expect("policy");
         let pass = OptimizationPassIdentity::new(
             "extension.example".to_owned(),
             "1".to_owned(),
@@ -3537,14 +3731,15 @@ mod tests {
             source.clone(),
             source.clone(),
             Vec::new(),
-            &OptimizationPolicy::new(8, 1000, "test.target.v1".to_owned()).expect("policy"),
+            &OptimizationPolicy::new(8, 1000, "test.target.v1").expect("policy"),
         )
         .expect("empty pipeline");
         let empty =
             OptimizationPreparation::new(source.clone(), source.clone(), Vec::new(), &policy)
                 .expect("empty pipeline");
         assert_ne!(empty.identity(), other.identity());
-        for length in [0, 8, 39, 55, preparation.receipt().len() - 1] {
+        assert_eq!(empty.receipt().len(), 128 + source.canonical_bytes().len());
+        for length in [0, 8, 39, 55, 127, 128, preparation.receipt().len() - 1] {
             assert!(
                 OptimizationPreparation::from_receipt(
                     source.clone(),
@@ -3553,6 +3748,19 @@ mod tests {
                 .is_err()
             );
         }
+        let mut previous = preparation.receipt().to_vec();
+        previous[..8].copy_from_slice(b"QAMOPT01");
+        let body_len = previous.len() - 32;
+        let (body, digest) = previous.split_at_mut(body_len);
+        digest.copy_from_slice(&Sha256::digest(body));
+        let error = OptimizationPreparation::from_receipt(source.clone(), &previous)
+            .expect_err("the previous receipt format requires recompilation");
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported optimization receipt version")
+        );
+
         let mut corrupt = preparation.receipt().to_vec();
         corrupt[40] ^= 1;
         assert!(OptimizationPreparation::from_receipt(source, &corrupt).is_err());
@@ -3580,7 +3788,10 @@ mod tests {
             )
             .is_err()
         );
-        assert!(OptimizationPolicy::new(0, 0, String::new()).is_err());
+        assert!(OptimizationPolicy::new(0, 0, "").is_err());
+        let limit = "a".repeat(budget::MAX_STRING_BYTES);
+        assert!(OptimizationPolicy::new(0, 1, &limit).is_ok());
+        assert!(OptimizationPolicy::new(0, 1, format!("{limit}a")).is_err());
         assert!(
             GateRewriteRule::new(vec!["quantum.cx".to_owned()], vec!["quantum.x".to_owned()])
                 .is_err()

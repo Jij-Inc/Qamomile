@@ -99,7 +99,7 @@ def sample() -> qm.Shot[qm.Bit]:
 
 def test_runtime_indexed_snapshot_retains_constant_size_context(monkeypatch) -> None:
     """A large repeated transport stays restorable within native snapshot budgets."""
-    import qamomile.compilation as compilation
+    import qamomile._launch_materialization as compilation
     import qamomile.qiskit.runtime as runtime
     from qamomile.qiskit._integration import load_circuit
 
@@ -158,7 +158,7 @@ def sample() -> qm.Shot[qm.Bit]:
 
 def test_runtime_restores_existing_indexed_references(monkeypatch) -> None:
     """Saved external jobs keep their original canonical decoding references."""
-    import qamomile.compilation as compilation
+    import qamomile._launch_materialization as compilation
     import qamomile.qiskit.runtime as runtime
     from qamomile.qiskit._integration import load_circuit
 

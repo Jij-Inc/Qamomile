@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import heapq
 import html
 import json
+import math
 import re
 import uuid
+from collections import Counter
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
+from typing import TypeVar
 
 from qamomile.circuit import (
     CircuitBlock,
@@ -20,15 +25,26 @@ from qamomile.circuit import (
 )
 from qamomile.errors import CapabilityError
 
-from ._model import Display, DisplayNode
+from ._model import Display, DisplayNode, DisplayValue
 
 _MAX_SVG_BYTES = 4_000_000
 _MAX_HTML_BYTES = 16_000_000
 _QUANTUM = "#246b83"
 _CLASSICAL = "#92601f"
 _BORDER = "#ccd9de"
+_CLASSICAL_DASH = (4, 3)
+_CLASSICAL_DASH_STYLE = ' stroke-dasharray="{} {}"'.format(*_CLASSICAL_DASH)
+_CROSSING_WIDTH = 10
+# If a crossing gap ends partway through a dash, the next whole dash can
+# start up to one period later. Leave room for that dash before another
+# crossing or a pin (including its rim, narrower than a crossing gap).
+_FULL_DASH_SPAN = sum(_CLASSICAL_DASH) + _CLASSICAL_DASH[0]
+_WIRE_PITCH = _CROSSING_WIDTH + _FULL_DASH_SPAN
+_BEND_CLEARANCE = _CROSSING_WIDTH // 2 + _FULL_DASH_SPAN
+_TURN_OFFSET_Y = 22
 _TIME_AXIS_WIDTH = 52
 _SPECIALIZATION_DIGEST = re.compile(r"\[#([0-9a-f]{12})[0-9a-f]{52}\]")
+_QUALIFIED_TYPE = re.compile(r"(?<![\w.])(?:[^\W\d]\w*\.)+([^\W\d]\w*)")
 
 
 class _SvgParts(list[str]):
@@ -75,6 +91,62 @@ def _abbreviate(label: str, limit: int) -> str:
     return label[:split] + "…" + label[len(label) - suffix_length :]
 
 
+def _xml_safe_label(label: str) -> str:
+    """Replace characters that XML 1.0 cannot represent in a diagram label.
+
+    Args:
+        label (str): Full label from the display model.
+
+    Returns:
+        str: Label with invalid characters replaced, ready for escaping.
+    """
+    return "".join(
+        character
+        if character in "\t\n\r"
+        or 0x20 <= ord(character) <= 0xD7FF
+        or 0xE000 <= ord(character) <= 0xFFFD
+        or 0x10000 <= ord(character) <= 0x10FFFF
+        else "�"
+        for character in label
+    )
+
+
+def _compact_real(value: float, exact: str) -> tuple[str, bool]:
+    """Format a real literal and report whether the caption rounds its value.
+
+    Args:
+        value (float): Native binary floating-point value.
+        exact (str): Its round-trippable text from the display projection.
+
+    Returns:
+        tuple[str, bool]: Visible numeric text and whether it is an approximation.
+    """
+    if len(exact) <= 9:
+        return exact, False
+    short = format(value, ".6g")
+    return short, float(short) != value
+
+
+def _literal_caption(value: DisplayValue) -> str:
+    """Format an inline constant without interpreting a source identifier.
+
+    Args:
+        value (DisplayValue): Output of a native constant operation.
+
+    Returns:
+        str: A bounded caption with a precision marker for rounded real values.
+    """
+    if value.type_label == "Real":
+        try:
+            number = float(value.label)
+        except ValueError:
+            pass  # This value carries a source name instead of a numeric caption.
+        else:
+            text, rounded = _compact_real(number, value.label)
+            return "≈" + text if rounded else text
+    return _abbreviate(value.label, 24)
+
+
 def _text(
     x: float,
     y: float,
@@ -84,8 +156,12 @@ def _text(
     size: int = 12,
     anchor: str = "start",
     compact_call: bool = False,
+    tooltip: str | None = None,
 ) -> str:
     """Place bounded text with an accessible, escaped full label.
+
+    Keep the title outside the text element so viewers that strip title tags
+    cannot paint the tooltip as part of the label.
 
     Args:
         x (float): Horizontal position.
@@ -96,26 +172,18 @@ def _text(
         anchor (str): Text alignment; defaults to start.
         compact_call (bool): Abbreviate compiler-generated call identifiers
             visually while preserving the complete identifier in the tooltip.
+        tooltip (str | None): Exact label for a formatted value; defaults to label.
 
     Returns:
-        str: Escaped SVG text and title.
+        str: SVG group with the full tooltip and the visible text as siblings.
     """
-    # XML 1.0 rejects several valid source-string characters. Sanitize display
-    # text only, preserving the original immutable model.
-    label = "".join(
-        character
-        if character in "\t\n\r"
-        or 0x20 <= ord(character) <= 0xD7FF
-        or 0xE000 <= ord(character) <= 0xFFFD
-        or 0x10000 <= ord(character) <= 0x10FFFF
-        else "�"
-        for character in label
-    )
+    label = _xml_safe_label(label)
     visible = _SPECIALIZATION_DIGEST.sub(r"[#\1…]", label) if compact_call else label
     visible = _abbreviate(visible, limit)
     return (
+        f"<g><title>{html.escape(label if tooltip is None else _xml_safe_label(tooltip))}</title>"
         f'<text x="{x}" y="{y}" font-size="{size}" text-anchor="{anchor}">'
-        f"<title>{html.escape(label)}</title>{html.escape(visible)}</text>"
+        f"{html.escape(visible)}</text></g>"
     )
 
 
@@ -150,7 +218,7 @@ def _line(x1: float, y1: float, x2: float, y2: float, quantum: bool = True) -> s
     Returns:
         str: SVG dataflow edge.
     """
-    dash = "" if quantum else ' stroke-dasharray="4 3"'
+    dash = "" if quantum else _CLASSICAL_DASH_STYLE
     return f'<path d="M{x1},{y1} L{x2},{y2}" fill="none" stroke="{_QUANTUM if quantum else _CLASSICAL}" stroke-width="1.5"{dash}/>'
 
 
@@ -173,6 +241,53 @@ class _Scene:
     outputs: tuple[tuple[int, float, float], ...] = ()
 
 
+_T = TypeVar("_T")
+_Pin = tuple[int, float, float]
+_Point = tuple[float, float]
+
+
+def _pin_positions(pins: Sequence[_Pin]) -> dict[int, list[_Point]]:
+    """Group all coordinates of each value in native occurrence order.
+
+    Args:
+        pins (Sequence[_Pin]): Pins in stable quantum-first display order.
+
+    Returns:
+        dict[int, list[_Point]]: Every physical position for each value.
+    """
+    positions: dict[int, list[_Point]] = {}
+    for identifier, x, y in pins:
+        positions.setdefault(identifier, []).append((x, y))
+    return positions
+
+
+def _match_ports(
+    values: Sequence[int], positions: dict[int, list[_T]]
+) -> Iterator[_T | None]:
+    """Match repeated operand or result slots to the available occurrences.
+
+    Matching from the end keeps a while carry attached to the state slot when
+    its preceding predicate has the same value. A single producer can feed
+    arbitrarily many operands.
+
+    Args:
+        values (Sequence[int]): Required value IDs in native slot order.
+        positions (dict[int, list[_T]]): Available locations for each value.
+
+    Yields:
+        _T | None: Matching location, or None for a hidden value.
+    """
+    remaining = Counter(values)
+    for identifier in values:
+        available = positions.get(identifier)
+        yield (
+            available[max(0, len(available) - remaining[identifier])]
+            if available
+            else None
+        )
+        remaining[identifier] -= 1
+
+
 def _place(scene: _Scene, x: float, y: float) -> str:
     """Translate measured local geometry without changing its dataflow facts.
 
@@ -187,6 +302,248 @@ def _place(scene: _Scene, x: float, y: float) -> str:
     return f'<g transform="translate({x},{y})">{scene.content}</g>'
 
 
+def _bus_width_label(value: DisplayValue) -> str:
+    """Return the width printed beside a register bus mark.
+
+    Args:
+        value (DisplayValue): Native typed wire.
+
+    Returns:
+        str: The concrete bus width when a width annotation applies.
+    """
+    if value.quantum and value.width is not None and value.width != 1:
+        return str(value.width)
+    return ""
+
+
+def _wire_text_width(label: str) -> int:
+    """Estimate a 10-unit wire caption's width using its narrow and full-width glyphs.
+
+    Args:
+        label (str): Visible caption.
+
+    Returns:
+        int: Reserved width in SVG units.
+    """
+    return sum(6 if char in " ilI.,:;|![]()'" else 10 for char in label)
+
+
+def _wire_type_caption(label: str, name_width: int = 0) -> str:
+    """Shorten complete type arguments without moving one inside another.
+
+    Args:
+        label (str): Full native type of an annotated wire.
+        name_width (int): Space already reserved for its value name, in SVG units.
+
+    Returns:
+        str: Bounded caption shared by wire measurement and rendering.
+    """
+    budget = max(200, name_width)
+    if len(label) <= 23:
+        # Preserve the full type when it fits the original short caption.
+        budget = max(budget, _wire_text_width(label))
+    if _wire_text_width(label) > budget and _QUALIFIED_TYPE.search(label):
+        label = _QUALIFIED_TYPE.sub(r"…\1", label)
+        budget = max(550, budget)  # Allow room for a declared record name.
+    name, bracket, _ = label.partition("[")
+    suffix = "[…]" if bracket else ""
+    keep = min(len(name), (budget - _wire_text_width(suffix)) // 6)
+    fallback = _abbreviate(name, keep) + suffix
+    while _wire_text_width(fallback) > budget:
+        keep -= 1
+        fallback = _abbreviate(name, keep) + suffix
+    if not bracket:
+        return fallback
+    # Keep the original end members in reserve if all members cannot fit.
+    ends: str | None = None
+    while True:
+        opens: list[int] = []
+        commas: list[int] = []
+        deepest = 0
+        candidates: list[tuple[int, int, int]] = []
+        for index, char in enumerate(label):
+            if char == "[":
+                opens.append(index)
+            elif char == "," and len(opens) == 1:
+                commas.append(index)
+            elif char == "]":
+                if not opens:
+                    return fallback
+                left = opens.pop()
+                saving = _wire_text_width(label[left + 1 : index]) - _wire_text_width(
+                    "…"
+                )
+                if opens and saving > 0 and len(opens) >= deepest:
+                    if len(opens) > deepest:
+                        deepest = len(opens)
+                        candidates.clear()
+                    candidates.append((saving, left, index))
+        if opens:
+            return fallback  # Older compiler descriptions can end mid-argument.
+        needed = _wire_text_width(label) - budget
+        if needed <= 0:
+            return label
+        if ends is None:
+            ends = ""
+            if len(commas) >= 2:
+                first = label[len(name) + 1 : commas[0]]
+                last = label[commas[-1] + 1 : -1].strip()
+                prefix = "" if first == "…" else first + ", "
+                suffix = "" if last == "…" else ", " + last
+                ends = f"{name}[{prefix}…{suffix}]"
+        if candidates:
+            # Use the smallest sufficient omission at this depth, or the largest
+            # available saving. Prefer keeping the first sibling when tied.
+            sufficient = [item for item in candidates if item[0] >= needed]
+            _, left, right = (
+                min(sufficient, key=lambda item: (item[0], -item[1]))
+                if sufficient
+                else max(candidates)
+            )
+            label = label[: left + 1] + "…" + label[right:]
+        elif ends:
+            # Retry once with the middle members omitted and intact end members.
+            label, ends = ends, ""
+        else:
+            return fallback
+
+
+def _wire_label_spans(value: DisplayValue) -> tuple[int, int, str]:
+    """Measure the text columns above and below the final horizontal wire run.
+
+    Args:
+        value (DisplayValue): Native typed wire.
+
+    Returns:
+        tuple[int, int, str]: Name/type width, bus-mark width, and displayed type.
+    """
+    name_width = _wire_text_width(_abbreviate(f"v{value.id} · {value.label}", 22))
+    caption = _wire_type_caption(value.type_label, name_width)
+    text_span = 16 + max(name_width, _wire_text_width(caption))
+    bus = _bus_width_label(value)
+    bus_span = 14 + 9 * min(9, len(bus)) if bus else 0
+    return text_span, bus_span, caption
+
+
+@dataclass
+class _RegisterWire:
+    """A scope-local dependency joining source-ordered node columns.
+
+    Attributes:
+        value (int): Native source value ID.
+        producer (int): Source scene index, or -1 at the scope input.
+        consumer (int): Destination scene index, or the scene count at scope exit.
+        start_y (float): Producer pin height in scope coordinates.
+        end_y (float): Consumer pin height in scope coordinates.
+        departure (int): Bypass departure column within the producer's right gutter.
+        arrival (int): Bypass arrival column within the consumer's left gutter.
+        lane (int): Bypass lane index, or -1 for adjacent columns.
+        turn (int): Independent turn column for reordered pins, or -1 for a curve.
+    """
+
+    value: int
+    producer: int
+    consumer: int
+    start_y: float
+    end_y: float
+    departure: int = 0
+    arrival: int = 0
+    lane: int = -1
+    turn: int = -1
+
+
+def _overlapping_turns(spans: list[tuple[float, float, _T]]) -> Iterator[list[_T]]:
+    """Group turns that can cross between their horizontal runs.
+
+    Args:
+        spans (list): Top and bottom heights and identifier of each vertical turn.
+
+    Yields:
+        list: Connected groups of turns whose vertical spans meet.
+    """
+    bundle: list[_T] = []
+    bottom = -math.inf
+    for top, end_y, turn in sorted(spans, key=lambda span: span[0]):
+        if bundle and top > bottom:
+            yield bundle
+            bundle = []
+        bundle.append(turn)
+        bottom = max(bottom, end_y)
+    if bundle:
+        yield bundle
+
+
+def _separate_reordered_pins(wires: list[_RegisterWire]) -> int:
+    """Assign distinct turn columns where smooth connections would bundle.
+
+    Args:
+        wires (list[_RegisterWire]): Connections between two adjacent columns.
+
+    Returns:
+        int: Width needed for distinct turns, or zero for smooth connections.
+    """
+    # Contiguous runs in both pin orders can be routed independently. A simple
+    # exchange in opposite directions makes a clean X. More complex reordering
+    # can produce a multi-way or grazing crossing with a shared curve midpoint.
+    ordered = sorted(wires, key=lambda w: (w.start_y, w.end_y))
+    farthest = -1
+    first = 0
+    for index, (rank, _) in enumerate(
+        sorted(enumerate(ordered), key=lambda item: item[1].end_y)
+    ):
+        farthest = max(farthest, rank)
+        if farthest != index:
+            continue
+        if index - first >= 2 or (
+            index - first == 1
+            and (ordered[first].end_y - ordered[first].start_y)
+            * (ordered[index].end_y - ordered[index].start_y)
+            > 0
+        ):
+            turning = [w for w in ordered if w.start_y != w.end_y]
+            for column, w in enumerate(turning):
+                w.turn = column
+            # For descending wires the lowest destination must turn first.
+            # Reversed endpoints still cross once, while parallel siblings
+            # no longer cross on both sides of the vertical segment.
+            descending = [
+                (w.start_y + _TURN_OFFSET_Y, w.end_y, w)
+                for w in turning
+                if w.start_y + _TURN_OFFSET_Y < w.end_y
+            ]
+            for bundle in _overlapping_turns(descending):
+                columns = sorted(w.turn for w in bundle)
+                bundle.sort(key=lambda w: w.end_y, reverse=True)
+                for w, column in zip(bundle, columns):
+                    w.turn = column
+            return 16 + _BEND_CLEARANCE + _WIRE_PITCH * (len(turning) - 1) + 16
+        first = index + 1
+    return 0
+
+
+def _wire_path(
+    start: tuple[float, float], end: tuple[float, float], lead: float, landing: float
+) -> str:
+    """Connect two pins with horizontal ends and a smooth change of lane.
+
+    Args:
+        start (tuple[float, float]): Producer position in SVG units.
+        end (tuple[float, float]): Consumer position in SVG units.
+        lead (float): End of the horizontal lead out of the producer.
+        landing (float): Start of the clear horizontal run at the consumer.
+
+    Returns:
+        str: SVG path data in scope coordinates.
+    """
+    x1, y1 = start
+    x2, y2 = end
+    path = f"M{x1},{y1}"
+    if y1 != y2:
+        middle = (lead + landing) / 2
+        path += f" L{lead},{y1} C{middle},{y1} {middle},{y2} {landing},{y2}"
+    return path + f" L{x2},{y2}"
+
+
 @dataclass
 class _Layout:
     """Lay out native value dependencies with one left-to-right time axis.
@@ -196,12 +553,14 @@ class _Layout:
         classical (str): Requested classical presentation.
         literals (set[int]): Native constant outputs shown as inline arguments.
         work (int): Presentation routing work consumed within the bounded request.
+        has_loop_result_link (bool): Whether a dotted loop result link was drawn.
     """
 
     display: Display
     classical: str
     literals: set[int] = field(default_factory=set)
     work: int = 0
+    has_loop_result_link: bool = False
 
     def collect_literals(self, nodes: tuple[DisplayNode, ...]) -> None:
         """Identify constant annotations using native operation categories.
@@ -252,9 +611,9 @@ class _Layout:
         """
         value = self.display.values[identifier]
         color = _QUANTUM if value.quantum else _CLASSICAL
-        title = _text(x, y, f"v{identifier} · {value.label} · {value.type_label}")
-        # Reuse the XML-safe text sanitizer for accessible labels as well.
-        safe_title = title.split("<title>", 1)[1].split("</title>", 1)[0]
+        safe_title = html.escape(
+            _xml_safe_label(f"v{identifier} · {value.label} · {value.type_label}")
+        )
         return (
             f'<g data-value="{identifier}" data-stage="{value.stage}" '
             f'data-quantum="{str(value.quantum).lower()}" tabindex="0" role="button" '
@@ -268,7 +627,7 @@ class _Layout:
         start: tuple[float, float],
         end: tuple[float, float],
         *,
-        track: float | None = None,
+        path: str | None = None,
         annotation: bool = True,
         interface: bool = False,
         result: int | None = None,
@@ -279,7 +638,7 @@ class _Layout:
             identifier (int): Native source value ID.
             start (tuple[float, float]): Producer position.
             end (tuple[float, float]): Consumer position.
-            track (float | None): Optional bypass lane below intervening operations.
+            path (str | None): Scope-planned path including its clear label run.
             annotation (bool): Include a bounded typed label; defaults to true.
             interface (bool): Mark a region result binding, rather than SSA identity.
             result (int | None): Bound outer value ID for an interface edge.
@@ -290,26 +649,15 @@ class _Layout:
         value = self.display.values[identifier]
         x1, y1 = start
         x2, y2 = end
-        bend = min(22, max(0, (x2 - x1) / 3))
-        if track is None:
-            # Give each input its own horizontal run for its label. Two
-            # crossing curves share a midpoint, but end at different pins.
-            arrival = x1 + bend * 2 if annotation else x2
-            middle = (x1 + arrival) / 2
-            path = f"M{x1},{y1} C{middle},{y1} {middle},{y2} {arrival},{y2} L{x2},{y2}"
-            label_x, label_y = (
-                ((arrival + x2) / 2, y2) if annotation else (middle, (y1 + y2) / 2)
-            )
-        else:
-            path = (
-                f"M{x1},{y1} L{x1 + bend},{y1} L{x1 + bend},{track} "
-                f"L{x2 - bend},{track} L{x2 - bend},{y2} L{x2},{y2}"
-            )
-            label_x, label_y = (x1 + x2) / 2, track
+        name_span, bus_span, caption = (
+            _wire_label_spans(value) if annotation else (0, 0, "")
+        )
+        if path is None:
+            path = _wire_path(start, end, x1, x2)
         result_attribute = (
             f' data-result-value="{result}"' if result is not None else ""
         )
-        dash = "" if value.quantum else ' stroke-dasharray="4 3"'
+        dash = "" if value.quantum else _CLASSICAL_DASH_STYLE
         color = _QUANTUM if value.quantum else _CLASSICAL
         parts = (
             f'<g data-value="{identifier}" data-stage="{value.stage}" '
@@ -319,9 +667,10 @@ class _Layout:
             f'<path d="{path}" fill="none" stroke="{color}" stroke-width="1.8"{dash}/>'
         )
         if annotation:
+            label_x = x2 - bus_span - name_span / 2
             parts += _text(
                 label_x,
-                label_y - 8,
+                y2 - 8,
                 f"v{identifier} · {value.label}",
                 limit=22,
                 size=10,
@@ -329,22 +678,102 @@ class _Layout:
             )
             parts += _text(
                 label_x,
-                label_y + 15,
-                value.type_label,
-                limit=23,
+                y2 + 15,
+                caption,
+                limit=len(caption),
                 size=10,
                 anchor="middle",
+                tooltip=value.type_label,
             )
-        if value.quantum and value.width != 1:
-            parts += _line(label_x - 3, label_y + 4, label_x + 3, label_y - 4)
+        if bus_span:
+            mark = x2 - bus_span + 2
+            parts += _line(mark - 3, y2 + 4, mark + 3, y2 - 4)
             parts += _text(
-                label_x + 8,
-                label_y + 4,
-                str(value.width) if value.width is not None else "symbolic",
+                mark + 5,
+                y2 - 5,
+                _bus_width_label(value),
                 limit=9,
                 size=9,
             )
         return parts + "</g>"
+
+    def interface_wires(
+        self,
+        connections: list[tuple[int, int, tuple[float, float], tuple[float, float]]],
+        tracks: dict[_Point, float],
+        background: str,
+        *,
+        outputs: bool = False,
+    ) -> str:
+        """Route each boundary pin on a separate vertical track.
+
+        Args:
+            connections (list): Inner and outer value IDs followed by endpoints.
+            tracks (dict[_Point, float]): Horizontal coordinate per outer pin.
+            background (str): Surface visible in the gaps at independent crossings.
+            outputs (bool): Bind alternative results to their outer value.
+
+        Returns:
+            str: Grouped connector strokes with their native value identities.
+        """
+        grouped: dict[tuple[int, _Point], list[tuple[int, _Point, _Point]]] = {}
+        for source, outer, start, end in connections:
+            pin = end if outputs else start
+            grouped.setdefault((outer, pin), []).append((source, start, end))
+        # The usual track order assumes the child pins sit below their outer
+        # pins. If a bundle instead rises into a child or descends out of it,
+        # the opposite order keeps adjacent wires from crossing each other
+        # twice. Keep multi-arm forks on their one shared track and reorder
+        # only groups whose vertical spans meet.
+        spans = []
+        for (_, pin), links in grouped.items():
+            inner = [start[1] if outputs else end[1] for _, start, end in links]
+            if min(inner) < pin[1] and max(inner) <= pin[1]:
+                spans.append((min(inner), pin[1], pin))
+        for pins in _overlapping_turns(spans):
+            columns = sorted(tracks[pin] for pin in pins)
+            pins.sort(key=lambda pin: pin[1], reverse=outputs)
+            tracks.update(zip(pins, columns))
+        parts = _SvgParts()
+        for (outer, pin), links in grouped.items():
+            strokes = _SvgParts()
+            track = tracks[pin]
+            # Anchor dashes at the shared boundary pin; unequal branch lengths
+            # would otherwise fill each other's gaps on the common return run.
+            shared_return = (
+                outputs and len(links) > 1 and not self.display.values[outer].quantum
+            )
+            for source, start, end in links:
+                (x1, y1), (x2, y2) = (end, start) if shared_return else (start, end)
+                path = f"M{x1},{y1} L{track},{y1} L{track},{y2} L{x2},{y2}"
+                if parts:
+                    parts.append(
+                        f'<path d="{path}" fill="none" stroke="{background}" stroke-width="{_CROSSING_WIDTH}" pointer-events="none"/>'
+                    )
+                strokes.append(
+                    self.edge(
+                        source,
+                        start,
+                        end,
+                        path=path,
+                        annotation=False,
+                        interface=outputs,
+                        result=outer if outputs else None,
+                    )
+                )
+            if len(links) > 1:
+                # Intermediate horizontal runs meet the shared vertical stroke
+                # at a real fork or join. Crossings between other values stay open.
+                heights = sorted(
+                    {y for _, start, end in links for _, y in (start, end)}
+                )
+                color = _QUANTUM if self.display.values[outer].quantum else _CLASSICAL
+                for y in heights[1:-1]:
+                    strokes.append(
+                        f'<circle data-value="{outer}" data-junction="true" cx="{track}" cy="{y}" r="2.8" fill="{color}"/>'
+                    )
+            parts.append("".join(strokes))
+        return "".join(parts)
 
     def node(self, node: DisplayNode, wanted: set[int] | None = None) -> _Scene:
         """Measure an operation and place its interiors on the same time axis.
@@ -368,29 +797,91 @@ class _Layout:
         inputs = self.ports(native_inputs, keep_literals=node.kind == "exit")
         if node.kind == "exit":
             outputs = inputs  # Exit bindings, not newly produced SSA values.
-        width = 132.0
-        if node.kind == "call":
-            caption = _SPECIALIZATION_DIGEST.sub(r"[#\1…]", node.label)
-            width = max(width, 28.0 + 12 * min(len(caption), 256))
-        elif node.kind == "classical" and not node.children:
-            width = max(width, 28.0 + 12 * min(len(node.label), 90))
+        title = node.opcode.split(".")[-1]
+        subtitle = node.kind.upper()
+        if node.kind in {"loop", "branch", "region", "iteration", "call"} or (
+            node.kind == "classical" and self.classical == "expressions"
+        ):
+            title = node.label
+        if node.kind == "branch":
+            subtitle = "Exclusive alternatives"
+        elif node.opcode == "while.exit_state":
+            subtitle = "after 0+ iterations"
+        elif node.opcode == "external":
+            title, subtitle = "External declaration", "Signature only"
+        title_limit = 256 if node.kind == "call" else 90
+        caption = (
+            _SPECIALIZATION_DIGEST.sub(r"[#\1…]", title)
+            if node.kind == "call"
+            else title
+        )
+        width = max(132.0, 28.0 + 12 * min(len(caption), title_limit))
+        fill = (
+            "#eef5f7"
+            if node.kind in {"loop", "branch", "call"}
+            else "#fff8ee"
+            if node.kind == "classical"
+            else "#ffffff"
+        )
         parts = _SvgParts()
         children: _Scene | None = None
         result_ids: tuple[int, ...] = ()
+        input_groups: list[Sequence[_Pin]] = []
+        result_groups: list[tuple[Sequence[_Pin], list[tuple[int, int]]]] = []
         symbolic_body = next(
             (child for child in node.children if child.opcode == "loop.body"), None
         )
+        footers: list[tuple[str, str]] = []
+        if not node.children:
+            visible_inputs = set(inputs)
+            literals = [
+                self.display.values[i]
+                for i in native_inputs
+                if i in self.literals and i not in visible_inputs
+            ]
+            if literals:
+                captions = [_literal_caption(value) for value in literals[:6]]
+                if len(literals) > len(captions):
+                    captions.append(f"… (+{len(literals) - len(captions)})")
+                footers.append(
+                    (
+                        "args: " + ", ".join(captions),
+                        "args: " + ", ".join(value.label for value in literals),
+                    )
+                )
+        if node.kind == "classical" and self.classical == "expanded":
+            footers.append((_abbreviate(node.label, 20), node.label))
+        if (
+            node.kind in {"structure", "classical"}
+            and node.outputs
+            and wanted is not None
+            and wanted.isdisjoint(node.outputs)
+        ):
+            label = "Result unused" if len(node.outputs) == 1 else "Results unused"
+            footers.append(
+                (label, "No displayed operation or return uses this output.")
+            )
+        if node.kind == "loop":
+            note = (
+                "Body folded"
+                if not node.children
+                else "One symbolic body; loop results include zero iterations and exits."
+                if symbolic_body is not None
+                else "Iterations carry yields from left to right; else follows normal completion."
+            )
+            footers.append((note, note))
+        for label, _ in footers:
+            width = max(width, 28.0 + 10 * len(label))
         if node.children:
             if node.kind == "branch":
                 alternatives = []
                 bindings = []
                 for native_child in node.children:
-                    pairs = [
-                        (source, target)
-                        for source, target in zip(native_child.outputs, node.outputs)
-                        if target in outputs
-                    ]
-                    child = self.node(native_child, {source for source, _ in pairs})
+                    pairs = list(zip(native_child.outputs, node.outputs))
+                    child = self.node(
+                        native_child,
+                        {source for source, target in pairs if target in outputs},
+                    )
                     alternatives.append(child)
                     bindings.append(pairs)
                 inner_width = max(child.width for child in alternatives)
@@ -398,15 +889,14 @@ class _Layout:
                 inner_parts = _SvgParts()
                 in_pins = []
                 yy = 0.0
-                branch_bindings = []
                 for child, pairs in zip(alternatives, bindings):
                     inner_parts.append(_place(child, 0, yy))
-                    in_pins.extend((i, x, y + yy) for i, x, y in child.inputs)
-                    positions = {i: (x, y) for i, x, y in child.outputs}
-                    for source, target in pairs:
-                        if source in positions:
-                            x, y = positions[source]
-                            branch_bindings.append((source, target, x, y + yy))
+                    arm_inputs = [(i, x, y + yy) for i, x, y in child.inputs]
+                    in_pins.extend(arm_inputs)
+                    input_groups.append(arm_inputs)
+                    result_groups.append(
+                        ([(i, x, y + yy) for i, x, y in child.outputs], pairs)
+                    )
                     yy += child.height + 28
                 children = _Scene(
                     inner_width, inner_height, "".join(inner_parts), tuple(in_pins)
@@ -447,8 +937,35 @@ class _Layout:
                         for source, target in zip(final.outputs, node.outputs)
                         if target in outputs
                     )
+                scope_inputs = node.inputs
+                if node.opcode == "qcore.for":
+                    # Range operands are consumed by the loop itself. A value
+                    # also captured by the body enters through its capture slot.
+                    captures = node.inputs[3:]
+                    captured = set(captures)
+                    scope_inputs = (
+                        tuple(i for i in node.inputs[:3] if i not in captured)
+                        + captures
+                    )
                 children = self.scope(
-                    node.children, node.inputs, desired, retained=tuple(retained)
+                    node.children,
+                    scope_inputs,
+                    desired,
+                    retained=tuple(retained),
+                    background=fill,
+                )
+                input_groups.append(children.inputs)
+                if symbolic_body is not None:
+                    result_ids = node.children[-1].outputs
+                result_groups.append(
+                    (
+                        children.outputs,
+                        [
+                            (source, target)
+                            for source, target in zip(result_ids, node.outputs)
+                            if target in outputs
+                        ],
+                    )
                 )
             used = {i for i, _, _ in children.inputs}
             control_count = (
@@ -461,10 +978,14 @@ class _Layout:
                     if j < control_count or i in used
                 )
             )
-            width = max(width, children.width + 120)
+            # Control pins used only by the enclosing node have no inner wire.
+            inner_inputs = [i for i in inputs if i in used]
+            left_gutter = max(60.0, _WIRE_PITCH * (len(inner_inputs) + 1))
+            right_gutter = max(60.0, _WIRE_PITCH * (len(outputs) + 1))
+            width = max(width, left_gutter + children.width + right_gutter)
         height = max(
             children.height + 124 if children else 0,
-            76 + 44 * max(len(inputs), len(outputs), 1),
+            76 + 44 * max(len(inputs), len(outputs), 1) + 16 * max(0, len(footers) - 1),
         )
         if width > 100_000 or height > 100_000:
             raise CapabilityError(
@@ -478,25 +999,7 @@ class _Layout:
         parts.append(
             f'<g data-kind="{kind}" data-opcode="{html.escape(node.opcode, quote=True)}" data-direction="left-to-right">'
         )
-        fill = (
-            "#eef5f7"
-            if node.kind in {"loop", "branch", "call"}
-            else "#fff8ee"
-            if node.kind == "classical"
-            else "#ffffff"
-        )
         parts.append(_rect(0, 0, width, height, fill))
-        title = (
-            node.opcode.split(".")[-1]
-            if node.kind == "classical" and self.classical == "expanded"
-            else node.label
-            if node.kind
-            in {"loop", "branch", "region", "iteration", "call", "classical"}
-            else node.opcode.split(".")[-1]
-        )
-        title_limit = (
-            256 if node.kind == "call" else max(8, min(90, int((width - 28) / 7)))
-        )
         parts.append(
             _text(
                 14,
@@ -507,115 +1010,103 @@ class _Layout:
                 compact_call=node.kind == "call",
             )
         )
-        subtitle = (
-            "Exclusive alternatives"
-            if node.kind == "branch"
-            else "after 0+ iterations"
-            if node.opcode == "while.exit_state"
-            else node.kind.upper()
-        )
         parts.append(_text(14, 41, subtitle, limit=35, size=9))
         if node.line is not None:
             parts.append(_text(14, 54, f"compiled source line {node.line}", size=8))
-        if not children:
-            literals = [
-                self.display.values[i].label for i in node.inputs if i not in inputs
-            ]
-            if literals:
-                parts.append(
-                    _text(
-                        14,
-                        height - 13,
-                        "args: " + ", ".join(literals),
-                        limit=23,
-                        size=10,
-                    )
+        for row, (label, exact) in enumerate(reversed(footers)):
+            parts.append(
+                _text(
+                    14,
+                    height - 13 - 16 * row,
+                    label,
+                    limit=len(label),
+                    size=10,
+                    tooltip=exact,
                 )
-        if node.kind == "classical" and self.classical == "expanded":
-            parts.append(_text(14, height - 13, node.label, limit=20, size=10))
+            )
         in_pins = tuple((i, 0.0, 68.0 + index * 44) for index, i in enumerate(inputs))
         out_pins = tuple(
             (i, width, 68.0 + index * 44) for index, i in enumerate(outputs)
         )
         if children is not None:
-            cx, cy = 60.0, 62.0
+            cx, cy = left_gutter, 62.0
             # Interior wires precede child surfaces, so routing stays outside gates.
-            incoming = {i: (x, y) for i, x, y in in_pins}
-            for identifier, x, y in children.inputs:
-                if identifier in incoming:
-                    parts.append(
-                        self.edge(
-                            identifier,
-                            incoming[identifier],
-                            (x + cx, y + cy),
-                            annotation=False,
+            incoming = _pin_positions(in_pins)
+            inbound = []
+            for group in input_groups:
+                slots = _match_ports([i for i, _, _ in group], incoming)
+                for (identifier, x, y), start in zip(group, slots):
+                    if start is not None:
+                        inbound.append(
+                            (identifier, identifier, start, (x + cx, y + cy))
                         )
+            parts.append(
+                self.interface_wires(
+                    inbound,
+                    {
+                        (x, y): cx - _WIRE_PITCH * (rank + 1)
+                        for rank, (_, x, y) in enumerate(
+                            pin for pin in in_pins if pin[0] in used
+                        )
+                    },
+                    fill,
+                )
+            )
+            outgoing = _pin_positions(out_pins)
+            result_bindings = []
+            for pins, pairs in result_groups:
+                sources = _match_ports(
+                    [source for source, _ in pairs], _pin_positions(pins)
+                )
+                targets = _match_ports([target for _, target in pairs], outgoing)
+                for (source, target), start, end in zip(pairs, sources, targets):
+                    if start is not None and end is not None:
+                        x, y = start
+                        result_bindings.append((source, target, (x + cx, y + cy), end))
+            if symbolic_body is None:
+                parts.append(
+                    self.interface_wires(
+                        result_bindings,
+                        {
+                            (x, y): width - right_gutter + _WIRE_PITCH * (rank + 1)
+                            for rank, (_, x, y) in enumerate(out_pins)
+                        },
+                        fill,
+                        outputs=True,
                     )
-            outgoing = {i: (x, y) for i, x, y in out_pins}
-            if node.kind == "branch":
-                result_bindings = branch_bindings
-            else:
-                positions = {i: (x, y) for i, x, y in children.outputs}
-                result_bindings = [
-                    (source, target, *positions[source])
-                    for source, target in zip(result_ids, node.outputs)
-                    if source in positions and target in outgoing
-                ]
-            for identifier, target, x, y in result_bindings:
-                if target in outgoing:
+                )
+            elif out_pins:
+                # This is a control summary, not an SSA identity edge: zero
+                # iterations or an early exit can bypass the displayed yield.
+                for _, _, (x, y), (tx, ty) in result_bindings:
+                    self.has_loop_result_link = True
+                    parts.append(
+                        f'<g data-edge="control-summary"><title>Loop result includes zero iterations and exits; the displayed yield is one possible source.</title><path d="M{x},{y} L{tx - 34},{ty}" fill="none" stroke="#748a94" stroke-dasharray="2 4"/></g>'
+                    )
+                for identifier, x, y in out_pins:
+                    parts.append(
+                        f'<circle cx="{x - 24}" cy="{y}" r="10" fill="#fff" stroke="{_BORDER}"/>'
+                    )
                     parts.append(
                         self.edge(
                             identifier,
-                            (x + cx, y + cy),
-                            outgoing[target],
+                            (x - 14, y),
+                            (x, y),
                             annotation=False,
                             interface=True,
-                            result=target,
                         )
                     )
-            parts.append(_place(children, cx, cy))
-            if node.kind == "loop":
-                note = (
-                    "One symbolic body; loop results include zero iterations and exits."
-                    if symbolic_body is not None
-                    else "Iterations carry yields from left to right; else follows normal completion."
+                parts.append(
+                    _text(
+                        width - 10,
+                        54,
+                        "loop result" if len(out_pins) == 1 else "loop results",
+                        limit=18,
+                        size=10,
+                        anchor="end",
+                    )
                 )
-                parts.append(_text(14, height - 14, note, limit=105, size=10))
-                if symbolic_body is not None:
-                    # This is a control summary, not an SSA identity edge: zero
-                    # iterations or an early exit can bypass the displayed yield.
-                    for identifier, x, y in out_pins:
-                        parts.append(
-                            f'<circle cx="{x - 24}" cy="{y}" r="10" fill="#fff" stroke="{_BORDER}"/>'
-                        )
-                        parts.append(
-                            self.edge(
-                                identifier,
-                                (x - 14, y),
-                                (x, y),
-                                annotation=False,
-                                interface=True,
-                            )
-                        )
-                    positions = {i: (x, y) for i, x, y in children.outputs}
-                    final = node.children[-1]
-                    for source, target in zip(final.outputs, node.outputs):
-                        if source in positions and target in outgoing:
-                            x, y = positions[source]
-                            tx, ty = outgoing[target]
-                            parts.append(
-                                f'<g data-edge="control-summary"><title>Loop result includes zero iterations and exits; the displayed yield is one possible source.</title><path d="M{x + cx},{y + cy} L{tx - 34},{ty}" fill="none" stroke="#748a94" stroke-dasharray="2 4"/></g>'
-                            )
-                    parts.append(
-                        _text(
-                            width - 10,
-                            height - 34,
-                            "loop result",
-                            limit=18,
-                            size=10,
-                            anchor="end",
-                        )
-                    )
+            parts.append(_place(children, cx, cy))
         elif node.kind == "exit":
             for identifier, _, y in in_pins:
                 parts.append(
@@ -623,8 +1114,6 @@ class _Layout:
                         identifier, (0, y), (width, y), annotation=False, interface=True
                     )
                 )
-        elif node.kind == "loop":
-            parts.append(_text(14, height - 13, "Body folded", size=10))
         for identifier, x, y in (*in_pins, *out_pins):
             parts.append(self.pin(identifier, x, y))
         parts.append("</g>")
@@ -637,6 +1126,7 @@ class _Layout:
         outputs: tuple[int, ...] | None = None,
         *,
         retained: tuple[int, ...] = (),
+        background: str = "#ffffff",
     ) -> _Scene:
         """Connect a source-ordered sequence, including values bypassing operations.
 
@@ -645,6 +1135,7 @@ class _Layout:
             inputs (tuple[int, ...]): Captured or entrypoint values.
             outputs (tuple[int, ...] | None): Bound exit values; None retains the root exit.
             retained (tuple[int, ...]): Relevant symbolic body yields; defaults to empty.
+            background (str): Surface color visible between crossing wires.
 
         Returns:
             _Scene: Connected sequence with local inputs and outputs.
@@ -673,15 +1164,17 @@ class _Layout:
                     known.add(identifier)
             known.update(i for i, _, _ in scene.outputs)
         in_pins = tuple((i, 0.0, 68.0 + index * 44) for index, i in enumerate(declared))
-        origins = {i: (x, y, -1) for i, x, y in in_pins}
-        positions = []
+        origins: dict[int, list[tuple[int, float]]] = {}
+        for identifier, _, y in in_pins:
+            origins.setdefault(identifier, []).append((-1, y))
+        levels = []
+        wires = []
         quantum_scope = any(
             self.display.values[i].quantum
             for scene in scenes
             for i, _, _ in (*scene.inputs, *scene.outputs)
         )
-        xx = 128.0
-        for scene in scenes:
+        for index, scene in enumerate(scenes):
             # Classical computations and measurements sit below the coherent
             # path. Source order remains the horizontal coordinate.
             coherent_output = any(
@@ -698,72 +1191,232 @@ class _Layout:
                 and not scene.outputs
                 else 180.0
             )
-            positions.append((xx, yy))
-            xx += scene.width + 128
-            if xx > 100_000:
+            levels.append(yy)
+            sources = _match_ports([i for i, _, _ in scene.inputs], origins)
+            for (identifier, _, y), source in zip(scene.inputs, sources):
+                assert (
+                    source is not None
+                )  # Undeclared inputs were added at the scope entrance.
+                producer, sy = source
+                wires.append(_RegisterWire(identifier, producer, index, sy, yy + y))
+            produced: dict[int, list[tuple[int, float]]] = {}
+            for identifier, _, y in scene.outputs:
+                produced.setdefault(identifier, []).append((index, yy + y))
+            origins.update(produced)
+        exit_ids = [
+            i for i in self.ports(outputs or (), keep_literals=True) if i in origins
+        ]
+        for index, (identifier, source) in enumerate(
+            zip(exit_ids, _match_ports(exit_ids, origins))
+        ):
+            assert source is not None
+            producer, sy = source
+            wires.append(
+                _RegisterWire(identifier, producer, len(scenes), sy, 68.0 + 44 * index)
+            )
+
+        self.work += sum(w.consumer - w.producer + 1 for w in wires)
+        if self.work > 1_000_000:
+            raise CapabilityError(
+                "Q7401: diagram routing exceeds its work limit; fold loops or reduce inline_depth"
+            )
+        gaps = len(scenes) + 1
+        captions = [0.0] * gaps
+        departures = [0] * gaps
+        arrivals = [0] * gaps
+        pin_bottoms = [0.0] * gaps
+        endpoints: list[list[tuple[float, _RegisterWire]]] = [[] for _ in range(gaps)]
+        slope_spans = [0.0] * gaps
+        for wire in wires:
+            left, right = wire.producer + 1, wire.consumer
+            endpoints[left].append((wire.start_y, wire))
+            endpoints[right].append((wire.end_y, wire))
+            pin_bottoms[left] = max(pin_bottoms[left], wire.start_y)
+            pin_bottoms[right] = max(pin_bottoms[right], wire.end_y + 15)
+            if left == right and wire.start_y != wire.end_y:
+                delta = abs(wire.end_y - wire.start_y)
+                slope_spans[left] = max(slope_spans[left], min(152, max(44, delta / 2)))
+        box_bottoms = [s.height + y for s, y in zip(scenes, levels)]
+        # For a long wire each gap contains at most one of its own endpoints.
+        # The top two therefore suffice to find the highest other connection.
+        top_connections = [
+            heapq.nsmallest(2, group, key=lambda pin: pin[0]) for group in endpoints
+        ]
+        # Bypasses occupy distinct vertical channels at both ends. Reuse their
+        # horizontal lanes after their final column. Each lane clears only the
+        # boxes and pins it actually passes.
+        active: list[tuple[int, int]] = []
+        occupied = bytearray(100_000 // _WIRE_PITCH + 1)
+        bottom_track = 0
+        for wire in sorted(wires, key=lambda w: (w.producer, w.start_y)):
+            left = wire.producer + 1
+            right = wire.consumer
+            text_span, bus_span, _ = _wire_label_spans(self.display.values[wire.value])
+            captions[right] = max(captions[right], text_span + bus_span)
+            if left == right:
+                continue
+            # A register can pass straight above classical work when the boxes,
+            # other wires and their captions all lie below that horizontal run.
+            if (
+                wire.start_y == wire.end_y
+                and all(wire.start_y + 8 < top for top in levels[left:right])
+                and all(
+                    wire.start_y + 22 < y
+                    for group in top_connections[left : right + 1]
+                    for y, other in group
+                    if other is not wire
+                )
+            ):
+                continue
+            while active and active[0][0] < left:
+                _, free = heapq.heappop(active)
+                occupied[free] = 0
+            floor = max(
+                max(box_bottoms[left:right]), max(pin_bottoms[left : right + 1])
+            )
+            wire.lane = occupied.find(b"\0", math.ceil((floor + 16) / _WIRE_PITCH))
+            if wire.lane < 0:
                 raise CapabilityError(
                     "Q7401: diagram canvas exceeds its layout limit; fold loops or reduce inline_depth"
                 )
-        width = max(328.0, xx)
+            occupied[wire.lane] = 1
+            bottom_track = max(bottom_track, _WIRE_PITCH * (wire.lane + 1))
+            heapq.heappush(active, (right, wire.lane))
+            wire.departure = departures[left]
+            departures[left] += 1
+        for wire in sorted((w for w in wires if w.lane >= 0), key=lambda w: w.end_y):
+            right = wire.consumer
+            wire.arrival = arrivals[right]
+            arrivals[right] += 1
+        neighbors: list[list[_RegisterWire]] = [[] for _ in range(gaps)]
+        for wire in wires:
+            if wire.producer + 1 == wire.consumer:
+                neighbors[wire.consumer].append(wire)
+        for index, group in enumerate(neighbors):
+            channel_width = _separate_reordered_pins(group)
+            if channel_width:
+                slope_spans[index] = channel_width
+
+        gap_starts = []
+        gap_ends = []
+        arrival_starts = []
+        bend_starts = []
+        bend_ends = []
+        cursor = 0.0
+        for index in range(gaps):
+            gap_starts.append(cursor)
+            # From left to right, one gap holds departing verticals, adjacent
+            # curves, arriving verticals, then captions. A curve cannot graze
+            # a vertical channel belonging to a different value.
+            lead = _WIRE_PITCH * departures[index]
+            if departures[index] and slope_spans[index]:
+                lead += _BEND_CLEARANCE
+            bend_starts.append(cursor + lead)
+            bend_ends.append(cursor + lead + slope_spans[index])
+            # Without a curve, the first arrival follows the last departure
+            # directly. Keep one pitch between them and before the first track.
+            first_arrival = _BEND_CLEARANCE if slope_spans[index] else _WIRE_PITCH
+            arrival_starts.append(bend_ends[-1] + first_arrival)
+            arrival_span = (
+                first_arrival + _WIRE_PITCH * (arrivals[index] - 1)
+                if arrivals[index]
+                else 0
+            )
+            cursor += max(
+                44.0, lead + slope_spans[index] + arrival_span + 16 + captions[index]
+            )
+            gap_ends.append(cursor)
+            if index < len(scenes):
+                cursor += scenes[index].width
+        width = max(328.0, cursor)
+        gap_ends[-1] = width
         height = max(
             [
-                100.0 + 44 * len(declared),
-                *(s.height + y for s, (_, y) in zip(scenes, positions)),
+                100.0 + 44 * max(len(declared), len(exit_ids)),
+                bottom_track,
+                *box_bottoms,
             ]
         )
-        edges = _SvgParts()
-        track_count = 0
-        for index, (scene, (xx, yy)) in enumerate(zip(scenes, positions)):
-            for identifier, x, y in scene.inputs:
-                sx, sy, producer = origins[identifier]
-                ey = y + yy
-                self.work += index - producer + 1
-                if self.work > 1_000_000:
-                    raise CapabilityError(
-                        "Q7401: diagram routing exceeds its work limit; fold loops or reduce inline_depth"
-                    )
-                intervening = [
-                    (s, pos)
-                    for s, pos in zip(
-                        scenes[producer + 1 : index], positions[producer + 1 : index]
-                    )
-                ]
-                clear = sy == ey and all(
-                    not pos[1] - 20 <= sy <= pos[1] + s.height + 20
-                    for s, pos in intervening
-                )
-                track = None
-                if intervening and not clear:
-                    track = (
-                        max(pos[1] + s.height for s, pos in intervening)
-                        + 28
-                        + track_count * 38
-                    )
-                    track_count += 1
-                    height = max(height, track + 24)
-                edges.append(self.edge(identifier, (sx, sy), (xx + x, ey), track=track))
-            for identifier, x, y in scene.outputs:
-                origins[identifier] = (xx + x, yy + y, index)
-        out_pins = []
-        for identifier in self.ports(outputs or (), keep_literals=True):
-            if identifier in origins:
-                sx, sy, _ = origins[identifier]
-                y = 68.0 + len(out_pins) * 44
-                edges.append(self.edge(identifier, (sx, sy), (width, y)))
-                out_pins.append((identifier, width, y))
         if width > 100_000 or height > 100_000:
             raise CapabilityError(
                 "Q7401: diagram canvas exceeds its layout limit; fold loops or reduce inline_depth"
             )
         parts = _SvgParts()
-        parts.append("".join(edges))
-        for scene, (xx, yy) in zip(scenes, positions):
+        by_value: dict[int, list[_RegisterWire]] = {}
+        for wire in wires:
+            by_value.setdefault(wire.value, []).append(wire)
+        painted = [False] * gaps
+        for identifier, uses in by_value.items():
+            # Paint all branches of one value together. The narrow background
+            # stroke cuts a gap in other values only where their paths cross.
+            strokes = _SvgParts()
+            trunks: dict[tuple[float, float], dict[float, set[float]]] = {}
+            for wire in uses:
+                left, right = wire.producer + 1, wire.consumer
+                sx, tx = gap_starts[left], gap_ends[right]
+                start, end = (sx, wire.start_y), (tx, wire.end_y)
+                next_y = wire.end_y
+                if wire.turn >= 0:
+                    # Offset the outgoing horizontal runs by half a pin pitch
+                    # so none can coincide with an arriving wire's final run.
+                    lead = bend_starts[left]
+                    offset_y = wire.start_y + _TURN_OFFSET_Y
+                    turn = lead + 16 + _BEND_CLEARANCE + _WIRE_PITCH * wire.turn
+                    path = (
+                        f"M{sx},{wire.start_y} L{lead},{wire.start_y} L{lead + 16},{offset_y} "
+                        f"L{turn},{offset_y} L{turn},{wire.end_y} L{tx},{wire.end_y}"
+                    )
+                    if len(uses) > 1:
+                        trunks.setdefault((lead + 16, offset_y), {}).setdefault(
+                            turn, set()
+                        ).add(next_y)
+                    departure, next_y = lead, offset_y
+                elif wire.lane < 0:
+                    path = _wire_path(start, end, bend_starts[left], bend_ends[left])
+                    departure = tx if wire.start_y == wire.end_y else bend_starts[left]
+                else:
+                    departure = sx + _WIRE_PITCH * (departures[left] - wire.departure)
+                    track = _WIRE_PITCH * wire.lane
+                    next_y = track
+                    arrival = arrival_starts[right] + _WIRE_PITCH * wire.arrival
+                    path = (
+                        f"M{sx},{wire.start_y} L{departure},{wire.start_y} L{departure},{track} "
+                        f"L{arrival},{track} L{arrival},{wire.end_y} L{tx},{wire.end_y}"
+                    )
+                if any(painted[left : right + 1]):
+                    parts.append(
+                        f'<path d="{path}" fill="none" stroke="{background}" stroke-width="{_CROSSING_WIDTH}" pointer-events="none"/>'
+                    )
+                strokes.append(self.edge(identifier, start, end, path=path))
+                if len(uses) > 1:
+                    trunks.setdefault(start, {}).setdefault(departure, set()).add(
+                        next_y
+                    )
+            parts.append("".join(strokes))
+            for (sx, y), branches in trunks.items():
+                last = max(branches)
+                for x, targets in branches.items():
+                    if x > sx and (x < last or len(targets) > 1):
+                        color = (
+                            _QUANTUM
+                            if self.display.values[identifier].quantum
+                            else _CLASSICAL
+                        )
+                        parts.append(
+                            f'<circle data-value="{identifier}" data-junction="true" cx="{x}" cy="{y}" r="2.8" fill="{color}"/>'
+                        )
+            for wire in uses:
+                painted[wire.producer + 1 : wire.consumer + 1] = [True] * (
+                    wire.consumer - wire.producer
+                )
+        for scene, xx, yy in zip(scenes, gap_ends, levels):
             parts.append(_place(scene, xx, yy))
         for identifier, x, y in in_pins:
             parts.append(self.pin(identifier, x, y))
+        out_pins = tuple((i, width, 68.0 + 44 * k) for k, i in enumerate(exit_ids))
         for identifier, x, y in out_pins:
             parts.append(self.pin(identifier, x, y))
-        return _Scene(width, height, "".join(parts), in_pins, tuple(out_pins))
+        return _Scene(width, height, "".join(parts), in_pins, out_pins)
 
 
 def _time_axis(x: float, y: float) -> str:
@@ -815,7 +1468,7 @@ def _svg_document(width: float, height: float, content: str, label: str) -> str:
     """
     result = (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img">'
-        f"<title>{html.escape(label)}</title><style>text{{font-family:system-ui,sans-serif;fill:#22343d}}</style>"
+        f"<title>{html.escape(_xml_safe_label(label))}</title><style>text{{font-family:system-ui,sans-serif;fill:#22343d}}</style>"
         f'<rect width="{width}" height="{height}" fill="#ffffff"/>{content}</svg>'
     )
     if len(result.encode()) > _MAX_SVG_BYTES:
@@ -840,7 +1493,9 @@ def render_svg(display: Display, classical: str) -> str:
     layout.collect_literals(display.nodes)
     scene = layout.scope(display.nodes, display.inputs)
     parts = _SvgParts()
-    legend = "solid: quantum bus / width · dashed: classical dependency · select a wire to follow its uses"
+    legend = "solid: quantum bus / width · dashed: classical dependency"
+    if layout.has_loop_result_link:
+        legend += " · dotted: possible loop result"
     parts.append(_text(24, 28, display.entrypoint, limit=130, size=16))
     parts.append(_time_axis(24, 49))
     parts.append(_text(24 + _TIME_AXIS_WIDTH, 49, legend, limit=140, size=11))
@@ -856,60 +1511,189 @@ def render_svg(display: Display, classical: str) -> str:
     )
 
 
-def _parameter_label(value: CircuitValue | ScalarParameter, depth: int = 0) -> str:
-    """Format an already derived scalar expression without evaluating it.
+def _parameter_terms(
+    value: ClassicalExpr | tuple[CircuitValue, ...],
+    *,
+    compact: bool,
+    elide_operands: bool,
+) -> Iterator[CircuitValue]:
+    """Yield mathematical punctuation and immediate operands in display order.
 
     Args:
-        value (CircuitValue | ScalarParameter): Existing native circuit projection value.
-        depth (int): Current label nesting; defaults to zero.
+        value (ClassicalExpr | tuple): Native expression or aggregate.
+        compact (bool): Show signed numeric literals and at most four operands.
+        elide_operands (bool): Replace children at the caption's nesting limit.
 
-    Returns:
-        str: Bounded parameter annotation.
+    Yields:
+        CircuitValue: Text fragments and operands to expand at the next level.
     """
-    if depth > 5:
-        return "…"
-    if isinstance(value, ParameterValue):
-        return value.name + "".join(f"[{part}]" for part in value.path)
-    if isinstance(value, ScalarParameter):
-        return _parameter_label(value.value, depth + 1)
-    if isinstance(value, MeasurementBit):
-        return f"m{value.index}"
     if isinstance(value, ClassicalExpr):
         name = value.opcode.split(".")[-1]
-        operands = [_parameter_label(item, depth + 1) for item in value.operands[:4]]
-        if name == "compare_chain" and operands:
-            operators = dict(value.attributes.entries)["operators"]
-            assert isinstance(operators, tuple)
-            symbols = {
-                "eq": "==",
-                "ne": "!=",
-                "lt": "<",
-                "le": "<=",
-                "gt": ">",
-                "ge": ">=",
-                "in": "in",
-                "not_in": "not in",
-            }
-            terms = [operands[0]]
-            for operator, operand in zip(operators, operands[1:]):
-                terms.extend((symbols[str(operator)], operand))
-            if len(value.operands) > len(operands):
-                terms.append("…")
-            return "(" + _abbreviate(" ".join(terms), 120) + ")"
-        infix = {"add": "+", "sub": "-", "mul": "*", "truediv": "/"}
-        if name in infix and len(operands) == 2:
-            return _abbreviate(f"({operands[0]} {infix[name]} {operands[1]})", 120)
-        if len(value.operands) > len(operands):
-            operands.append("…")
-        return _abbreviate(f"{name}({', '.join(operands)})", 120)
-    if isinstance(value, tuple):
-        items = [_parameter_label(item, depth + 1) for item in value[:4]]
-        if len(value) > len(items):
-            items.append("…")
-        return "(" + _abbreviate(", ".join(items), 120) + ")"
-    if value is None or isinstance(value, (bool, int, float, complex, str)):
-        return _abbreviate(str(value), 120)
-    return type(value).__name__
+        items = value.operands
+    else:
+        name, items = "", value
+    if name == "neg" and len(items) == 1:
+        item = items[0]
+        if compact and not elide_operands and isinstance(item, (int, float)):
+            yield -item
+            return
+        negative = isinstance(item, (float, int)) and str(item).startswith("-")
+        negative |= (
+            isinstance(item, ClassicalExpr) and item.opcode.split(".")[-1] == "neg"
+        )
+        yield "−(" if negative else "−"
+        if elide_operands:
+            yield "…"
+        else:
+            yield item
+        if negative:
+            yield ")"
+        return
+    infix = {"add": "+", "sub": "-", "mul": "*", "truediv": "/"}
+    symbols = {
+        "eq": "==",
+        "ne": "!=",
+        "lt": "<",
+        "le": "<=",
+        "gt": ">",
+        "ge": ">=",
+        "in": "in",
+        "not_in": "not in",
+    }
+    operators: tuple = ()
+    if isinstance(value, ClassicalExpr) and name == "compare_chain" and items:
+        comparison = dict(value.attributes.entries)["operators"]
+        assert isinstance(comparison, tuple)
+        operators = comparison
+    if name in infix and len(items) == 2:
+        operators = (infix[name],)
+    yield "(" if operators else name + "("
+    for index, item in enumerate(items):
+        if compact and index == 4:
+            yield " …" if operators else ", …"
+            break
+        if index:
+            if operators:
+                op = str(operators[index - 1])
+                yield " " + symbols.get(op, op) + " "
+            else:
+                yield ", "
+        if elide_operands:
+            yield "…"
+        else:
+            yield item
+    yield ")"
+
+
+def _parameter_label(
+    value: CircuitValue | ScalarParameter, *, compact: bool = False
+) -> str:
+    """Format a native parameter, keeping its full expression for the tooltip.
+
+    Args:
+        value (CircuitValue | ScalarParameter): Already derived circuit operand.
+        compact (bool): Round long reals and bound caption length, width and depth.
+            The default retains every operand at its original precision.
+
+    Returns:
+        str: Mathematical parameter notation.
+
+    Raises:
+        CapabilityError: If the output or expression traversal exceeds its budget.
+    """
+    # Iterators stream wide operands and deep trees without recursion or copying
+    # growing strings at every level. A shared subexpression may occur many times.
+    root = value.value if isinstance(value, ScalarParameter) else value
+    pending: list[Iterator[CircuitValue]] = [iter((root,))]
+    parts = _SvgParts()
+    rounded = False
+    visits = 0
+    while pending:
+        for item in pending[-1]:
+            visits += 1
+            if visits > 1_000_000:
+                raise CapabilityError(
+                    "Q7401: parameter expression exceeds its presentation limit"
+                )
+            if isinstance(item, (ClassicalExpr, tuple)):
+                pending.append(
+                    _parameter_terms(
+                        item,
+                        compact=compact,
+                        elide_operands=compact and len(pending) >= 6,
+                    )
+                )
+                break
+            if isinstance(item, ParameterValue):
+                parts.append(item.name)
+                for index in item.path:
+                    parts.append(f"[{index}]")
+            elif isinstance(item, MeasurementBit):
+                parts.append(f"m{item.index}")
+            elif compact and isinstance(item, float):
+                label, changed = _compact_real(item, str(item))
+                rounded |= changed
+                parts.append(label)
+            elif item is None or isinstance(item, (bool, int, float, complex, str)):
+                parts.append(str(item))
+            else:
+                parts.append(type(item).__name__)
+        else:
+            pending.pop()
+    text = "".join(parts)
+    if compact:
+        text = _abbreviate(text, 120)
+    return "≈" + text if rounded else text
+
+
+def _gate_operands(
+    instruction: CircuitInstruction,
+) -> tuple[str, tuple[int, ...], tuple[int, ...]]:
+    """Return the gate glyph, all controls and the actual targets for drawing.
+
+    Args:
+        instruction (CircuitInstruction): Native instruction with an intrinsic
+            opcode and any controls supplied by its calling circuit.
+
+    Returns:
+        tuple[str, tuple[int, ...], tuple[int, ...]]: Glyph, control lanes and target lanes.
+    """
+    name = instruction.opcode.split(".")[-1]
+    glyphs = {"cx": "x", "ccx": "x", "cz": "z", "cp": "p"}
+    if name in glyphs:
+        return (
+            glyphs[name],
+            (*instruction.controls, *instruction.qubits[:-1]),
+            instruction.qubits[-1:],
+        )
+    return name, instruction.controls, instruction.qubits
+
+
+def _gate_annotation(instruction: CircuitInstruction, *, compact: bool) -> str:
+    """Describe one gate's parameters or its native measurement bits.
+
+    Args:
+        instruction (CircuitInstruction): Gate with its ordered native operands.
+        compact (bool): Use compact numeric captions for a visible label.
+
+    Returns:
+        str: Annotation including the operation name for gates without targets.
+    """
+    name = instruction.opcode.split(".")[-1]
+    if name == "measure":
+        return ", ".join(f"m{bit}" for bit in instruction.parameters)
+    pieces = _SvgParts()
+    for index, value in enumerate(instruction.parameters):
+        if index:
+            pieces.append(", ")
+        if compact and index == 3:
+            pieces.append("…")
+            break
+        pieces.append(_parameter_label(value, compact=compact))
+    parameters = "".join(pieces)
+    if instruction.qubits or instruction.regions:
+        return parameters
+    return f"{name}({parameters})" if parameters else name
 
 
 def _condition_bits(value: CircuitValue | ScalarParameter, depth: int = 0) -> set[int]:
@@ -960,51 +1744,98 @@ def _condition_bits(value: CircuitValue | ScalarParameter, depth: int = 0) -> se
 
 @dataclass
 class _MeasurementWires:
-    """Route bit identities between local measurements, branches and conditions.
+    """Collect the taps on each measurement wire before drawing its shared trunk.
 
     Attributes:
         tracks (dict[int, float]): Horizontal routing height for each used bit.
-        sources (dict[int, tuple[float, float, float]]): Measurement or child
-            output pins with the x coordinate where their wire can turn.
-        incoming (dict[int, float]): Left-boundary pins for measurements upstream.
-        edges (_SvgParts): Classical edges drawn above the branch backgrounds.
+        sources (dict[int, tuple[float, float, float]]): Source x, y and turning x.
+        incoming (dict[int, float]): Left-boundary pins for upstream measurements.
+        taps (dict): Destinations grouped by bit, source and turning column.
     """
 
     tracks: dict[int, float]
     sources: dict[int, tuple[float, float, float]] = field(default_factory=dict)
     incoming: dict[int, float] = field(default_factory=dict)
-    edges: _SvgParts = field(default_factory=_SvgParts)
+    taps: dict[
+        tuple[int, tuple[float, float, float]],
+        dict[float, list[tuple[float, float, bool]]],
+    ] = field(default_factory=dict)
 
     def connect(
         self, bit: int, x: float, y: float, *, condition: bool, inset: float = 8
     ) -> None:
-        """Connect an actual measurement or block input to a local destination.
+        """Register a consumer on its source's shared bit wire.
 
         Args:
             bit (int): Circuit measurement identifier.
             x (float): Destination pin's horizontal coordinate.
             y (float): Destination pin's vertical coordinate.
-            condition (bool): Whether the destination is a predicate terminal.
+            condition (bool): Whether this pin consumes a predicate operand.
             inset (float): Horizontal clearance before the destination.
         """
         track = self.tracks[bit]
-        if bit in self.sources:
-            sx, sy, turn = self.sources[bit]
-            path = f"M{sx},{sy} H{turn} V{track}"
-        else:
+        if bit not in self.sources:
             self.incoming[bit] = track
-            path = f"M0,{track}"
-        path += f" H{x - inset} V{y} H{x}"
-        attr = "data-condition-bit" if condition else "data-routed-bit"
-        self.edges.append(
-            f'<g {attr}="m{bit}"><title>m{bit}</title><path d="{path}" fill="none" '
-            f'stroke="{_CLASSICAL}" stroke-dasharray="4 3"/>'
-        )
-        if condition:
-            self.edges.append(
-                f'<circle cx="{x}" cy="{y}" r="3" fill="#fff" stroke="{_CLASSICAL}"/>'
-            )
-        self.edges.append("</g>")
+        source = self.sources.get(bit, (0.0, track, 0.0))
+        taps = self.taps.setdefault((bit, source), {})
+        turn = x - inset if y != track else x
+        taps.setdefault(turn, []).append((x, y, condition))
+
+    def render(self) -> str:
+        """Draw each shared segment once, marking actual fan-out points.
+
+        Returns:
+            str: Bit wires and their predicate endpoints in SVG.
+        """
+        parts = _SvgParts()
+        for (bit, (sx, sy, source_turn)), columns in self.taps.items():
+            track = self.tracks[bit]
+
+            def segment(
+                x1: float, y1: float, x2: float, y2: float, condition: bool = False
+            ) -> None:
+                """Draw one straight bit segment and its optional terminal."""
+                attr = "data-condition-bit" if condition else "data-routed-bit"
+                if (x1, y1) != (x2, y2) or condition:
+                    parts.append(
+                        f'<g {attr}="m{bit}"><title>m{bit}</title>'
+                        f'<path d="M{x1},{y1} L{x2},{y2}" fill="none" '
+                        f'stroke="{_CLASSICAL}"{_CLASSICAL_DASH_STYLE}/>'
+                    )
+                    if condition:
+                        parts.append(
+                            f'<circle cx="{x2}" cy="{y2}" r="3" fill="#fff" stroke="{_CLASSICAL}"/>'
+                        )
+                    parts.append("</g>")
+
+            def junction(x: float, y: float) -> None:
+                """Mark a genuine branch of the same measured bit."""
+                parts.append(
+                    f'<circle data-bit-junction="m{bit}" cx="{x}" cy="{y}" r="2.4" fill="{_CLASSICAL}"/>'
+                )
+
+            segment(sx, sy, source_turn, sy)
+            segment(source_turn, sy, source_turn, track)
+            previous_x = source_turn
+            last_column = max(columns)
+            for turn, destinations in sorted(columns.items()):
+                segment(previous_x, track, turn, track)
+                levels: dict[float, list[tuple[float, bool]]] = {}
+                for x, y, condition in destinations:
+                    levels.setdefault(y, []).append((x, condition))
+                if turn < last_column and any(y != track for y in levels):
+                    junction(turn, track)
+                previous_y = track
+                last_level = min(levels)
+                for y in sorted(levels, reverse=True):
+                    segment(turn, previous_y, turn, y)
+                    if y != track and y != last_level:
+                        junction(turn, y)
+                    for x, condition in levels[y]:
+                        segment(turn, y, x, y, condition)
+                    previous_y = y
+                previous_x = turn
+        return "".join(parts)
 
 
 @dataclass
@@ -1018,7 +1849,11 @@ class _CircuitSlot:
         bits (set[int]): Measurement bits consumed by this instruction's predicate.
         predicate (str): Visible condition expression.
         annotation (str): Parameter or measurement labels.
+        side_caption (bool): Place the caption beside a control line spanning the target.
         inset (float): Space for wires connecting to child input pins.
+        gutter (float): Space before the frame for incoming predicate wires.
+        input_offsets (dict[int, int]): One routing column per bit used inside the frame.
+        arm_lanes (tuple[int, ...]): Ordered qubits used by either alternative.
     """
 
     instruction: CircuitInstruction
@@ -1027,7 +1862,11 @@ class _CircuitSlot:
     bits: set[int]
     predicate: str
     annotation: str
+    side_caption: bool
     inset: float
+    gutter: float
+    input_offsets: dict[int, int]
+    arm_lanes: tuple[int, ...]
 
 
 @dataclass
@@ -1046,12 +1885,42 @@ class _CircuitLayout:
     visits: int = 0
     routing_work: int = 0
 
+    def branch_lanes(self, regions: tuple[CircuitBlock, ...]) -> tuple[int, ...]:
+        """Find the qubit lanes that actually participate in a conditional.
+
+        Args:
+            regions (tuple[CircuitBlock, ...]): Native alternative blocks.
+
+        Returns:
+            tuple[int, ...]: Physical lane indices in circuit order, shared by
+            all alternatives, including alternatives with no gates.
+
+        Raises:
+            CapabilityError: If traversing nested operations exceeds the work limit.
+        """
+        pending = list(regions)
+        used: set[int] = set()
+        while pending:
+            for instruction in pending.pop().instructions:
+                self.routing_work += (
+                    1 + len(instruction.qubits) + len(instruction.controls)
+                )
+                if self.routing_work > 1_000_000:
+                    raise CapabilityError(
+                        "Q7401: concrete routing exceeds its work limit"
+                    )
+                used.update(instruction.qubits)
+                used.update(instruction.controls)
+                pending.extend(instruction.regions)
+        return tuple(sorted(used))
+
     def block(
         self,
         block: CircuitBlock,
         caption: str | None = None,
         depth: int = 0,
         downstream: set[int] | None = None,
+        lanes: tuple[int, ...] | None = None,
     ) -> _Scene:
         """Draw a native block, anchoring alternatives at their parent instruction.
 
@@ -1062,6 +1931,8 @@ class _CircuitLayout:
             depth (int): Regional nesting depth; defaults to zero.
             downstream (set[int] | None): Bits needed after this block. The
                 returned scene exposes only those measurements as output pins.
+            lanes (tuple[int, ...] | None): Ordered qubits visible in this block.
+                The root displays the entire circuit register.
 
         Returns:
             _Scene: Horizontal circuit geometry in local coordinates.
@@ -1073,15 +1944,17 @@ class _CircuitLayout:
             raise CapabilityError("Q7401: concrete view exceeds its nesting limit")
         slots = []
         width = 100.0
-        lane_height = max(1, self.circuit.width) * 40 + 100.0
+        indices = range(self.circuit.width) if lanes is None else lanes
+        lane_height = max(1, len(indices)) * 40 + 100.0
         # Each block draws every lane through its instruction slots. Bound that
         # product before constructing SVG fragments, including nested regions.
-        self.routing_work += self.circuit.width * (len(block.instructions) + 1)
+        self.routing_work += len(indices) * (len(block.instructions) + 1)
         self.routing_work += len(downstream) if downstream else 0
         if self.routing_work > 1_000_000:
             raise CapabilityError("Q7401: concrete routing exceeds its work limit")
         if lane_height > 100_000:
             raise CapabilityError("Q7401: concrete canvas exceeds its layout limit")
+        lane_y = {qubit: 68 + row * 40 for row, qubit in enumerate(indices)}
         branch_height = 0.0
         used_bits: set[int] = set()
         outgoing: set[int] = set()
@@ -1091,25 +1964,26 @@ class _CircuitLayout:
             if self.visits > self.limit:
                 raise CapabilityError("Q7401: concrete view exceeds its output limit")
             name = instruction.opcode.split(".")[-1]
+            arm_lanes = self.branch_lanes(instruction.regions)
             regions = [
                 self.block(
                     region,
-                    f"{name} · alternative {i} (exclusive)"
+                    ("true" if i == 0 else "false")
                     if name == "if"
                     else f"{name} · region {i}",
                     depth + 1,
                     needed,
+                    arm_lanes,
                 )
                 for i, region in enumerate(instruction.regions)
             ]
-            if name == "measure":
-                annotation = ", ".join(f"m{bit}" for bit in instruction.parameters)
-            else:
-                annotation = ", ".join(
-                    _parameter_label(value) for value in instruction.parameters[:3]
-                )
+            annotation = _gate_annotation(instruction, compact=True)
             condition = instruction.condition
-            predicate = "" if condition is None else "if " + _parameter_label(condition)
+            predicate = (
+                ""
+                if condition is None
+                else _abbreviate("if " + _parameter_label(condition), 96)
+            )
             bits = set() if condition is None else _condition_bits(condition)
             used_bits.update(bits)
             produced_bits = {bit for region in regions for bit, _, _ in region.outputs}
@@ -1120,27 +1994,48 @@ class _CircuitLayout:
             if downstream:
                 outgoing.update(downstream.intersection(produced_bits))
             needed.difference_update(produced_bits)
-            for region in regions:
-                inputs = {bit for bit, _, _ in region.inputs}
-                used_bits.update(inputs)
-                needed.update(inputs)
+            inputs = {bit for region in regions for bit, _, _ in region.inputs}
+            used_bits.update(inputs)
+            needed.update(inputs)
             needed.update(bits)
-            inset = max(60.0, max((len(r.inputs) for r in regions), default=0) * 8 + 16)
+            input_offsets = {
+                bit: 8 * (len(inputs) - i) for i, bit in enumerate(sorted(inputs))
+            }
+            inset = max(60.0, len(inputs) * 8 + 16)
+            if len(bits) > 1:
+                lane_height = max(
+                    lane_height, 122.0 + max(0, len(indices) - 1) * 40 + 16 * len(bits)
+                )
             clearance = max(80.0, 24 + 8 * len(produced_bits))
+            _, controls, targets = _gate_operands(instruction)
+            side_caption = bool(controls and targets) and (
+                min(controls) < min(targets) and max(targets) < max(controls)
+            )
             slot_width = max(
                 108.0,
-                24 + 10 * min(96, len(annotation)),
+                24 + (20 if side_caption else 10) * min(96, len(annotation)),
                 24 + 12 * min(96, len(predicate)),
                 max(
                     (region.width + inset + clearance for region in regions), default=0
                 ),
             )
+            gutter = max(24, 14 + 12 * len(bits)) if regions or bits else 0
             slots.append(
                 _CircuitSlot(
-                    instruction, slot_width, regions, bits, predicate, annotation, inset
+                    instruction,
+                    slot_width,
+                    regions,
+                    bits,
+                    predicate,
+                    annotation,
+                    side_caption,
+                    inset,
+                    gutter,
+                    input_offsets,
+                    arm_lanes,
                 )
             )
-            width += slot_width
+            width += gutter + slot_width
             branch_height = max(
                 branch_height, sum(region.height + 30 for region in regions)
             )
@@ -1148,12 +2043,14 @@ class _CircuitLayout:
                 raise CapabilityError("Q7401: concrete canvas exceeds its layout limit")
         slots.reverse()
         used_bits.update(outgoing)
+        # A bit used after a branch must bypass its entire frame, including
+        # nested alternatives, before turning towards its destination.
+        frame_bottom = lane_height + branch_height
         tracks = {
-            bit: lane_height - 18 + 14 * index
+            bit: frame_bottom + 8 + 14 * index
             for index, bit in enumerate(sorted(used_bits))
         }
-        lane_height += max(0, len(tracks) - 1) * 14
-        height = lane_height + branch_height
+        height = frame_bottom + (14 * len(tracks) + 8 if tracks else 0)
         if height > 100_000:
             raise CapabilityError("Q7401: concrete canvas exceeds its layout limit")
         classical = _MeasurementWires(tracks)
@@ -1162,26 +2059,43 @@ class _CircuitLayout:
         parts.append(
             _time_axis(14, 22) if caption is None else _text(14, 22, caption, limit=80)
         )
-        for qubit in range(self.circuit.width):
-            yy = 68 + qubit * 40
+        if not slots:
+            message = "No circuit instructions" if depth == 0 else "No operations"
+            parts.append(_text(14, 44, message))
+        for qubit, yy in lane_y.items():
             parts.append(_text(14, yy - 7 if depth else yy + 4, f"q{qubit}", size=11))
             previous = 0.0 if depth else 50.0
             left = 70.0
             for slot in slots:
+                left += slot.gutter
                 if slot.regions:
                     parts.append(_line(previous, yy, left, yy))
                     previous = left + slot.width
                 left += slot.width
             parts.append(_line(previous, yy, width - 10, yy))
+            if depth:
+                parts.append(
+                    _text(width - 10, yy - 7, f"q{qubit}", size=11, anchor="end")
+                )
         left = 70.0
         for slot in slots:
+            left += slot.gutter
             instruction = slot.instruction
             slot_width = slot.width
             regions = slot.regions
             name = instruction.opcode.split(".")[-1]
-            for bit in sorted(slot.bits):
+            bit_pins = {}
+            for index, bit in enumerate(sorted(slot.bits)):
+                pin_y = 48 if regions else lane_height - 12
+                if len(slot.bits) > 1:
+                    pin_y = 91 + max(0, len(indices) - 1) * 40 + 16 * index
+                    bit_pins[bit] = pin_y
                 classical.connect(
-                    bit, left, 48 if regions else lane_height - 12, condition=True
+                    bit,
+                    left,
+                    pin_y,
+                    condition=True,
+                    inset=12 * (len(slot.bits) - index),
                 )
             parts.append(
                 f'<g data-gate="{html.escape(name, quote=True)}" data-direction="left-to-right" data-x="{left}">'
@@ -1204,35 +2118,54 @@ class _CircuitLayout:
                         48,
                         slot.predicate or name,
                         limit=96,
+                        tooltip=("if " + _parameter_label(instruction.condition))
+                        if instruction.condition is not None
+                        else name,
                     )
                 )
+                for bit, pin_y in bit_pins.items():
+                    parts.append(_text(left + 8, pin_y + 4, f"m{bit}", size=11))
+                participants = set(slot.arm_lanes)
+                for qubit, yy in lane_y.items():
+                    if qubit in participants:
+                        # A conditional is one operation on these qubits. Its
+                        # alternatives are subcircuits with the same named ports.
+                        for xx, shift, anchor in (
+                            (left, 10, "start"),
+                            (left + slot_width, -10, "end"),
+                        ):
+                            parts.append(
+                                f'<circle data-branch-port="q{qubit}" cx="{xx}" cy="{yy}" '
+                                f'r="3" fill="white" stroke="{_QUANTUM}"/>'
+                            )
+                            parts.append(
+                                _text(
+                                    xx + shift,
+                                    yy + 4,
+                                    f"q{qubit}",
+                                    size=11,
+                                    anchor=anchor,
+                                )
+                            )
+                    else:
+                        parts.append(_line(left, yy, left + slot_width, yy))
+                if name == "if":
+                    parts.append(
+                        _text(left + 12, lane_height - 16, "One arm runs", size=11)
+                    )
                 ry = lane_height
                 produced = {}
                 entry = left + slot.inset
                 rejoin = entry + max(region.width for region in regions) - 10
                 for region in regions:
-                    end = entry + region.width - 10
-                    for qubit in range(self.circuit.width):
-                        yy = 68 + qubit * 40
-                        parts.append(_line(left, yy, entry, ry + yy))
-                        if end < rejoin:
-                            parts.append(_line(end, ry + yy, rejoin, ry + yy))
-                        parts.append(
-                            _line(
-                                rejoin,
-                                ry + yy,
-                                left + slot_width,
-                                yy,
-                            )
-                        )
                     parts.append(_place(region, entry, ry))
-                    for index, (bit, x, y) in enumerate(region.inputs):
+                    for bit, x, y in region.inputs:
                         classical.connect(
                             bit,
                             entry + x,
                             ry + y,
                             condition=False,
-                            inset=8 * (index + 1),
+                            inset=slot.input_offsets[bit],
                         )
                     for bit, x, y in region.outputs:
                         turn = rejoin + 16 + 8 * len(produced)
@@ -1244,28 +2177,38 @@ class _CircuitLayout:
                 qubits = (*instruction.controls, *instruction.qubits)
                 if qubits:
                     parts.append(
-                        _line(xx, 68 + min(qubits) * 40, xx, 68 + max(qubits) * 40)
+                        _line(xx, lane_y[min(qubits)], xx, lane_y[max(qubits)])
                     )
-                controls, targets = instruction.controls, instruction.qubits
-                glyph = name
-                if name in {"cx", "ccx", "cz", "cp"}:
-                    controls = (*controls, *targets[:-1])
-                    targets = targets[-1:]
-                    glyph = {"cx": "x", "ccx": "x", "cz": "z", "cp": "p"}[name]
+                glyph, controls, targets = _gate_operands(instruction)
                 if name == "measure":
                     for bit, qubit in zip(instruction.parameters, instruction.qubits):
                         if isinstance(bit, int):
-                            classical.sources[bit] = (xx, 68 + qubit * 40 + 13, xx)
-                parts.append(
-                    _text(xx, 46, slot.annotation, limit=96, size=10, anchor="middle")
-                )
+                            classical.sources[bit] = (xx, lane_y[qubit] + 13, xx)
+                if slot.annotation and targets:
+                    # Keep the parameter on the target side of a controlled gate.
+                    top = min(targets)
+                    if controls and min(controls) < top:
+                        annotation_y = lane_y[max(targets)] + 25
+                    else:
+                        annotation_y = lane_y[top] - 20
+                    parts.append(
+                        _text(
+                            xx + 7 if slot.side_caption else xx,
+                            annotation_y,
+                            slot.annotation,
+                            limit=96,
+                            size=10,
+                            anchor="start" if slot.side_caption else "middle",
+                            tooltip=_gate_annotation(instruction, compact=False),
+                        )
+                    )
                 for qubit in controls:
                     parts.append(
-                        f'<circle data-control="q{qubit}" cx="{xx}" cy="{68 + qubit * 40}" r="4" fill="{_QUANTUM}"/>'
+                        f'<circle data-control="q{qubit}" cx="{xx}" cy="{lane_y[qubit]}" r="4" fill="{_QUANTUM}"/>'
                     )
                 for qubit in targets:
-                    yy = 68 + qubit * 40
-                    if name in {"cx", "ccx"}:
+                    yy = lane_y[qubit]
+                    if glyph == "x" and controls:
                         parts.append(
                             f'<circle data-target="q{qubit}" cx="{xx}" cy="{yy}" r="10" fill="#fff" stroke="{_QUANTUM}"/>'
                         )
@@ -1277,7 +2220,25 @@ class _CircuitLayout:
                             _text(xx, yy + 4, glyph, limit=8, size=11, anchor="middle")
                         )
                 if not targets:
-                    parts.append(_text(xx, 30, name, limit=24, anchor="middle"))
+                    # A global phase has no target lane. Attach its caption
+                    # to its controls, or leave it above the entire register.
+                    center_y = lane_y[min(controls)] - 24 if controls else 44
+                    if controls:
+                        parts.append(
+                            _line(xx, center_y + 10, xx, lane_y[min(controls)] - 4)
+                        )
+                    parts.append(_rect(left + 6, center_y - 10, slot_width - 12, 20))
+                    parts.append(
+                        _text(
+                            xx,
+                            center_y + 4,
+                            slot.annotation,
+                            limit=96,
+                            size=10,
+                            anchor="middle",
+                            tooltip=_gate_annotation(instruction, compact=False),
+                        )
+                    )
                 if instruction.condition is not None:
                     parts.append(
                         _text(
@@ -1285,6 +2246,7 @@ class _CircuitLayout:
                             lane_height - 10,
                             slot.predicate,
                             limit=96,
+                            tooltip="if " + _parameter_label(instruction.condition),
                             size=10,
                             anchor="middle",
                         )
@@ -1293,7 +2255,7 @@ class _CircuitLayout:
             left += slot.width
         for bit in sorted(outgoing):
             classical.connect(bit, width, tracks[bit], condition=False)
-        parts.append("".join(classical.edges))
+        parts.append(classical.render())
         return _Scene(
             width,
             height,
@@ -1319,9 +2281,14 @@ def render_circuit(circuit: CircuitProgram, limit: int) -> str:
     scene = _CircuitLayout(circuit, limit).block(circuit.body)
     parts = _SvgParts()
     title = circuit.name + " · concrete qubit view"
-    legend = "mN identifies a measurement bit; it does not show an observed outcome."
+    legend = (
+        "mN identifies a measurement bit; it does not show an observed outcome."
+        if circuit.measurement_count
+        else ""
+    )
     parts.append(_text(24, 28, title, limit=130, size=16))
-    parts.append(_text(24, 46, legend, limit=100, size=11))
+    if legend:
+        parts.append(_text(24, 46, legend, limit=100, size=11))
     parts.append(_place(scene, 20, 62))
     return _svg_document(
         max(scene.width + 40, _heading_width(title, legend)),
@@ -1356,6 +2323,10 @@ def render_html(
         CapabilityError: If combined alternatives exceed the HTML output budget.
     """
     identifier = "qamomile-" + uuid.uuid4().hex
+    heading = html.escape(_xml_safe_label(entrypoint))
+    unavailable = {
+        mode: _xml_safe_label(reason) for mode, reason in unavailable.items()
+    }
     initial = f"{loops}:{classical}"
     footer = (
         "Time runs left to right. Alternatives share an instruction position; scroll horizontally or use Fit to inspect the whole circuit."
@@ -1378,7 +2349,7 @@ def render_html(
     )
     result = f'''<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{html.escape(entrypoint)} — Qamomile</title>
+<title>{heading} — Qamomile</title>
 <div id="{identifier}">
 <style>
 #{identifier}{{font:14px/1.5 system-ui,sans-serif;color:light-dark(#22343d,#e6eef1);background:light-dark(#fff,#172126);color-scheme:light dark;border:1px solid light-dark(#ccd9de,#40515b);border-radius:8px;overflow:hidden}}
@@ -1394,7 +2365,7 @@ def render_html(
 #{identifier} .selected-port text{{font-weight:700;fill:#246b83}}
 #{identifier} footer{{padding:10px 18px;font-size:12px}}
 </style>
-<header><strong>Qamomile · {html.escape(entrypoint)}</strong>{buttons}
+<header><strong>Qamomile · {heading}</strong>{buttons}
 <label>Classical <select aria-label="Classical operations" {"disabled" if wires == "qubits" else ""}><option value="expressions" {"selected" if classical == "expressions" else ""}>Expressions</option><option value="expanded" {"selected" if classical == "expanded" else ""}>Dependencies</option></select></label><button type="button" data-zoom="fit">Fit</button><button type="button" data-zoom="1">100%</button></header>
 <div class="diagram" tabindex="0" aria-label="Algorithm diagram; scroll horizontally to follow time">{variants[initial]}</div><footer aria-live="polite">{html.escape(footer)}</footer>
 <script>(()=>{{

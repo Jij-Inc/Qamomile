@@ -1,13 +1,13 @@
 //! Process-local ownership of checked source and target-prepared programs.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, Weak};
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList, PyTuple};
 use qamomile_compiler::{
-    GateRewriteRule, OptimizationPassIdentity, OptimizationPolicy, OptimizationPreparation,
-    StandardOptimizationError, StandardOptimizationOptions, TargetPreparedProgram, VerifiedProgram,
+    CompilationPreparation, GateRewriteRule, OptimizationPassIdentity, OptimizationPolicy,
+    OptimizationPreparation, StandardOptimizationOptions, TargetPreparedProgram, VerifiedProgram,
     validate_optimization_pipeline,
 };
 
@@ -16,7 +16,20 @@ use qamomile_compiler::{
 #[cfg_attr(not(feature = "stub-gen"), pyo3_stub_gen_derive::remove_gen_stub)]
 #[pyclass(frozen, module = "qamomile._qamomile_native")]
 pub(crate) struct VerifiedModuleHandle {
-    verified: Arc<qamomile_compiler::VerifiedModule>,
+    pub(crate) verified: Arc<qamomile_compiler::VerifiedModule>,
+}
+
+/// Reuse typed source ownership, or verify an independent portable Module.
+pub(crate) fn module_owner(
+    payload: &Bound<'_, PyAny>,
+) -> PyResult<Arc<qamomile_compiler::VerifiedModule>> {
+    if let Ok(owner) = payload.extract::<PyRef<'_, VerifiedModuleHandle>>() {
+        return Ok(Arc::clone(&owner.verified));
+    }
+    let bytes: &[u8] = payload.extract()?;
+    qamomile_compiler::VerifiedModule::from_bytes(bytes)
+        .map(Arc::new)
+        .map_err(value_error)
 }
 
 #[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pymethods)]
@@ -67,12 +80,29 @@ impl VerifiedModuleHandle {
 
 /// Verified `QCore` with either lazy standard or explicitly selected preparation.
 pub(crate) struct ProgramOwner {
-    pub(crate) verified: VerifiedProgram,
-    prepared: OnceLock<Result<TargetPreparedProgram, StandardOptimizationError>>,
-    optimization: Option<Box<OptimizationPreparation>>,
+    preparation: CompilationPreparation,
+    // One weak slot shares an already checked live selection, without retaining
+    // its graph or caching untrusted receipt bytes after the selection is dropped.
+    last_selection: Mutex<Weak<ProgramOwner>>,
 }
 
 impl ProgramOwner {
+    /// Borrow current graph authority without starting target preparation.
+    pub(crate) fn verified(&self) -> &VerifiedProgram {
+        self.preparation.verified()
+    }
+
+    /// Use the compiler-owned preparation lifetime for every planning mode.
+    pub(crate) fn plan_target_lowering(
+        &self,
+        supported: &[String],
+        materialized: &[String],
+        circuit_family: bool,
+    ) -> Result<qamomile_compiler::TargetLoweringPlan, qamomile_compiler::TargetPlanningError> {
+        self.preparation
+            .plan_target_lowering(supported, materialized, circuit_family)
+    }
+
     fn from_bytes(payload: &[u8]) -> PyResult<Arc<Self>> {
         let verified = VerifiedProgram::from_bytes(payload)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
@@ -82,24 +112,17 @@ impl ProgramOwner {
     /// Own a verified candidate whose target preparation is the lazy standard pipeline.
     fn standard(verified: VerifiedProgram) -> Self {
         Self {
-            verified,
-            prepared: OnceLock::new(),
-            optimization: None,
+            preparation: CompilationPreparation::standard(verified),
+            last_selection: Mutex::new(Weak::new()),
         }
     }
 
     pub(crate) fn prepared(&self) -> PyResult<&TargetPreparedProgram> {
-        self.prepared
-            .get_or_init(|| match self.optimization() {
-                Some(optimization) => optimization.prepare_for_target().map_err(Into::into),
-                None => self.verified.prepare_standard().map(|(program, _)| program),
-            })
-            .as_ref()
-            .map_err(value_error)
+        self.preparation.prepared().map_err(value_error)
     }
 
     fn optimization(&self) -> Option<&OptimizationPreparation> {
-        self.optimization.as_deref()
+        self.preparation.optimization()
     }
 }
 
@@ -126,13 +149,13 @@ impl VerifiedProgramHandle {
 
     /// Export the current verified `QCore`, excluding its source association.
     fn to_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, self.owner.verified.canonical_bytes())
+        PyBytes::new(py, self.owner.verified().canonical_bytes())
     }
 
     /// Check host-indexed invocation limits without rewriting source.
     fn check_indexed_invocation(&self, shots: u64) -> PyResult<()> {
         self.owner
-            .verified
+            .verified()
             .check_indexed_invocation(shots)
             .map_err(value_error)
     }
@@ -140,7 +163,7 @@ impl VerifiedProgramHandle {
     /// Bind a checked logical index while retaining the source Shot stage.
     fn bind_current_shot(&self, index: u64, shots: u64) -> PyResult<Self> {
         self.owner
-            .verified
+            .verified()
             .bind_current_shot(index, shots)
             .map(Self::standard)
             .map_err(value_error)
@@ -150,7 +173,7 @@ impl VerifiedProgramHandle {
     #[pyo3(signature = (max_work=1_000_000))]
     fn eliminate_common_expressions(&self, py: Python<'_>, max_work: u64) -> PyResult<Self> {
         let result = py
-            .detach(|| self.owner.verified.eliminate_common_expressions(max_work))
+            .detach(|| self.owner.verified().eliminate_common_expressions(max_work))
             .map_err(value_error)?;
         Ok(Self::standard(result.program))
     }
@@ -172,7 +195,7 @@ impl VerifiedProgramHandle {
         let (verified, _) = py
             .detach(|| {
                 self.owner
-                    .verified
+                    .verified()
                     .optimize_standard_with_budget(max_work, options)
             })
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
@@ -191,7 +214,7 @@ impl VerifiedProgramHandle {
         let rule = GateRewriteRule::new(gate_names(pattern)?, gate_names(replacement)?)
             .map_err(value_error)?;
         let verified = py
-            .detach(|| rule.apply(&self.owner.verified, max_work))
+            .detach(|| rule.apply(self.owner.verified(), max_work))
             .map_err(value_error)?;
         Ok(Self::standard(verified))
     }
@@ -220,26 +243,29 @@ impl VerifiedProgramHandle {
         max_work: u64,
         target: &str,
     ) -> PyResult<Self> {
-        if target.len() > 4096 {
-            return Err(value_error("Q7802: target snapshot exceeds budget"));
-        }
-        let policy =
-            OptimizationPolicy::new(seed, max_work, target.to_owned()).map_err(value_error)?;
+        let policy = OptimizationPolicy::new(seed, max_work, target).map_err(value_error)?;
         let optimization = OptimizationPreparation::new(
-            self.owner.verified.clone(),
-            result.owner.verified.clone(),
+            self.owner.verified().clone(),
+            result.owner.verified().clone(),
             pass_identities(passes)?,
             &policy,
         )
         .map_err(value_error)?;
-        Ok(Self::from_optimization(optimization))
+        let selected = Self::from_optimization(optimization);
+        *self
+            .owner
+            .last_selection
+            .lock()
+            .map_err(|_| value_error("Q4002: native preparation owner is unavailable"))? =
+            Arc::downgrade(&selected.owner);
+        Ok(selected)
     }
 
     /// Check an intermediate extension result without encoding or copying `QCore`.
     fn validate_result(&self, result: &Self) -> PyResult<()> {
         self.owner
-            .verified
-            .validate_optimization_result(&result.owner.verified)
+            .verified()
+            .validate_optimization_result(result.owner.verified())
             .map_err(value_error)
     }
 
@@ -251,7 +277,7 @@ impl VerifiedProgramHandle {
             .ok_or_else(|| value_error("Q7802: no selected preparation"))?;
         Ok(Self::from_optimization(
             optimization
-                .with_result(result.owner.verified.clone())
+                .with_result(result.owner.verified().clone())
                 .map_err(value_error)?,
         ))
     }
@@ -261,8 +287,21 @@ impl VerifiedProgramHandle {
         &self,
         #[gen_stub(override_type(type_repr = "bytes"))] receipt: &[u8],
     ) -> PyResult<Self> {
+        let retained = self
+            .owner
+            .last_selection
+            .lock()
+            .map_err(|_| value_error("Q4002: native preparation owner is unavailable"))?
+            .upgrade();
+        if let Some(owner) = retained
+            && owner
+                .optimization()
+                .is_some_and(|selected| selected.receipt() == receipt)
+        {
+            return Ok(Self { owner });
+        }
         let optimization =
-            OptimizationPreparation::from_receipt(self.owner.verified.clone(), receipt)
+            OptimizationPreparation::from_receipt(self.owner.verified().clone(), receipt)
                 .map_err(value_error)?;
         Ok(Self::from_optimization(optimization))
     }
@@ -281,12 +320,16 @@ impl VerifiedProgramHandle {
             .map(|value| value.stages().collect())
     }
 
+    /// Borrow the original verified input of a selected optimization, if any.
+    fn optimization_source(&self) -> Option<Self> {
+        self.owner
+            .optimization()
+            .map(|selected| Self::standard(selected.source().clone()))
+    }
+
     /// Return the authoritative original source semantic identity.
     fn compilation_source_digest<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        let source = self
-            .owner
-            .optimization()
-            .map_or(&self.owner.verified, OptimizationPreparation::source);
+        let source = self.owner.preparation.source();
         PyBytes::new(py, &source.semantic_digest())
     }
 
@@ -311,9 +354,8 @@ impl VerifiedProgramHandle {
     fn from_optimization(optimization: OptimizationPreparation) -> Self {
         Self {
             owner: Arc::new(ProgramOwner {
-                verified: optimization.result().clone(),
-                prepared: OnceLock::new(),
-                optimization: Some(Box::new(optimization)),
+                preparation: CompilationPreparation::selected(optimization),
+                last_selection: Mutex::new(Weak::new()),
             }),
         }
     }

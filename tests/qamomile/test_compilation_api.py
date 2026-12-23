@@ -100,7 +100,10 @@ def test_run_exposes_both_artifact_and_result() -> None:
     assert export_payload(record.artifact) == native.optimize_standard_program(
         program.to_bytes()
     )
-    assert record.artifact.report.stages[0] == "native-lowering-planning"
+    assert record.artifact.report.stages[:2] == (
+        "rust-qcore-standard-optimization",
+        "native-lowering-planning",
+    )
     assert set(record.result.counts) == {(0, 0), (1, 1)}
     observed = record.resources.metric(qm.resources.OBSERVED_SHOTS)
     assert observed.numeric_enclosure() == (32, 32)
@@ -129,7 +132,7 @@ def test_compile_is_the_only_public_target_compilation_entrypoint() -> None:
 
 
 def test_compile_reports_only_the_direct_targets_actual_stages() -> None:
-    """A target retaining source QCore must not claim standard optimization."""
+    """A direct target receives the selected QCore and reports only performed stages."""
 
     class PassthroughTarget:
         """Retain a verified source without running an optimizer."""
@@ -149,7 +152,13 @@ def test_compile_reports_only_the_direct_targets_actual_stages() -> None:
             )
 
     program = qm.build_source(BELL_SOURCE).specialize("bell")
-    artifact = qm.compile(program, to=PassthroughTarget())
+    standard = qm.compile(program, to=PassthroughTarget())
+    assert standard.report.stages == (
+        "rust-qcore-standard-optimization",
+        "native-lowering-planning",
+        "passthrough",
+    )
+    artifact = qm.compile(program, to=PassthroughTarget(), optimizer=None)
 
     assert export_payload(artifact) == program.to_bytes()
     assert artifact.report.stages == ("native-lowering-planning", "passthrough")
@@ -233,9 +242,7 @@ def test_execute_never_calls_a_compiler() -> None:
     assert result.counts == {(0, 0): 3}
 
 
-def test_run_reuses_an_artifact_and_records_the_native_bound_invocation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_run_reuses_an_artifact_and_records_the_native_bound_invocation() -> None:
     """Compile-once execution keeps canonical values and skips lowering."""
 
     source = """
@@ -249,24 +256,28 @@ def choose(
 ) -> qm.Int:
     return values[0] if enabled else values[1]
 """
-    endpoint = qm.Reference()
+    lowered: list[Program] = []
+
+    class CountingReference(qm.Reference):
+        def lower(self, program: Program) -> LoweredProgram:
+            """Record each lowering and delegate to the real target."""
+            lowered.append(program)
+            return super().lower(program)
+
+    endpoint = CountingReference()
     program = qm.build_source(source, module_name="recorded_invocation").specialize(
         "choose"
     )
     artifact = qm.compile(program, to=endpoint.target)
 
-    def forbidden_compile(*_args: object, **_kwargs: object) -> object:
-        """Fail if an existing artifact re-enters compilation."""
-
-        raise AssertionError("artifact execution attempted to compile")
-
-    monkeypatch.setattr(compilation_module, "compile", forbidden_compile)
+    assert len(lowered) == 1
     record = qm.run(
         artifact,
         on=endpoint,
         parameters={"values": [3, 5]},
     )
 
+    assert len(lowered) == 1
     assert record.artifact is artifact
     assert record.invocation.values() == {"values": (3, 5), "enabled": True}
     assert record.result.value == 3
@@ -296,6 +307,8 @@ def test_compile_analyzes_logical_resources_once(
 
     artifact = qm.compile(program, to=qm.Reference())
 
+    assert calls == 0
+    artifact.report.resources.metric(qm.resources.LOGICAL_GATES)
     assert calls == 1
     assert artifact.report.resources.semantic_digest == program.semantic_digest
 
@@ -685,7 +698,7 @@ def repeat(rounds: qm.Param[qm.Int], theta: qm.Param[qm.Real]) -> qm.Bits[1]:
     assert "retained-launch-materializer" in artifact.report.stages
 
     import qamomile.compilation as compilation_module
-    from qamomile.compilation import _decode_launch_materializer_program
+    from qamomile._launch_materialization import _decode_launch_materializer_program
     from qamomile.proto import qcore_pb2 as qcore_wire
     from qamomile.serialization import encode_literal
 
@@ -715,7 +728,9 @@ def repeat(rounds: qm.Param[qm.Int], theta: qm.Param[qm.Real]) -> qm.Bits[1]:
     assert len(target.payloads) == 2
     other_target = StaticProbeTarget()
     other_target.name = "probe.other.v1"
-    with patch.object(compilation_module, "_plan_target_lowering") as planner:
+    import qamomile._launch_materialization as launch_module
+
+    with patch.object(launch_module, "_plan_target_lowering") as planner:
         with pytest.raises(qm.ExecutionError, match="Q8133.*different format"):
             _decode_launch_materializer_program(restored, target=other_target)
         planner.assert_not_called()
@@ -838,7 +853,7 @@ def test_structured_target_materializes_exact_launch_abi_without_a_circuit() -> 
         ) -> qm.Job:
             """Return the bound branch value encoded by the child."""
 
-            assert "rust-qcore-standard-optimization" not in child.report.stages
+            assert child.report.stages.count("rust-qcore-standard-optimization") == 1
             assert child.parameter_abi == ParameterABI()
             assert invocation.parameters.entries == ()
             values = json.loads(export_payload(child))

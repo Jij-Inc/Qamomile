@@ -787,3 +787,74 @@ def test_sanitize_resolves_both_percent_and_entity_href_forms(tmp_path, mod):
     out = p.read_text(encoding="utf-8")
     # Both encoded forms point at the same sanitized id.
     assert out.count('href="#cite-a-b"') == 2
+
+
+# ----------------------------------------------------------------- #
+# Deferred <script> tag injection (colab-launch / lightbox / filter) #
+# ----------------------------------------------------------------- #
+
+
+def test_tag_filter_script_tag_is_inserted_once_before_head_close(tmp_path, mod):
+    """The tag-filter tag lands right before ``</head>`` and only once."""
+    page = _write_html(
+        tmp_path, "tags.html", "<html><head><title>t</title></head><body></body></html>"
+    )
+
+    assert mod.inject_tag_filter_script_tag(page, "build/tag-filter.js") is True
+    assert mod.inject_tag_filter_script_tag(page, "build/tag-filter.js") is False
+
+    html = page.read_text(encoding="utf-8")
+    expected = (
+        '<script defer src="build/tag-filter.js" '
+        'id="qamomile-tag-filter-script"></script></head>'
+    )
+    assert expected in html
+    assert html.count("qamomile-tag-filter-script") == 1
+
+
+def test_tag_filter_script_tag_skipped_without_head_close(tmp_path, mod):
+    """A stub page with no ``</head>`` is left untouched."""
+    page = _write_html(tmp_path, "404.html", "<html><body>gone</body></html>")
+
+    assert mod.inject_tag_filter_script_tag(page, "build/tag-filter.js") is False
+    assert page.read_text(encoding="utf-8") == "<html><body>gone</body></html>"
+
+
+def test_script_tag_injections_are_independent(tmp_path, mod):
+    """Each script has its own id, so one being present does not block another."""
+    page = _write_html(tmp_path, "p.html", "<html><head></head><body></body></html>")
+
+    assert mod.inject_script_tag(page, "build/colab-launch.js") is True
+    assert mod.inject_lightbox_script_tag(page, "build/lightbox.js") is True
+    assert mod.inject_tag_filter_script_tag(page, "build/tag-filter.js") is True
+
+    html = page.read_text(encoding="utf-8")
+    for tag_id, src in (
+        ("qamomile-colab-launch-script", "build/colab-launch.js"),
+        ("qamomile-lightbox-script", "build/lightbox.js"),
+        ("qamomile-tag-filter-script", "build/tag-filter.js"),
+    ):
+        assert html.count(f'src="{src}" id="{tag_id}"') == 1
+    assert html.endswith("</head><body></body></html>")
+
+
+def test_patch_language_build_ships_and_injects_tag_filter(tmp_path, mod):
+    """The build pass copies tag-filter.js and links it from every page."""
+    docs_root = tmp_path / "docs"
+    assets = docs_root / "assets"
+    assets.mkdir(parents=True)
+    for name in ("colab-launch.js", "lightbox.js", "tag-filter.js", "custom-theme.css"):
+        (assets / name).write_text(f"/* {name} */", encoding="utf-8")
+    html_root = docs_root / "en" / "_build" / "html"
+    (html_root / "tags").mkdir(parents=True)
+    page = "<html><head></head><body></body></html>"
+    (html_root / "index.html").write_text(page, encoding="utf-8")
+    (html_root / "tags" / "index.html").write_text(page, encoding="utf-8")
+
+    mod.patch_language_build(docs_root, "en")
+
+    assert (html_root / "build" / "tag-filter.js").read_text() == "/* tag-filter.js */"
+    nested = (html_root / "tags" / "index.html").read_text(encoding="utf-8")
+    assert 'src="../build/tag-filter.js" id="qamomile-tag-filter-script"' in nested
+    root = (html_root / "index.html").read_text(encoding="utf-8")
+    assert 'src="build/tag-filter.js" id="qamomile-tag-filter-script"' in root

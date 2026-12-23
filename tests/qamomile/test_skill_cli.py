@@ -488,6 +488,14 @@ def test_skill_flow_and_library_examples(tmp_path: Path) -> None:
             assert record.result.counts == {(1, 0, 1): 8}
             assert namespace["initial_samples"].total_occurrences == 8
             assert namespace["initial_run"].invocation.values() == {}
+            assert namespace["fermionic"].particles == 2
+            samples = namespace["fqaoa_samples"]
+            assert len(samples.sample_ids) == 8
+            for sample_id in samples.sample_ids:
+                values = samples.get(sample_id).state.entries
+                assert set(values) == {0, 1}
+                assert sum(values.values()) == 4
+                assert all(1 <= value <= 3 for value in values.values())
 
 
 def test_skill_qdrift_example(tmp_path: Path) -> None:
@@ -574,10 +582,14 @@ def test_skill_compiler_optimization_example(tmp_path: Path) -> None:
         _skills.read_reference("references/compiler-optimization.md"),
         re.DOTALL,
     )
-    assert len(blocks) == 3
+    assert len(blocks) == 4
     path = tmp_path / "compiler_optimization.py"
     path.write_text("\n\n".join(blocks))
     namespace = runpy.run_path(str(path))
+    assert [item.counts for item in namespace["reused_results"]] == [
+        {(0,): 4},
+        {(1,): 4},
+    ]
     assert namespace["result"].counts == {(1,): 4}
     assert namespace["multilevel_result"].counts == {(1,): 4}
     assert namespace["aware"].seen == (None, "sha256:maxcut-3")

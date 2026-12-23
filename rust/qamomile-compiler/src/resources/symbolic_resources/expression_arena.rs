@@ -402,6 +402,32 @@ impl ExpressionArena {
         let mut values = arguments.into_iter().collect::<Vec<_>>();
         values.sort_unstable();
         values.dedup();
+        // Concrete schedules must not grow alternating max/add chains for
+        // every gate. Preserve the aggregate domain and exact integer algebra.
+        if values.len() > 1 {
+            let literal_values = values
+                .iter()
+                .map(|identifier| match self.node(*identifier) {
+                    Some(ResourceExpressionNode::Literal { value, .. }) => {
+                        value.parse::<BigInt>().ok()
+                    }
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>();
+            if let Some(literals) = literal_values {
+                let selected = if maximum {
+                    literals.into_iter().max()
+                } else {
+                    literals.into_iter().min()
+                };
+                if let Some(value) = selected {
+                    return self.intern(ResourceExpressionNode::Literal {
+                        value: value.to_string(),
+                        domain: self.aggregate_domain(&values),
+                    });
+                }
+            }
+        }
         match values.as_slice() {
             [] => self.literal_u128(0),
             [only] => Ok(*only),

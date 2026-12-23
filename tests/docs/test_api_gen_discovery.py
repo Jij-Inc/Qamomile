@@ -57,3 +57,16 @@ def test_module_belongs_to_package_returns_false_without_filepath(
     module = SimpleNamespace(filepath=None)
 
     assert module_belongs_to_package(module, package_dir) is False
+
+
+def test_stdlib_overview_lists_its_declared_exports() -> None:
+    import griffe
+
+    from docs.api_gen.discovery import get_public_non_module_members
+    from qamomile import stdlib
+
+    package = griffe.load("qamomile.stdlib")
+    assert isinstance(package, griffe.Module)
+    overview = get_public_non_module_members(package)
+    assert "uniformly_controlled_ry" in overview
+    assert set(overview) <= set(stdlib.__all__)
